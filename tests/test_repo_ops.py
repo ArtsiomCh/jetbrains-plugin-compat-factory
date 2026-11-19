@@ -4,7 +4,7 @@ from factory import routes
 from factory.repo_ops import (branch_of, bump_gradle_properties, get_prop, guard_checks,
                               has_blocking, parse_verifier_reports)
 
-PROPS = """pluginGroup = com.example.cmakeplus
+PROPS = """pluginGroup = com.example.plugin
 pluginSinceBuild = 241
 pluginUntilBuild = 252.*
 platformVersion = 2024.1.7

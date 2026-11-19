@@ -58,9 +58,9 @@ claude /login && codex login    # once; both run on your subscription
 cp .env.example .env            # GH_TOKEN, FACTORY_REVIEWER, ...
 export $(grep -v '^#' .env | xargs)
 
-python run.py start --repo ../cmake-plus                       # latest release; asks you at the gate
-python run.py start --repo ../cmake-plus --channel eap          # track EAP builds instead
-python run.py start --repo ../cmake-plus --no-wait             # pause at the gate and exit
+python run.py start --repo ../terminalinker --base master                # latest release; asks you at the gate
+python run.py start --repo ../terminalinker --base master --channel eap  # track EAP builds instead
+python run.py start --repo ../terminalinker --base master --no-wait      # pause at the gate and exit
 python run.py resume --thread compat-1a2b3c4d --action revise --note "use the new ProjectActivity API"
 pytest
 ```
@@ -79,13 +79,13 @@ These parts are deliberately thin and easy to adjust:
 
 1. **Verifier report layout.** The parser reads `build/reports/pluginVerifier/<ide>/plugins/<id>/<version>/<category>.txt` (`compatibility-problems.txt`, `invalid-plugin.txt`, `deprecated-usages.txt`, ...). The names were checked against verifier-cli 1.411 and a real TerminaLinker run; if a newer verifier adds a category, add it to `REPORT_KINDS`.
 2. **Which IDEs `verifyPlugin` checks.** With IntelliJ Platform Gradle Plugin 2.x and `pluginVerification { ides { recommended() } }`, the new build is covered once `untilBuild` includes it. For EAP builds, add an explicit `ide(...)` or pass `verify_cmd`.
-3. **Product code.** The default is `IIU`. Use whatever product your plugins target (CLion is `CL`, for CMake Plus).
+3. **Product code.** The default is `IIU`. Use whatever product your plugins target (e.g. `CL` for CLion).
 4. **gradle.properties keys.** These follow the IntelliJ Platform Plugin Template (`pluginSinceBuild`, `pluginUntilBuild`, `platformVersion`). An empty `pluginUntilBuild` is treated as open-ended and left alone.
 5. **Agent CLI flags.** Flags for `claude -p` and `codex exec` change between versions. Override the coder with `FACTORY_AGENT_CMD`; the reviewer's flags are in `reviewer_command` (checked against codex-cli 0.166).
 6. **Subscription auth in CI.** The workflow passes `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) and restores `~/.codex/auth.json` from a secret. Codex refreshes that token, so the secret goes stale eventually; set `FACTORY_REVIEWER: none` if that becomes a chore.
 
 ## Next steps
 
-- **Fan out over all plugins.** Add a parent graph that uses `Send` to run one subgraph per repo (CMake Plus, GitHub Actions Helper, GitHub PRs Monitor).
+- **Fan out over all plugins.** Add a parent graph that uses `Send` to run one subgraph per repo (TerminaLinker, GitHub Actions Helper, GitHub PRs Monitor).
 - **Control room in the IDE.** Build a small JetBrains plugin that lists paused threads through `langgraph-sdk` and resumes them, with the diff shown in the IDE's diff viewer.
 - **Evals.** Replay past platform migrations (known before/after commits) as a dataset in LangSmith to compare agents and models.

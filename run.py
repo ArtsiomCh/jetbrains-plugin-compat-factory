@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Run the factory locally with a SQLite checkpointer, so a paused run can be resumed later.
 
-  python run.py start  --repo ../cmake-plus                 # detect latest IDE, run, ask at the gate
-  python run.py start  --repo ../cmake-plus --target-build 253.28294.334 --target-version 2025.3
-  python run.py start  --repo . --auto-gate                 # CI: no prompt, PR opens as draft
-  python run.py start  --repo ../cmake-plus --no-wait       # pause at the gate and exit
+  python run.py start  --repo ../terminalinker --base master   # detect latest IDE, run, ask at the gate
+  python run.py start  --repo ../terminalinker --base master --target-build 253.28294.334 --target-version 2025.3
+  python run.py start  --repo . --auto-gate                    # CI: no prompt, PR opens as draft
+  python run.py start  --repo ../terminalinker --base master --no-wait   # pause at the gate and exit
   python run.py resume --thread <id> --action approve|revise|reject [--note "..."]
 """
 from __future__ import annotations
