@@ -2,7 +2,7 @@ from pathlib import Path
 
 from factory import routes
 from factory.repo_ops import (branch_of, bump_gradle_properties, get_prop, guard_checks,
-                              parse_verifier_reports)
+                              has_blocking, parse_verifier_reports)
 
 PROPS = """pluginGroup = com.example.cmakeplus
 pluginSinceBuild = 241
@@ -47,6 +47,23 @@ def test_parse_verifier_reports(tmp_path: Path):
     assert kinds.count("compatibility") == 1
     assert kinds.count("deprecated") == 41          # 40 lines + "... 10 more"
     assert "verdict" not in " ".join(kinds)
+
+
+def test_parse_verifier_reports_all_ides_and_blocking_kinds(tmp_path: Path):
+    for ide in ("IU-253.28294.334", "IU-263.7307.200"):
+        d = tmp_path / ide / "plugins" / "com.example" / "1.0"
+        d.mkdir(parents=True)
+        (d / "dependencies.txt").write_text("com.example:1.0\n+--- com.intellij:263 ◆\n", encoding="utf-8")
+        (d / "telemetry.txt").write_text("Plugin ID: com.example\n")
+    d = tmp_path / "IU-263.7307.200" / "plugins" / "com.example" / "1.0"
+    (d / "invalid-plugin.txt").write_text("Invalid descriptor: <idea-version> ‘since-build’\n",
+                                          encoding="utf-8")
+    (d / "internal-api-kt-usages.txt").write_text("Internal Kotlin declaration Foo is used\n")
+    problems = parse_verifier_reports(tmp_path)
+    assert [(p["kind"], Path(p["source"]).parts[0]) for p in problems] == [
+        ("internal", "IU-263.7307.200"), ("invalid-plugin", "IU-263.7307.200")]
+    assert "‘since-build’" in problems[1]["text"]
+    assert has_blocking(problems)
 
 
 def test_guard_checks():

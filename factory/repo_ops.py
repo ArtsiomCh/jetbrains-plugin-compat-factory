@@ -6,14 +6,22 @@ import shutil
 import subprocess
 from pathlib import Path
 
-# Problems that must be gone before the change can ship.
-BLOCKING_KINDS = {"build", "compatibility"}
+# Problems that must be gone before the change can ship. invalid-plugin is blocking here because
+# verifyPlugin's default failureLevel (COMPATIBILITY_PROBLEMS only, IntelliJ Platform Gradle Plugin
+# 2.18.1) lets an invalid plugin exit 0.
+BLOCKING_KINDS = {"build", "compatibility", "invalid-plugin"}
 
-# Plugin Verifier writes one text file per problem category.
+# Per-category files in <ide>/plugins/<id>/<version>/. Names from verifier-cli 1.411
+# (DirectoryBasedPluginVerificationReportage); dependencies, telemetry and
+# verification-verdict are not problem lists.
 REPORT_KINDS = {
+    "invalid-plugin": "invalid-plugin",
     "compatibility-problems": "compatibility",
+    "compatibility-warnings": "compatibility-warning",
+    "plugin-structure-warnings": "structure-warning",
     "deprecated-usages": "deprecated",
     "internal-api-usages": "internal",
+    "internal-api-kt-usages": "internal",
     "experimental-api-usages": "experimental",
     "override-only-usages": "override-only",
     "non-extendable-api-usages": "non-extendable",
@@ -83,7 +91,7 @@ def bump_gradle_properties(text: str, target_branch: int,
 # ---------------------------------------------------------------- Plugin Verifier
 
 def parse_verifier_reports(root: Path, max_lines: int = 40) -> list[dict]:
-    """Collect problems from build/reports/pluginVerifier/**/<category>.txt."""
+    """Collect problems from build/reports/pluginVerifier/<ide>/plugins/<id>/<version>/<category>.txt."""
     problems: list[dict] = []
     if not root.exists():
         return problems
@@ -91,7 +99,7 @@ def parse_verifier_reports(root: Path, max_lines: int = 40) -> list[dict]:
         kind = REPORT_KINDS.get(f.stem)
         if not kind:
             continue
-        lines = [ln.rstrip() for ln in f.read_text(errors="replace").splitlines() if ln.strip()]
+        lines = [ln.rstrip() for ln in f.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
         src = str(f.relative_to(root))
         problems += [{"kind": kind, "text": ln, "source": src} for ln in lines[:max_lines]]
         if len(lines) > max_lines:

@@ -77,7 +77,7 @@ pytest
 
 These parts are deliberately thin and easy to adjust:
 
-1. **Verifier report layout.** The parser expects `build/reports/pluginVerifier/**/<category>.txt` (`compatibility-problems.txt`, `deprecated-usages.txt`, ...). Check one real report from your plugin and adjust `REPORT_KINDS` if the names differ.
+1. **Verifier report layout.** The parser reads `build/reports/pluginVerifier/<ide>/plugins/<id>/<version>/<category>.txt` (`compatibility-problems.txt`, `invalid-plugin.txt`, `deprecated-usages.txt`, ...). The names were checked against verifier-cli 1.411 and a real TerminaLinker run; if a newer verifier adds a category, add it to `REPORT_KINDS`.
 2. **Which IDEs `verifyPlugin` checks.** With IntelliJ Platform Gradle Plugin 2.x and `pluginVerification { ides { recommended() } }`, the new build is covered once `untilBuild` includes it. For EAP builds, add an explicit `ide(...)` or pass `verify_cmd`.
 3. **Product code.** The default is `IIU`. Use whatever product your plugins target (CLion is `CL`, for CMake Plus).
 4. **gradle.properties keys.** These follow the IntelliJ Platform Plugin Template (`pluginSinceBuild`, `pluginUntilBuild`, `platformVersion`). An empty `pluginUntilBuild` is treated as open-ended and left alone.

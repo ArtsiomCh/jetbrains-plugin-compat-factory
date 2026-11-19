@@ -15,7 +15,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .repo_ops import guard_checks, sh, tail
+from .repo_ops import BLOCKING_KINDS, guard_checks, sh, tail
 
 # ---------------------------------------------------------------- coding agent
 
@@ -41,7 +41,7 @@ def run_coding_agent(worktree: str, prompt: str) -> tuple[int, str]:
 
 def build_fix_prompt(state) -> str:
     problems = state.get("problems", [])
-    blocking = [p for p in problems if p["kind"] in ("build", "compatibility")]
+    blocking = [p for p in problems if p["kind"] in BLOCKING_KINDS]
     other = [p for p in problems if p not in blocking]
     review = state.get("review") or {}
     note = (state.get("decision") or {}).get("note")
