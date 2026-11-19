@@ -1,5 +1,6 @@
 .env
 .venv/
+*.egg-info/
 factory.sqlite*
 __pycache__/
 .pytest_cache/
