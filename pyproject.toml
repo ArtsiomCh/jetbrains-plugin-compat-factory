@@ -1,0 +1,19 @@
+[project]
+name = "plugin-compat-factory"
+version = "0.1.0"
+description = "LangGraph factory that keeps a JetBrains plugin compatible with new IDE releases"
+requires-python = ">=3.11"
+dependencies = [
+    "langgraph>=1.0",
+    "langgraph-checkpoint-sqlite>=2.0",
+    "pydantic>=2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "langgraph-cli[inmem]"]
+
+[tool.setuptools]
+packages = ["factory"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

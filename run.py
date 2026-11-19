@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Run the factory locally with a SQLite checkpointer, so a paused run can be resumed later.
+
+  python run.py start  --repo ../cmake-plus                 # detect latest IDE, run, ask at the gate
+  python run.py start  --repo ../cmake-plus --target-build 253.28294.334 --target-version 2025.3
+  python run.py start  --repo . --auto-gate                 # CI: no prompt, PR opens as draft
+  python run.py start  --repo ../cmake-plus --no-wait       # pause at the gate and exit
+  python run.py resume --thread <id> --action approve|revise|reject [--note "..."]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import uuid
+
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import Command
+
+from factory.graph import build_graph
+
+
+def drive(graph, inp, config, interactive: bool) -> None:
+    thread = config["configurable"]["thread_id"]
+    while True:
+        paused = None
+        for chunk in graph.stream(inp, config, stream_mode="updates"):
+            for node, update in chunk.items():
+                if node == "__interrupt__":
+                    paused = update[0].value
+                    continue
+                for line in (update or {}).get("history", []):
+                    print(f"[{node}] {line}")
+        if paused is None:
+            final = graph.get_state(config).values
+            print(f"\nstatus={final.get('status')} pr={final.get('pr_url', '-')} thread={thread}")
+            return
+
+        print("\n=== Waiting for you ===\n" + json.dumps(paused, indent=2, default=str))
+        if not interactive:
+            print(f"\nResume later: python run.py resume --thread {thread} --action approve")
+            return
+        action = input("approve / revise / reject > ").strip() or "reject"
+        note = input("note for the agent > ").strip() if action == "revise" else ""
+        inp = Command(resume={"action": action, "note": note})
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--db", default="factory.sqlite")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("start")
+    s.add_argument("--repo", required=True)
+    s.add_argument("--base", default="main")
+    s.add_argument("--product", default="IIU")
+    s.add_argument("--channel", default="release", choices=["release", "eap"])
+    s.add_argument("--target-build")
+    s.add_argument("--target-version")
+    s.add_argument("--platform-version")
+    s.add_argument("--max-fix-attempts", type=int, default=3)
+    s.add_argument("--auto-gate", action="store_true")
+    s.add_argument("--no-wait", action="store_true")
+    s.add_argument("--thread")
+
+    r = sub.add_parser("resume")
+    r.add_argument("--thread", required=True)
+    r.add_argument("--action", required=True, choices=["approve", "revise", "reject"])
+    r.add_argument("--note", default="")
+
+    args = ap.parse_args()
+    with SqliteSaver.from_conn_string(args.db) as saver:
+        graph = build_graph().compile(checkpointer=saver)
+
+        if args.cmd == "start":
+            inp = {"repo_path": args.repo, "base_branch": args.base, "product_code": args.product,
+                   "channel": args.channel, "max_fix_attempts": args.max_fix_attempts,
+                   "auto_gate": args.auto_gate, "history": []}
+            for key in ("target_build", "target_version", "platform_version"):
+                if getattr(args, key):
+                    inp[key] = getattr(args, key)
+            config = {"configurable": {"thread_id": args.thread or f"compat-{uuid.uuid4().hex[:8]}"}}
+            drive(graph, inp, config, interactive=not (args.no_wait or args.auto_gate))
+        else:
+            config = {"configurable": {"thread_id": args.thread}}
+            drive(graph, Command(resume={"action": args.action, "note": args.note}), config,
+                  interactive=True)
+
+
+if __name__ == "__main__":
+    main()

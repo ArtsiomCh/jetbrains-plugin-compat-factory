@@ -1,0 +1,68 @@
+# Put this file in each PLUGIN repo (not in the factory repo).
+# Runs daily; does nothing if compat/<branch> already exists for the latest IDE build.
+name: IDE compatibility factory
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: release or eap
+        default: release
+      target_build:
+        description: Optional explicit build, e.g. 253.28294.334
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/checkout@v4
+        with:
+          repository: YOUR_GITHUB_USER/plugin-compat-factory   # <- your factory repo
+          path: .factory
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: npm install -g @anthropic-ai/claude-code @openai/codex
+      - run: pip install ./.factory
+
+      # Codex subscription login: the contents of ~/.codex/auth.json after `codex login`.
+      - name: Restore Codex login
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          mkdir -p ~/.codex
+          printf '%s' "$CODEX_AUTH_JSON" > ~/.codex/auth.json
+          chmod 600 ~/.codex/auth.json
+
+      - name: Run factory (auto gate - the draft PR review is the human gate)
+        env:
+          # Subscription token from `claude setup-token`.
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # A PAT (not GITHUB_TOKEN), so the PR it opens triggers your normal CI.
+          GH_TOKEN: ${{ secrets.FACTORY_GH_TOKEN }}
+          FACTORY_REVIEWER: codex
+        run: |
+          git config user.name  "compat-factory"
+          git config user.email "compat-factory@users.noreply.github.com"
+          ARGS="--repo . --auto-gate --channel ${{ inputs.channel || 'release' }}"
+          if [ -n "${{ inputs.target_build }}" ]; then ARGS="$ARGS --target-build ${{ inputs.target_build }}"; fi
+          python .factory/run.py --db "$RUNNER_TEMP/factory.sqlite" start $ARGS

@@ -1,0 +1,50 @@
+"""Wiring: nodes + edges (see README for the diagram).
+
+detect_target -> prepare_worktree -> bump_versions -> verify
+verify  -> review | fix (problems, attempts left) | escalate (out of attempts)
+fix     -> verify
+review  -> human_gate | fix (reviewer/guard concerns) | open_pr / escalate (auto_gate)
+human_gate (interrupt) -> open_pr | fix (revise + note) | done (reject)
+"""
+from __future__ import annotations
+
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import RetryPolicy
+
+from . import nodes, routes
+from .state import FactoryState
+
+# Network-bound steps get retries; agent and build steps are retried by the fix loop instead.
+NET_RETRY = RetryPolicy(max_attempts=3, initial_interval=5.0)
+
+
+def build_graph() -> StateGraph:
+    g = StateGraph(FactoryState)
+
+    g.add_node("detect_target", nodes.detect_target, retry_policy=NET_RETRY)
+    g.add_node("prepare_worktree", nodes.prepare_worktree, retry_policy=NET_RETRY)
+    g.add_node("bump_versions", nodes.bump_versions)
+    g.add_node("verify", nodes.verify)
+    g.add_node("fix", nodes.fix)
+    g.add_node("review", nodes.review, retry_policy=NET_RETRY)
+    g.add_node("human_gate", nodes.human_gate)
+    g.add_node("open_pr", nodes.open_pr, retry_policy=NET_RETRY)
+    g.add_node("escalate", nodes.escalate, retry_policy=NET_RETRY)
+    g.add_node("done", nodes.finish)
+
+    g.add_edge(START, "detect_target")
+    g.add_conditional_edges("detect_target", routes.after_detect, ["prepare_worktree", "done"])
+    g.add_edge("prepare_worktree", "bump_versions")
+    g.add_edge("bump_versions", "verify")
+    g.add_conditional_edges("verify", routes.after_verify, ["review", "fix", "escalate"])
+    g.add_edge("fix", "verify")
+    g.add_conditional_edges("review", routes.after_review, ["fix", "human_gate", "open_pr", "escalate"])
+    g.add_conditional_edges("human_gate", routes.after_gate, ["open_pr", "fix", "done"])
+    g.add_edge("open_pr", END)
+    g.add_edge("escalate", END)
+    g.add_edge("done", END)
+    return g
+
+
+# For LangSmith Deployment / `langgraph dev`: the server supplies the checkpointer.
+graph = build_graph().compile()

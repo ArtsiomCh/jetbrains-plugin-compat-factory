@@ -1,0 +1,87 @@
+from pathlib import Path
+
+from factory import routes
+from factory.repo_ops import (branch_of, bump_gradle_properties, get_prop, guard_checks,
+                              parse_verifier_reports)
+
+PROPS = """pluginGroup = com.example.cmakeplus
+pluginSinceBuild = 241
+pluginUntilBuild = 252.*
+platformVersion = 2024.1.7
+"""
+
+
+def test_branch_of():
+    assert branch_of("253.28294.334") == 253
+    assert branch_of("252.*") == 252
+
+
+def test_bump_widens_until_build_only():
+    text, notes = bump_gradle_properties(PROPS, 253)
+    assert get_prop(text, "pluginUntilBuild") == "253.*"
+    assert get_prop(text, "pluginSinceBuild") == "241"
+    assert get_prop(text, "platformVersion") == "2024.1.7"
+    assert notes == ["pluginUntilBuild 252.* -> 253.*"]
+
+
+def test_bump_is_noop_when_already_covered_or_open_ended():
+    assert bump_gradle_properties(PROPS, 252) == (PROPS, [])
+    open_ended = PROPS.replace("pluginUntilBuild = 252.*", "pluginUntilBuild =")
+    assert bump_gradle_properties(open_ended, 253) == (open_ended, [])
+
+
+def test_bump_platform_version_optional():
+    text, notes = bump_gradle_properties(PROPS, 253, platform_version="2025.3")
+    assert get_prop(text, "platformVersion") == "2025.3"
+    assert len(notes) == 2
+
+
+def test_parse_verifier_reports(tmp_path: Path):
+    d = tmp_path / "IU-253.28294.334" / "plugins" / "com.example" / "1.0"
+    d.mkdir(parents=True)
+    (d / "compatibility-problems.txt").write_text("Invocation of unresolved method Foo.bar()\n")
+    (d / "deprecated-usages.txt").write_text("\n".join(f"Deprecated #{i}" for i in range(50)))
+    (d / "verification-verdict.txt").write_text("1 compatibility problem")
+    problems = parse_verifier_reports(tmp_path, max_lines=40)
+    kinds = [p["kind"] for p in problems]
+    assert kinds.count("compatibility") == 1
+    assert kinds.count("deprecated") == 41          # 40 lines + "... 10 more"
+    assert "verdict" not in " ".join(kinds)
+
+
+def test_guard_checks():
+    diff = """diff --git a/gradle.properties b/gradle.properties
+-pluginSinceBuild = 241
++pluginSinceBuild = 253
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
++  foo: bar
+diff --git a/src/test/kotlin/FooTest.kt b/src/test/kotlin/FooTest.kt
+deleted file mode 100644
+diff --git a/src/test/kotlin/BarTest.kt b/src/test/kotlin/BarTest.kt
++    @Disabled
+"""
+    issues = guard_checks(diff)
+    assert any("pluginSinceBuild" in i for i in issues)
+    assert any("CI config" in i for i in issues)
+    assert any("deleted" in i for i in issues)
+    assert any("disabled" in i for i in issues)
+    assert guard_checks("diff --git a/src/main/A.kt b/src/main/A.kt\n+val x = 1\n") == []
+
+
+def test_routes():
+    ok = {"build_ok": True, "problems": [{"kind": "deprecated", "text": "", "source": ""}]}
+    assert routes.after_verify(ok) == "review"
+    broken = {"build_ok": False, "problems": [], "attempts": 1}
+    assert routes.after_verify(broken) == "fix"
+    assert routes.after_verify({**broken, "attempts": 3}) == "escalate"
+
+    assert routes.after_review({"review": {"verdict": "request_changes"}, "attempts": 1}) == "fix"
+    assert routes.after_review({"review": {"verdict": "request_changes"}, "attempts": 3}) == "human_gate"
+    assert routes.after_review({"review": {"verdict": "approve"}, "auto_gate": True}) == "open_pr"
+    assert routes.after_review({"review": {"verdict": "request_changes"}, "attempts": 3,
+                                "auto_gate": True}) == "escalate"
+
+    assert routes.after_gate({"decision": {"action": "approve"}}) == "open_pr"
+    assert routes.after_gate({"decision": {"action": "revise", "note": "x"}}) == "fix"
+    assert routes.after_gate({"decision": {}}) == "done"
+    assert routes.after_detect({"status": "already_handled"}) == "done"

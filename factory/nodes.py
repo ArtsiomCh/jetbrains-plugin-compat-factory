@@ -1,0 +1,187 @@
+"""Graph nodes. Each takes the state and returns a partial update."""
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+
+from langgraph.types import interrupt
+
+from .agents import build_fix_prompt, review_diff, run_coding_agent, summarize_agent_output
+from .jetbrains import latest_release
+from .repo_ops import (bump_gradle_properties, branch_of, commit_all, parse_verifier_reports,
+                       remote_branch_exists, has_blocking, sh, tail)
+
+DEFAULT_VERIFY = ["./gradlew", "--no-daemon", "--console=plain",
+                  "buildPlugin", "test", "verifyPlugin"]
+WORK_ROOT = Path(os.environ.get("FACTORY_WORK_ROOT", "/tmp/compat-factory"))
+
+
+def _base(state) -> str:
+    return state.get("base_branch", "main")
+
+
+def _repo(state) -> Path:
+    """Local checkout; cloned from repo_url when running in a hosted runtime."""
+    if state.get("repo_path"):
+        return Path(state["repo_path"]).resolve()
+    url = state["repo_url"]
+    dest = WORK_ROOT / Path(url.rstrip("/").removesuffix(".git")).name
+    if not dest.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        sh(["git", "clone", url, str(dest)], check=True)
+    return dest
+
+
+# ---------------------------------------------------------------- 1. what are we targeting?
+
+def detect_target(state):
+    version, build = state.get("target_version"), state.get("target_build")
+    if not build:
+        version, build = latest_release(state.get("product_code", "IIU"), state.get("channel", "release"))
+    version = version or f"build {branch_of(build)}"
+    branch = f"compat/{branch_of(build)}"
+
+    remote = state.get("repo_url") or "origin"
+    cwd = None if state.get("repo_url") else _repo(state)
+    if remote_branch_exists(remote, branch, cwd):
+        return {"status": "already_handled", "target_build": build, "target_version": version,
+                "history": [f"{branch} already exists on the remote; nothing to do"]}
+
+    return {"status": "running", "target_build": build, "target_version": version,
+            "branch": branch, "attempts": 0,
+            "history": [f"Target {version} (build {build}) on branch {branch}"]}
+
+
+# ---------------------------------------------------------------- 2. isolated worktree
+
+def prepare_worktree(state):
+    repo = _repo(state)
+    wt = repo.parent / ".compat-worktrees" / f"{repo.name}-{branch_of(state['target_build'])}"
+    sh(["git", "fetch", "--prune", "origin"], cwd=repo, check=True)
+    if not wt.exists():  # idempotent: a resumed run reuses the worktree
+        sh(["git", "worktree", "add", "-B", state["branch"], str(wt), f"origin/{_base(state)}"],
+           cwd=repo, check=True)
+    return {"worktree": str(wt), "history": [f"Worktree {wt}"]}
+
+
+# ---------------------------------------------------------------- 3. deterministic bump
+
+def bump_versions(state):
+    wt = Path(state["worktree"])
+    props = wt / "gradle.properties"
+    if not props.exists():
+        return {"history": ["No gradle.properties; leaving version ranges to the agent"]}
+    text, notes = bump_gradle_properties(props.read_text(), branch_of(state["target_build"]),
+                                         state.get("platform_version"))
+    props.write_text(text)
+    commit_all(wt, f"Widen compatibility to {state['target_version']} ({state['target_build']})")
+    return {"history": notes or ["Version range already covers the target"]}
+
+
+# ---------------------------------------------------------------- 4. build + Plugin Verifier
+
+def verify(state):
+    wt = Path(state["worktree"])
+    reports = wt / "build" / "reports" / "pluginVerifier"
+    shutil.rmtree(reports, ignore_errors=True)  # no stale reports from the previous attempt
+
+    rc, out = sh(state.get("verify_cmd") or DEFAULT_VERIFY, cwd=wt, timeout=2 * 3600)
+    problems = parse_verifier_reports(reports)
+    if rc != 0 and not has_blocking(problems):
+        problems.append({"kind": "build", "text": tail(out, 80), "source": "gradle"})
+
+    counts: dict[str, int] = {}
+    for p in problems:
+        counts[p["kind"]] = counts.get(p["kind"], 0) + 1
+    return {"build_ok": rc == 0, "problems": problems,
+            "history": [f"Verify (attempt {state.get('attempts', 0)}): exit {rc}, problems {counts or 'none'}"]}
+
+
+# ---------------------------------------------------------------- 5. coding agent
+
+def fix(state):
+    attempt = state.get("attempts", 0) + 1
+    rc, out = run_coding_agent(state["worktree"], build_fix_prompt(state))
+    changed = commit_all(state["worktree"],
+                         f"Fix compatibility with {state['target_version']} (agent attempt {attempt})")
+    history = [f"Agent attempt {attempt}: exit {rc}, {'changes committed' if changed else 'no changes'}"]
+    if out.strip():
+        history.append(summarize_agent_output(out))
+    return {"attempts": attempt, "decision": {},  # the maintainer's note has been used
+            "history": history}
+
+
+# ---------------------------------------------------------------- 6. independent review
+
+def review(state):
+    _, diff = sh(["git", "diff", f"origin/{_base(state)}...HEAD"], cwd=state["worktree"])
+    result = review_diff(diff, state)
+    return {"review": result,
+            "history": [f"Review: {result['verdict']} ({len(result['concerns'])} concerns)"]}
+
+
+# ---------------------------------------------------------------- 7. human gate
+
+def human_gate(state):
+    # Nothing with side effects before interrupt(): the node re-runs from the top on resume.
+    _, stat = sh(["git", "diff", "--stat", f"origin/{_base(state)}...HEAD"], cwd=state["worktree"])
+    decision = interrupt({
+        "question": f"Open a PR for {state['target_version']} compatibility?",
+        "branch": state["branch"],
+        "worktree": state["worktree"],
+        "diffstat": stat,
+        "review": state.get("review"),
+        "non_blocking": sorted({p["kind"] for p in state.get("problems", [])}),
+        "resume_with": {"action": "approve | revise | reject", "note": "optional, used by revise"},
+    })
+    return {"decision": decision, "history": [f"Maintainer: {decision.get('action')}"]}
+
+
+# ---------------------------------------------------------------- 8. ship / escalate
+
+def _pr_body(state, header: str) -> str:
+    review = state.get("review") or {}
+    lines = [header, "", f"**Review:** {review.get('verdict', 'n/a')} - {review.get('summary', '')}"]
+    lines += [f"- {c}" for c in review.get("concerns", [])]
+    leftover = [p for p in state.get("problems", []) if p["kind"] != "build"]
+    if leftover:
+        lines += ["", "<details><summary>Verifier findings</summary>", "", "```"]
+        lines += [f"[{p['kind']}] {p['text']}" for p in leftover[:100]] + ["```", "</details>"]
+    lines += ["", "<details><summary>Factory log</summary>", ""]
+    lines += [f"- {h.splitlines()[0]}" for h in state.get("history", []) if h.strip()]
+    lines += ["</details>"]
+    return "\n".join(lines)
+
+
+def _push_and_pr(state, title: str, body: str, draft: bool) -> str:
+    wt = state["worktree"]
+    # Plain push: detect_target checked the branch is new, so a conflict here should fail loudly.
+    sh(["git", "push", "-u", "origin", state["branch"]], cwd=wt, check=True)
+    cmd = ["gh", "pr", "create", "--base", _base(state), "--head", state["branch"],
+           "--title", title, "--body", body] + (["--draft"] if draft else [])
+    _, out = sh(cmd, cwd=wt, check=True)
+    return out.strip().splitlines()[-1]
+
+
+def open_pr(state):
+    v = state["target_version"]
+    url = _push_and_pr(state, f"Compatibility with {v}",
+                       _pr_body(state, f"Widens compatibility to {v} ({state['target_build']})."),
+                       draft=bool(state.get("auto_gate")))
+    return {"pr_url": url, "status": "pr_opened", "history": [f"PR opened: {url}"]}
+
+
+def escalate(state):
+    v = state["target_version"]
+    url = _push_and_pr(state, f"[needs human] Compatibility with {v}",
+                       _pr_body(state, f"The factory could not finish {v} compatibility "
+                                       f"after {state.get('attempts', 0)} agent attempts."),
+                       draft=True)
+    return {"pr_url": url, "status": "escalated", "history": [f"Escalated as draft PR: {url}"]}
+
+
+def finish(state):
+    if state.get("status") == "running":
+        return {"status": "rejected", "history": ["Stopped by maintainer"]}
+    return {}
