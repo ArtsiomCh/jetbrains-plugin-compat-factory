@@ -20,9 +20,13 @@ def after_detect(state) -> str:
 
 
 def after_verify(state) -> str:
-    if state.get("build_ok") and not has_blocking(state.get("problems", [])):
+    problems = state.get("problems", [])
+    if state.get("build_ok") and not has_blocking(problems):
         return "review" if _codex_phase(state) or state.get("has_changes", True) else "no_changes"
-    if _attempts_left(state):
+    # The verifier config doesn't cover the target: the agent can't fix that (guards keep it out of
+    # verifier settings), so don't spend fix attempts on it.
+    unverified = any(p["kind"] == "unverified" for p in problems)
+    if not unverified and _attempts_left(state):
         return "fix"
     return "reply_codex_review" if _codex_phase(state) else "escalate"
 

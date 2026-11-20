@@ -89,7 +89,7 @@ diff --git a/src/test/kotlin/BarTest.kt b/src/test/kotlin/BarTest.kt
 +    @Disabled
 """
     issues = guard_checks(diff)
-    assert any("pluginSinceBuild" in i for i in issues)
+    assert any("since-build" in i for i in issues)
     assert any("CI config" in i for i in issues)
     assert any("deleted" in i for i in issues)
     assert any("disabled" in i for i in issues)

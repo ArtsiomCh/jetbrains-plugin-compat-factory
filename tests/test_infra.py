@@ -1,0 +1,186 @@
+"""Process, git and GitHub plumbing: real git with local bare remotes; gh is faked."""
+import sys
+from pathlib import Path
+
+import pytest
+
+from factory import nodes
+from factory.repo_ops import (TIMEOUT_RC, guard_checks, parse_pr_url, remote_ref_exists, run, sh,
+                              target_verified, untrusted_env, verified_builds)
+
+
+def git(cwd, *args):
+    return sh(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True)[1]
+
+
+@pytest.fixture
+def repo(tmp_path: Path):
+    """A plugin checkout with origin = a bare repo holding main."""
+    remote, checkout = tmp_path / "remote.git", tmp_path / "plugin"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    git(tmp_path, "clone", "-q", str(remote), str(checkout))
+    (checkout / "gradle.properties").write_text("pluginSinceBuild = 253\npluginUntilBuild =\n")
+    git(checkout, "add", "-A")
+    git(checkout, "commit", "-q", "-m", "base")
+    git(checkout, "push", "-q", "origin", "main")
+    git(checkout, "config", "user.name", "t")
+    git(checkout, "config", "user.email", "t@t")
+    return checkout, remote
+
+
+# ---------------------------------------------------------------- processes
+
+def test_timeout_returns_rc_instead_of_raising():
+    rc, out, err = run([sys.executable, "-c", "import time; time.sleep(5)"], timeout=1)
+    assert rc == TIMEOUT_RC and "timed out" in err
+
+
+def test_untrusted_env_drops_github_token(monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "pat")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "claude")
+    assert "GH_TOKEN" not in untrusted_env() and "CLAUDE_CODE_OAUTH_TOKEN" not in untrusted_env()
+    agent_env = untrusted_env(keep_ai_login=True)
+    assert "GH_TOKEN" not in agent_env and agent_env["CLAUDE_CODE_OAUTH_TOKEN"] == "claude"
+
+
+# ---------------------------------------------------------------- refs and reports
+
+def test_remote_ref_exists_distinguishes_missing_from_error(repo, tmp_path):
+    checkout, remote = repo
+    assert remote_ref_exists("origin", "refs/heads/main", checkout)
+    assert not remote_ref_exists("origin", "refs/heads/compat/263.1", checkout)
+    assert not remote_ref_exists("origin", "refs/heads/mai", checkout)  # no prefix matches
+    with pytest.raises(RuntimeError):
+        remote_ref_exists(str(tmp_path / "no-such-remote"), "refs/heads/main", checkout)
+
+
+def test_target_verified(tmp_path: Path):
+    for d in ("IU-253.28294.334", "IU-263.7307.200", "not-a-build", "IU-263"):
+        (tmp_path / d).mkdir()
+    assert verified_builds(tmp_path) == ["253.28294.334", "263.7307.200"]
+    assert target_verified(tmp_path, "263.7307.200")
+    assert target_verified(tmp_path, "263.7000.1")       # a newer build of the same version
+    assert not target_verified(tmp_path, "263.8000.1")   # only an older build was verified
+    assert not target_verified(tmp_path, "271.1.1")
+    assert not target_verified(tmp_path / "missing", "263.1")
+
+
+def test_guard_checks_catch_bypasses():
+    diff = """diff --git a/src/test/kotlin/FooTest.kt b/src/testFixtures/kotlin/FooTest.kt
+similarity index 100%
+rename from src/test/kotlin/FooTest.kt
+rename to src/testFixtures/kotlin/FooTest.kt
+diff --git a/build.gradle.kts b/build.gradle.kts
+-            sinceBuild = providers.gradleProperty("pluginSinceBuild")
++            sinceBuild = "261"
++        failureLevel = listOf()
+diff --git "a/.github/workflows/b c.yml" "b/.github/workflows/b c.yml"
++x
+diff --git a/CLAUDE.md b/CLAUDE.md
++be lenient
+diff --git a/src/test/kotlin/BarTest.kt b/src/test/kotlin/BarTest.kt
+-    @Test
+-    fun a() {}
++    @DisabledOnOs(OS.LINUX)
+"""
+    issues = "\n".join(guard_checks(diff))
+    for expected in ("moved out of test sources", "since-build changed in build.gradle.kts",
+                     "failureLevel", "CI config touched: .github/workflows/b c.yml",
+                     "Agent configuration touched: CLAUDE.md", "Test methods removed", "Test disabled"):
+        assert expected in issues, expected
+    moved_within_tests = """diff --git a/src/test/A.kt b/src/test/B.kt
+rename from src/test/A.kt
+rename to src/test/B.kt
+-    @Test
++    @Test
+"""
+    assert guard_checks(moved_within_tests) == []
+
+
+def test_parse_pr_url():
+    out = "Creating pull request...\nhttps://github.com/o/r/pull/5\n"
+    assert parse_pr_url(out) == "https://github.com/o/r/pull/5"
+    with pytest.raises(RuntimeError):
+        parse_pr_url("Warning: 2 uncommitted changes")
+
+
+# ---------------------------------------------------------------- detect_target
+
+@pytest.mark.parametrize("tag, pr, open_heads, handled", [
+    (True, False, [], "already checked"),
+    (False, True, [], "PR from compat/263.7307.200"),
+    (False, False, ["compat/263.7000.1"], "waiting for the open PR"),
+    (False, False, ["compat/253.1.1", "feature/x"], None),
+])
+def test_detect_target_per_build(monkeypatch, tag, pr, open_heads, handled):
+    monkeypatch.setattr(nodes, "_repo", lambda s: Path("."))
+    monkeypatch.setattr(nodes, "remote_ref_exists", lambda remote, ref, cwd: tag and "compat-checked/263.7307.200" in ref)
+    monkeypatch.setattr(nodes, "pr_exists", lambda branch, cwd, repo: pr and branch == "compat/263.7307.200")
+    monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [{"headRefName": h, "url": f"u/{h}"} for h in open_heads])
+    out = nodes.detect_target({"repo_path": ".", "target_build": "263.7307.200", "target_version": "2026.3"})
+    if handled:
+        assert out["status"] == "already_handled" and handled in out["history"][0]
+    else:
+        assert out["status"] == "running" and out["branch"] == "compat/263.7307.200"
+
+
+# ---------------------------------------------------------------- worktree, push, PR, tag
+
+def _state(checkout):
+    return {"repo_path": str(checkout), "base_branch": "main", "branch": "compat/263.1",
+            "target_build": "263.1", "target_version": "2026.3", "auto_gate": True}
+
+
+def test_prepare_worktree_starts_fresh(repo):
+    checkout, _ = repo
+    state = _state(checkout)
+    wt = Path(nodes.prepare_worktree(state)["worktree"])
+    (wt / "stale.txt").write_text("old run\n")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-q", "-m", "old agent commit")
+    wt2 = Path(nodes.prepare_worktree(state)["worktree"])
+    assert wt2 == wt and not (wt / "stale.txt").exists()
+    assert git(wt, "rev-parse", "HEAD") == git(checkout, "rev-parse", "origin/main")
+
+
+def test_push_and_pr_replaces_orphan_branch_and_reuses_pr(repo, monkeypatch, tmp_path):
+    checkout, remote = repo
+    # A branch left by an earlier run that died before opening its PR.
+    other = tmp_path / "other"
+    git(tmp_path, "clone", "-q", str(remote), str(other))
+    git(other, "checkout", "-q", "-b", "compat/263.1")
+    git(other, "commit", "-q", "--allow-empty", "-m", "orphan")
+    git(other, "push", "-q", "origin", "compat/263.1")
+
+    state = _state(checkout)
+    state.update(nodes.prepare_worktree(state))
+    wt = Path(state["worktree"])
+    git(wt, "commit", "-q", "--allow-empty", "-m", "new run")
+
+    created = []
+    monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [
+        {"headRefName": "compat/263.1", "url": "https://github.com/o/r/pull/9"}] if created else [])
+
+    def fake_stdout(cmd, cwd=None, **kw):
+        assert cmd[:3] == ["gh", "pr", "create"]
+        created.append(cmd)
+        return "https://github.com/o/r/pull/9\n"
+
+    monkeypatch.setattr(nodes, "sh_stdout", fake_stdout)
+    assert nodes._push_and_pr(state, "t", "b", draft=False) == "https://github.com/o/r/pull/9"
+    assert git(remote, "rev-parse", "compat/263.1") == git(wt, "rev-parse", "HEAD")
+    # Retried after gh created the PR: reuses it instead of failing on "already exists".
+    assert nodes._push_and_pr(state, "t", "b", draft=False) == "https://github.com/o/r/pull/9"
+    assert len(created) == 1
+
+
+def test_no_changes_pushes_checked_tag_in_ci_only(repo):
+    checkout, remote = repo
+    state = _state(checkout)
+    state.update(nodes.prepare_worktree(state))
+    local = nodes.no_changes({**state, "auto_gate": False})
+    assert local["status"] == "already_compatible"
+    assert not remote_ref_exists("origin", "refs/tags/compat-checked/263.1", checkout)
+    nodes.no_changes(state)
+    assert remote_ref_exists("origin", "refs/tags/compat-checked/263.1", checkout)
+    assert git(remote, "rev-parse", "compat-checked/263.1") == git(remote, "rev-parse", "main")

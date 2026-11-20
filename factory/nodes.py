@@ -13,11 +13,11 @@ from .agents import (VERDICTS_FILE, build_codex_review_prompt, build_fix_prompt,
 from .codex_pr_review import (codex_activity, codex_findings, post_reply, pr_number, read_verdicts,
                               reply_text, review_finished)
 from .jetbrains import latest_release
-from .repo_ops import (bump_gradle_properties, branch_of, commit_all, commits_ahead,
-                       parse_verifier_reports, pr_exists, remote_branch_exists, has_blocking, sh, tail)
+from .repo_ops import (bump_gradle_properties, branch_of, commit_all, commits_ahead, has_blocking,
+                       head_sha, open_prs, parse_pr_url, parse_verifier_reports, pr_exists,
+                       remote_ref_exists, sh, sh_stdout, tail, target_verified, untrusted_env,
+                       verified_builds)
 
-DEFAULT_VERIFY = ["./gradlew", "--no-daemon", "--console=plain",
-                  "buildPlugin", "test", "verifyPlugin"]
 WORK_ROOT = Path(os.environ.get("FACTORY_WORK_ROOT", "/tmp/compat-factory"))
 
 
@@ -37,21 +37,41 @@ def _repo(state) -> Path:
     return dest
 
 
+def checked_tag(build: str) -> str:
+    """Marks a build verified with nothing to change. A tag, not a branch: one is pushed per
+    checked build, and tags stay out of the branch list."""
+    return f"compat-checked/{build}"
+
+
+def _same_ide_version(head_ref: str, build: str) -> bool:
+    if not head_ref.startswith("compat/"):
+        return False
+    try:
+        return branch_of(head_ref.removeprefix("compat/")) == branch_of(build)
+    except ValueError:
+        return False
+
+
 # ---------------------------------------------------------------- 1. what are we targeting?
 
 def detect_target(state):
+    """Every new build is checked, not just every new IDE version: bugfix and EAP builds can break
+    APIs too. Skips a build already checked (tag), or shipped/rejected (a PR from its branch in any
+    state), and waits while any compat PR for the same IDE version is still open."""
     version, build = state.get("target_version"), state.get("target_build")
     if not build:
         version, build = latest_release(state.get("product_code", "IIU"), state.get("channel", "release"))
-    version = version or f"build {branch_of(build)}"
-    branch = f"compat/{branch_of(build)}"
+    version = version or f"build {build}"
+    branch = f"compat/{build}"
 
-    remote = state.get("repo_url") or "origin"
-    cwd = None if state.get("repo_url") else _repo(state)
-    if remote_branch_exists(remote, branch, cwd):
-        handled = f"{branch} already exists on the remote"
-    elif pr_exists(branch, cwd, state.get("repo_url")):
+    repo_url = state.get("repo_url")
+    remote, cwd = repo_url or "origin", (None if repo_url else _repo(state))
+    if remote_ref_exists(remote, f"refs/tags/{checked_tag(build)}", cwd):
+        handled = f"build {build} was already checked (tag {checked_tag(build)})"
+    elif pr_exists(branch, cwd, repo_url):
         handled = f"a PR from {branch} already exists (open, merged or closed)"
+    elif pending := [p for p in open_prs(cwd, repo_url) if _same_ide_version(p["headRefName"], build)]:
+        handled = f"waiting for the open PR {pending[0]['url']} for the same IDE version"
     else:
         handled = None
     if handled:
@@ -67,11 +87,16 @@ def detect_target(state):
 
 def prepare_worktree(state):
     repo = _repo(state)
-    wt = repo.parent / ".compat-worktrees" / f"{repo.name}-{branch_of(state['target_build'])}"
+    wt = repo.parent / ".compat-worktrees" / f"{repo.name}-{state['target_build']}"
     sh(["git", "fetch", "--prune", "origin"], cwd=repo, check=True)
-    if not wt.exists():  # idempotent: a resumed run reuses the worktree
-        sh(["git", "worktree", "add", "-B", state["branch"], str(wt), f"origin/{_base(state)}"],
-           cwd=repo, check=True)
+    # Always fresh: a leftover worktree holds an older run's commits on an older base. A resumed
+    # run never gets here again, because the checkpoint is past this node.
+    if wt.exists():
+        sh(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
+        shutil.rmtree(wt, ignore_errors=True)
+    sh(["git", "worktree", "prune"], cwd=repo, check=True)
+    sh(["git", "worktree", "add", "-B", state["branch"], str(wt), f"origin/{_base(state)}"],
+       cwd=repo, check=True)
     return {"worktree": str(wt), "history": [f"Worktree {wt}"]}
 
 
@@ -91,15 +116,32 @@ def bump_versions(state):
 
 # ---------------------------------------------------------------- 4. build + Plugin Verifier
 
+def verify_command(wt: Path) -> list[str]:
+    # Absolute path: Windows CreateProcess resolves a relative program against the parent's
+    # directory, not cwd, and can't run the POSIX `gradlew` script at all.
+    wrapper = wt / ("gradlew.bat" if os.name == "nt" else "gradlew")
+    return [str(wrapper), "--no-daemon", "--console=plain", "buildPlugin", "test", "verifyPlugin"]
+
+
 def verify(state):
     wt = Path(state["worktree"])
     reports = wt / "build" / "reports" / "pluginVerifier"
     shutil.rmtree(reports, ignore_errors=True)  # no stale reports from the previous attempt
 
-    rc, out = sh(state.get("verify_cmd") or DEFAULT_VERIFY, cwd=wt, timeout=2 * 3600)
+    cmd = state.get("verify_cmd") or verify_command(wt)
+    if not Path(cmd[0]).is_absolute() and (wt / cmd[0]).exists():  # see verify_command
+        cmd = [str(wt / cmd[0]), *cmd[1:]]
+    # Gradle runs build code the agent may have edited: no GitHub or AI credentials.
+    rc, out = sh(cmd, cwd=wt, timeout=2 * 3600, env=untrusted_env())
     problems = parse_verifier_reports(reports)
     if rc != 0 and not has_blocking(problems):
         problems.append({"kind": "build", "text": tail(out, 80), "source": "gradle"})
+    elif rc == 0 and not target_verified(reports, state["target_build"]):
+        seen = ", ".join(verified_builds(reports)) or "none"
+        problems.append({"kind": "unverified", "source": "verifier", "text":
+                         f"No Plugin Verifier report for build {state['target_build']} or a newer "
+                         f"{branch_of(state['target_build'])} build (verified: {seen}). Add it to "
+                         "pluginVerification ides, or pass --verify-cmd."})
 
     counts: dict[str, int] = {}
     for p in problems:
@@ -166,14 +208,18 @@ def _pr_body(state, header: str) -> str:
 
 
 def _push_and_pr(state, title: str, body: str, draft: bool) -> str:
+    """Idempotent, so the node can be retried or resumed after any step succeeded."""
     wt = state["worktree"]
-    # Plain push (also in reply_codex_review): detect_target checked the branch is new, and only
-    # the factory pushes to it, so a conflict here should fail loudly.
-    sh(["git", "push", "-u", "origin", state["branch"]], cwd=wt, check=True)
-    cmd = ["gh", "pr", "create", "--base", _base(state), "--head", state["branch"],
-           "--title", title, "--body", body] + (["--draft"] if draft else [])
-    _, out = sh(cmd, cwd=wt, check=True)
-    return out.strip().splitlines()[-1]
+    # --force-with-lease: a branch left by a run that died before opening its PR is factory-owned
+    # (detect_target found no PR for it) and is replaced; the lease still refuses if the branch
+    # moved since prepare_worktree's fetch.
+    sh(["git", "push", "--force-with-lease", "-u", "origin", state["branch"]], cwd=wt, check=True)
+    existing = [p for p in open_prs(wt) if p["headRefName"] == state["branch"]]
+    if existing:
+        return existing[0]["url"]
+    out = sh_stdout(["gh", "pr", "create", "--base", _base(state), "--head", state["branch"],
+                     "--title", title, "--body", body] + (["--draft"] if draft else []), cwd=wt)
+    return parse_pr_url(out)
 
 
 def open_pr(state):
@@ -188,10 +234,10 @@ def open_pr(state):
 
 def escalate(state):
     v = state["target_version"]
-    url = _push_and_pr(state, f"[needs human] Compatibility with {v}",
-                       _pr_body(state, f"The factory could not finish {v} compatibility "
-                                       f"after {state.get('attempts', 0)} agent attempts."),
-                       draft=True)
+    unverified = [p for p in state.get("problems", []) if p["kind"] == "unverified"]
+    header = (f"The factory could not verify {v}: {unverified[0]['text']}" if unverified else
+              f"The factory could not finish {v} compatibility after {state.get('attempts', 0)} agent attempts.")
+    url = _push_and_pr(state, f"[needs human] Compatibility with {v}", _pr_body(state, header), draft=True)
     return {"pr_url": url, "status": "escalated", "history": [f"Escalated as draft PR: {url}"]}
 
 
@@ -204,28 +250,44 @@ def wait_codex_review(state):
     minutes = state.get("codex_review_wait", 0)
     pr, wt = pr_number(state["pr_url"]), state["worktree"]
     deadline = time.monotonic() + minutes * 60
-    while not review_finished(activity := codex_activity(pr, wt)):
+    last_error = ""
+    while True:
+        try:  # a GitHub hiccup must not end the wait: the PR is open and won't be revisited
+            activity = codex_activity(pr, wt)
+            if review_finished(activity):
+                break
+        except RuntimeError as e:
+            last_error = str(e).splitlines()[0]
         if time.monotonic() >= deadline:
-            return {"codex_findings": [],
-                    "history": [f"No Codex review within {minutes} min; check Code review is on for the repo"]}
+            note = f"; last GitHub error: {last_error}" if last_error else ""
+            return {"codex_findings": [], "history": [
+                f"No Codex review within {minutes} min; check Code review is on for the repo{note}"]}
         time.sleep(CODEX_POLL_SECONDS)
     findings = codex_findings(activity["inline"])
     return {"codex_findings": findings, "history": [f"Codex review: {len(findings)} inline comment(s)"]}
 
 
 def address_codex_review(state):
-    wt = state["worktree"]
-    _, head = sh(["git", "rev-parse", "HEAD"], cwd=wt, check=True)
-    rc, out = run_coding_agent(wt, build_codex_review_prompt(state, state["codex_findings"]))
-    verdicts = read_verdicts(Path(wt) / VERDICTS_FILE)  # before commit_all, which would commit it
-    changed = commit_all(wt, f"Address Codex review of {state['target_version']} compatibility")
-    fixed = sum(v.get("verdict") == "fixed" for v in verdicts)
-    history = [f"Codex comments: agent exit {rc}, {fixed}/{len(state['codex_findings'])} judged real, "
+    wt, findings = state["worktree"], state["codex_findings"]
+    # The pushed PR head, not local HEAD: on a re-run after the agent committed, HEAD would already
+    # hold the unverified fix.
+    pr_head = sh_stdout(["git", "rev-parse", f"origin/{state['branch']}"], cwd=wt).strip()
+    rc, out = run_coding_agent(wt, build_codex_review_prompt(state, findings))
+    verdicts = read_verdicts(Path(wt) / VERDICTS_FILE, {f["id"] for f in findings})  # before commit_all
+    commit_all(wt, f"Address Codex review of {state['target_version']} compatibility")
+    changed = head_sha(wt) != pr_head  # also counts commits the agent made itself
+    fixed = sum(v["verdict"] == "fixed" for v in verdicts)
+    history = [f"Codex comments: agent exit {rc}, {fixed}/{len(findings)} judged real, "
                f"{'changes committed' if changed else 'no changes'}"]
+    if changed and not fixed:
+        # This phase only fixes confirmed comments; edits without one don't ride along.
+        sh(["git", "reset", "--hard", pr_head], cwd=wt, check=True)
+        changed = False
+        history.append("Dropped the agent's edits: no comment was judged real")
     if out.strip():
         history.append(summarize_agent_output(out))
     # attempts restarts: the fix loop after this verify gets its own budget.
-    return {"phase": "codex_review", "pr_head": head.split()[0], "attempts": 0,
+    return {"phase": "codex_review", "pr_head": pr_head, "attempts": 0,
             "codex_verdicts": verdicts, "codex_changed": changed, "history": history}
 
 
@@ -236,32 +298,43 @@ def reply_codex_review(state):
     changed = bool(state.get("codex_changed"))
     passed = (changed and state.get("build_ok") and not has_blocking(state.get("problems", []))
               and (state.get("review") or {}).get("verdict") == "approve")
-    sha = None
+    sha, dropped = None, None
     if passed:
-        sh(["git", "push", "origin", state["branch"]], cwd=wt, check=True)
-        _, out = sh(["git", "rev-parse", "--short", "HEAD"], cwd=wt, check=True)
-        sha = out.split()[0]
+        try:
+            # Plain push: if someone pushed to the PR meanwhile, the fix was built on a stale head.
+            sh(["git", "push", "origin", state["branch"]], cwd=wt, check=True)
+            sha = head_sha(wt, short=True)
+        except RuntimeError:
+            dropped = "the PR branch changed while the fix was being made"
     elif changed:
+        dropped = "the fix didn't pass the build, Plugin Verifier or review checks"
+    if dropped:
         sh(["git", "reset", "--hard", state["pr_head"]], cwd=wt, check=True)
 
-    verdicts = {str(v["id"]): v for v in state.get("codex_verdicts", [])}
+    verdicts = {v["id"]: v for v in state.get("codex_verdicts", [])}
+    failed = 0
     for f in state.get("codex_findings", []):
-        post_reply(pr, f["id"], reply_text(verdicts.get(str(f["id"])), sha, changed and not passed), wt)
-    outcome = f"pushed {sha}" if sha else ("fixes dropped" if changed else "no code changes")
-    return {"history": [f"Codex review handled: {outcome}, replied to {len(state.get('codex_findings', []))} comment(s)"]}
+        try:  # one failed reply must not stop the others
+            post_reply(pr, f["id"], reply_text(verdicts.get(f["id"]), sha, dropped), wt)
+        except RuntimeError:
+            failed += 1
+    outcome = f"pushed {sha}" if sha else (f"fixes dropped ({dropped})" if dropped else "no code changes")
+    replied = len(state.get("codex_findings", [])) - failed
+    return {"history": [f"Codex review handled: {outcome}, replied to {replied} comment(s)"
+                        + (f", {failed} replies failed" if failed else "")]}
 
 
 def no_changes(state):
     """Verified clean with nothing to commit: the range already covers the target (open-ended
     pluginUntilBuild, or a merged bump), so there is no PR to open."""
-    v = state["target_version"]
+    v, build = state["target_version"], state["target_build"]
     if not state.get("auto_gate"):
         return {"status": "already_compatible", "history": [f"Already compatible with {v}; nothing to ship"]}
-    # Scheduled runs skip a target only if its branch or PR exists; without this marker the next
-    # run would build and verify the same target again.
-    sh(["git", "push", "origin", state["branch"]], cwd=state["worktree"], check=True)
+    # Scheduled runs skip a build only if its tag or PR exists; without the tag the next run would
+    # build and verify the same build again. HEAD is the base commit here.
+    sh(["git", "push", "origin", f"HEAD:refs/tags/{checked_tag(build)}"], cwd=state["worktree"], check=True)
     return {"status": "already_compatible",
-            "history": [f"Already compatible with {v}; pushed {state['branch']} as a marker"]}
+            "history": [f"Already compatible with {v} ({build}); pushed tag {checked_tag(build)}"]}
 
 
 def finish(state):

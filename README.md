@@ -8,10 +8,11 @@ and then opens a PR.
 ```mermaid
 flowchart LR
     S([new IDE build]) --> D[detect_target]
-    D -->|branch or PR exists| X([done])
+    D -->|build checked, PR exists or pending| X([done])
     D --> W[prepare_worktree] --> B[bump_versions] --> V[verify<br/>build · test · verifyPlugin]
     V -->|clean| R[review<br/>guards + other model]
-    V -->|clean, nothing committed| N[no_changes<br/>CI: push marker branch]
+    V -->|clean, nothing committed| N[no_changes<br/>CI: push compat-checked tag]
+    V -->|target build not verified| E
     V -->|problems, attempts left| F[fix<br/>coding agent]
     V -->|out of attempts| E[escalate<br/>draft PR]
     F --> V
@@ -35,11 +36,13 @@ After `address_codex_review`, verify and review run again on the Codex fixes and
 | Deterministic work stays deterministic | Version bump, verifier parsing and guards are plain Python (`repo_ops.py`), with no LLM involved |
 | Agents are wrapped, not rebuilt | `fix` shells out to Claude Code (`claude -p`) or Codex (`codex exec`) in an isolated git worktree |
 | Subscriptions, not API keys | Both the coder and the reviewer are CLIs (`claude`, `codex`) running on their own login |
-| The generator doesn't grade itself | `review` runs a fresh read-only session (`codex exec`, or `claude -p` with only Read/Glob/Grep) with a JSON output schema, plus hard guards the agent can't argue with: no `pluginSinceBuild` change, no `.github/` edits, no deleted or `@Disabled` tests. CI uses Claude for both, so Codex's GitHub PR review is the cross-vendor check |
+| The generator doesn't grade itself | `review` runs a fresh read-only session (`codex exec`, or `claude -p` with only Read/Glob/Grep) with a JSON output schema, plus hard guards the agent can't argue with: no since-build change anywhere, no `failureLevel` change, no `.github/` or agent-config (`CLAUDE.md`, `AGENTS.md`, `.claude/`, `.codex/`) edits, no deleted, moved-out, disabled or removed tests. They are line heuristics over the diff (`guard_checks`), so they catch the obvious cases and the reviewer covers the rest. CI uses Claude for both, so Codex's GitHub PR review is the cross-vendor check |
 | Second opinion is checked, not obeyed | Each Codex PR comment is judged by the agent against the code; only confirmed issues are fixed, the fixes must pass verify and review again or they are dropped, and every comment gets a reply saying which |
 | Bounded loops | `max_fix_attempts` (default 3) for both build failures and review concerns, then escalate as a draft PR. One Codex review round per PR |
 | Human in the loop | `human_gate` calls `interrupt()`. The run is checkpointed and can be resumed hours later |
-| Idempotent triggers | Skips a target if `compat/<branch>` exists on the remote or a PR from it exists in any state (merged, closed or open), so a daily cron is safe after a merge deletes the branch. When the target needs no change (e.g. open-ended `pluginUntilBuild`), CI pushes `compat/<branch>` at the base commit, without a PR, as the "already checked" marker |
+| Every new build is checked | Targets are exact builds (`compat/263.7307.200`), not IDE versions: bugfix and EAP builds can break APIs too. A build is skipped if tag `compat-checked/<build>` exists, or a PR from its branch exists in any state (merged, closed or open), so a daily cron is safe after a merge deletes the branch. While any compat PR for the same IDE version is open, newer builds wait. When a build needs no change (e.g. open-ended `pluginUntilBuild`), CI pushes the tag at the base commit as the "already checked" marker |
+| Verification must cover the target | A clean verify counts only if the verifier wrote a report for the target build or a newer one of the same version. Otherwise the run escalates instead of shipping or tagging an unchecked build |
+| Agent code runs without publish rights | The agents and Gradle get an environment without the GitHub token (`untrusted_env`); CI checkouts don't persist credentials, and pushes go through `gh auth setup-git`. The Claude reviewer runs with `--safe-mode`, so hooks or CLAUDE.md written by the coder don't load |
 | Auditable | Every node appends to `history`, which goes into the PR body |
 
 ## Files
@@ -70,6 +73,7 @@ export $(grep -v '^#' .env | xargs)
 python run.py start --repo ../terminalinker --base master                # latest release; asks you at the gate
 python run.py start --repo ../terminalinker --base master --channel eap  # track EAP builds instead
 python run.py start --repo ../terminalinker --base master --no-wait      # pause at the gate and exit
+python run.py start --repo ../terminalinker --base master --verify-cmd "./gradlew verifyPlugin"   # custom verification
 python run.py resume --thread compat-1a2b3c4d --action revise --note "use the new ProjectActivity API"
 pytest
 ```

@@ -10,7 +10,7 @@ import json
 import os
 from pathlib import Path
 
-from .repo_ops import sh
+from .repo_ops import sh_stdout
 
 # Unconfirmed login of the Codex GitHub app; any Bot whose login contains "codex" also counts.
 DEFAULT_CODEX_BOTS = "chatgpt-codex-connector[bot]"
@@ -30,8 +30,7 @@ def is_codex(user: dict | None) -> bool:
 
 
 def _gh_json(path: str, cwd: str | Path):
-    _, out = sh(["gh", "api", path], cwd=cwd, check=True)
-    return json.JSONDecoder().raw_decode(out.lstrip())[0]  # stdout first; stderr may follow
+    return json.loads(sh_stdout(["gh", "api", path], cwd=cwd, timeout=300))
 
 
 def codex_activity(pr: int, cwd: str | Path) -> dict[str, list[dict]]:
@@ -53,27 +52,42 @@ def codex_findings(inline: list[dict]) -> list[dict]:
             for c in inline if is_codex(c.get("user")) and not c.get("in_reply_to_id")]
 
 
-def read_verdicts(path: Path) -> list[dict]:
-    """The agent's verdicts file, deleted so it is never committed. Missing or malformed -> []."""
+VERDICTS = ("fixed", "not_an_issue")
+
+
+def read_verdicts(path: Path, finding_ids: set[int]) -> list[dict]:
+    """The agent's verdicts for known comments, deleted so it is never committed. Entries with an
+    unknown id or verdict are dropped (those comments get the no-verdict reply); missing or
+    malformed file -> []."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
     finally:
         path.unlink(missing_ok=True)
-    return [v for v in data if isinstance(v, dict) and "id" in v] if isinstance(data, list) else []
+    verdicts = []
+    for v in data if isinstance(data, list) else []:
+        if not isinstance(v, dict) or v.get("verdict") not in VERDICTS:
+            continue
+        try:
+            vid = int(v.get("id"))
+        except (TypeError, ValueError):
+            continue
+        if vid in finding_ids:
+            verdicts.append({"id": vid, "verdict": v["verdict"], "reason": str(v.get("reason") or "")})
+    return verdicts
 
 
-def reply_text(verdict: dict | None, fix_sha: str | None, discarded: bool) -> str:
+def reply_text(verdict: dict | None, fix_sha: str | None, dropped: str | None) -> str:
+    """dropped: why the fixes weren't pushed, e.g. "the fix didn't pass the ... checks"."""
     reason = (verdict or {}).get("reason", "").strip()
     kind = (verdict or {}).get("verdict")
     if kind == "not_an_issue":
         text = f"Not changed: {reason}"
     elif kind == "fixed" and fix_sha:
         text = f"Fixed in {fix_sha}. {reason}"
-    elif kind == "fixed" and discarded:
-        text = ("Confirmed, but the fix didn't pass the build, Plugin Verifier or review checks, "
-                f"so it wasn't pushed. Left for a human. {reason}")
+    elif kind == "fixed" and dropped:
+        text = f"Confirmed, but {dropped}, so it wasn't pushed. Left for a human. {reason}"
     elif kind == "fixed":
         text = f"Marked as fixed, but no code changed. Left for a human. {reason}"
     else:
@@ -82,5 +96,5 @@ def reply_text(verdict: dict | None, fix_sha: str | None, discarded: bool) -> st
 
 
 def post_reply(pr: int, comment_id: int, body: str, cwd: str | Path) -> None:
-    sh(["gh", "api", "-X", "POST", f"repos/{{owner}}/{{repo}}/pulls/{pr}/comments/{comment_id}/replies",
-        "-f", f"body={body}"], cwd=cwd, check=True)
+    sh_stdout(["gh", "api", "-X", "POST", f"repos/{{owner}}/{{repo}}/pulls/{pr}/comments/{comment_id}/replies",
+               "-f", f"body={body}"], cwd=cwd, timeout=300)

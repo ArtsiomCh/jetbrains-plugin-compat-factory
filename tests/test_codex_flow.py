@@ -69,11 +69,15 @@ def run_codex_phase(state):
 VERDICTS = [{"id": 11, "verdict": "fixed", "reason": "Fixed it."},
             {"id": 12, "verdict": "not_an_issue", "reason": "Guarded already."}]
 
+# A passing verify must leave a verifier report for the target build (263.1), see target_verified.
+VERIFY_OK = [sys.executable, "-c",
+             "import os; os.makedirs('build/reports/pluginVerifier/IU-263.1', exist_ok=True)"]
+
 
 def test_fix_passes_checks_is_pushed_and_replied(pr_worktree, monkeypatch):
     state, wt, remote, replies = pr_worktree
     monkeypatch.setattr(nodes, "run_coding_agent", fake_agent(VERDICTS))
-    state["verify_cmd"] = [sys.executable, "-c", "pass"]
+    state["verify_cmd"] = VERIFY_OK
     run_codex_phase(state)
 
     head = git(wt, "rev-parse", "--short", "HEAD").strip()
@@ -94,7 +98,65 @@ def test_fix_failing_checks_is_dropped(pr_worktree, monkeypatch):
 
     assert git(remote, "rev-parse", "compat/263").strip() == pushed
     assert git(wt, "rev-parse", "HEAD").strip() == pushed
-    assert "wasn't pushed" in replies[0][1] and replies[1][1].endswith("Guarded already.")
+    assert "didn't pass" in replies[0][1] and replies[1][1].endswith("Guarded already.")
+
+
+def test_unverified_target_drops_fix(pr_worktree, monkeypatch):
+    state, wt, remote, replies = pr_worktree
+    pushed = git(remote, "rev-parse", "compat/263").strip()
+    monkeypatch.setattr(nodes, "run_coding_agent", fake_agent(VERDICTS))
+    state["verify_cmd"] = [sys.executable, "-c", "pass"]  # exit 0, but no report for 263.1
+    state = {**state, **nodes.address_codex_review(state)}
+    state = {**state, **nodes.verify(state)}
+    assert [p["kind"] for p in state["problems"]] == ["unverified"]
+    assert routes.after_verify(state) == "reply_codex_review"  # no fix attempts spent on it
+    nodes.reply_codex_review(state)
+    assert git(remote, "rev-parse", "compat/263").strip() == pushed
+
+
+def test_edits_without_a_confirmed_comment_are_dropped(pr_worktree, monkeypatch):
+    state, wt, remote, replies = pr_worktree
+    pushed = git(remote, "rev-parse", "compat/263").strip()
+    verdicts = [{"id": 11, "verdict": "not_an_issue", "reason": "No."}]  # 12: no verdict
+    monkeypatch.setattr(nodes, "run_coding_agent", fake_agent(verdicts))  # but it edits anyway
+    state = {**state, **nodes.address_codex_review(state)}
+    assert state["codex_changed"] is False
+    assert git(wt, "rev-parse", "HEAD").strip() == pushed
+    nodes.reply_codex_review(state)
+    assert [b for _, b in replies] == ["compat-factory: Not changed: No.",
+                                       "compat-factory: No verdict on this comment. Left for a human."]
+
+
+def test_agent_own_commit_counts_as_change(pr_worktree, monkeypatch):
+    state, wt, remote, replies = pr_worktree
+
+    def committing_agent(worktree, prompt):
+        fake_agent(VERDICTS)(worktree, prompt)
+        Path(worktree, VERDICTS_FILE).rename(Path(worktree).parent / "v.json")  # keep it out of the commit
+        git(worktree, "commit", "-qam", "agent's own commit")
+        Path(worktree).parent.joinpath("v.json").rename(Path(worktree, VERDICTS_FILE))
+        return 0, "done"
+
+    monkeypatch.setattr(nodes, "run_coding_agent", committing_agent)
+    state = {**state, **nodes.address_codex_review(state)}
+    assert state["codex_changed"] is True and routes.after_address_codex(state) == "verify"
+
+
+def test_push_rejected_when_pr_moved(pr_worktree, monkeypatch, tmp_path):
+    state, wt, remote, replies = pr_worktree
+    monkeypatch.setattr(nodes, "run_coding_agent", fake_agent(VERDICTS))
+    state["verify_cmd"] = VERIFY_OK
+    other = tmp_path / "other"
+    git(tmp_path, "clone", "-q", "-b", "compat/263", str(remote), str(other))
+    (other / "README").write_text("maintainer edit\n")
+    git(other, "add", "-A")
+    git(other, "commit", "-q", "-m", "maintainer")
+    git(other, "push", "-q", "origin", "compat/263")
+    moved = git(remote, "rev-parse", "compat/263").strip()
+
+    run_codex_phase(state)
+    assert git(remote, "rev-parse", "compat/263").strip() == moved
+    assert "PR branch changed" in replies[0][1]
 
 
 def test_no_code_change_goes_straight_to_replies(pr_worktree, monkeypatch):

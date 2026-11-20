@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shlex
 import uuid
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -61,6 +63,9 @@ def main() -> None:
     s.add_argument("--auto-gate", action="store_true")
     s.add_argument("--codex-review-wait", type=int, default=0,
                    help="minutes to wait for Codex's GitHub review of the PR, then address it; 0 = skip")
+    s.add_argument("--verify-cmd",
+                   help="replaces `gradlew --no-daemon --console=plain buildPlugin test verifyPlugin`; "
+                        "runs in the worktree, and a relative program path is resolved there")
     s.add_argument("--no-wait", action="store_true")
     s.add_argument("--thread")
 
@@ -81,6 +86,8 @@ def main() -> None:
             for key in ("target_build", "target_version", "platform_version"):
                 if getattr(args, key):
                     inp[key] = getattr(args, key)
+            if args.verify_cmd:
+                inp["verify_cmd"] = shlex.split(args.verify_cmd, posix=os.name != "nt")
             config = {"configurable": {"thread_id": args.thread or f"compat-{uuid.uuid4().hex[:8]}"}}
             drive(graph, inp, config, interactive=not (args.no_wait or args.auto_gate))
         else:

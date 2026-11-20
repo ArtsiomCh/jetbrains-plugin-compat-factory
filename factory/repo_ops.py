@@ -1,6 +1,8 @@
 """Deterministic repo operations: no LLM and no LangGraph, so they are unit-testable alone."""
 from __future__ import annotations
 
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -8,8 +10,8 @@ from pathlib import Path
 
 # Problems that must be gone before the change can ship. invalid-plugin is blocking here because
 # verifyPlugin's default failureLevel (COMPATIBILITY_PROBLEMS only, IntelliJ Platform Gradle Plugin
-# 2.18.1) lets an invalid plugin exit 0.
-BLOCKING_KINDS = {"build", "compatibility", "invalid-plugin"}
+# 2.18.1) lets an invalid plugin exit 0. "unverified": no verifier report covers the target build.
+BLOCKING_KINDS = {"build", "compatibility", "invalid-plugin", "unverified"}
 
 # Per-category files in <ide>/plugins/<id>/<version>/. Names from verifier-cli 1.411
 # (DirectoryBasedPluginVerificationReportage); dependencies, telemetry and
@@ -27,29 +29,72 @@ REPORT_KINDS = {
     "non-extendable-api-usages": "non-extendable",
 }
 
+TIMEOUT_RC = 124
 
-def sh(cmd: list[str], cwd: str | Path | None = None, timeout: int = 3600,
-       check: bool = False, input: str | None = None) -> tuple[int, str]:
+# ---------------------------------------------------------------- processes
+
+GITHUB_SECRETS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+AI_SECRETS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY")
+
+
+def untrusted_env(keep_ai_login: bool = False) -> dict[str, str]:
+    """Environment for processes that run agent-written code (the agents, Gradle). Without the
+    GitHub token, build code the agent edited can't push or call the API as the maintainer; the
+    agent CLI itself keeps its own login when keep_ai_login."""
+    drop = set(GITHUB_SECRETS) | (set() if keep_ai_login else set(AI_SECRETS))
+    return {k: v for k, v in os.environ.items() if k.upper() not in drop}
+
+
+def run(cmd: list[str], cwd: str | Path | None = None, timeout: int = 3600,
+        input: str | None = None, env: dict[str, str] | None = None) -> tuple[int, str, str]:
+    """(returncode, stdout, stderr). A timeout returns TIMEOUT_RC instead of raising, so a hung
+    build or agent becomes a problem the graph can route, not a crash."""
     # Windows CreateProcess finds only .exe on PATH; npm CLIs like codex are .cmd shims.
-    # Bare names only: a relative path like ./gradlew would resolve against our cwd, not `cwd`.
+    # Bare names only: a path is used as given (pass absolute paths, see nodes.verify_command).
     if not any(sep in cmd[0] for sep in "/\\"):
         cmd = [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
-    # Explicit UTF-8: the Windows default (cp1252) can't encode every diff or agent output.
-    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=timeout, input=input)
-    out = p.stdout + p.stderr
-    if check and p.returncode != 0:
-        raise RuntimeError(f"{' '.join(cmd)} failed ({p.returncode}):\n{tail(out)}")
-    return p.returncode, out
+    try:
+        # Explicit UTF-8: the Windows default (cp1252) can't encode every diff or agent output.
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout, input=input, env=env)
+    except subprocess.TimeoutExpired as e:
+        # TimeoutExpired carries bytes even with text=True.
+        decode = lambda b: b.decode("utf-8", "replace") if isinstance(b, bytes) else (b or "")
+        return TIMEOUT_RC, decode(e.stdout), decode(e.stderr) + f"\n[timed out after {timeout} s]"
+    return p.returncode, p.stdout, p.stderr
+
+
+def sh(cmd: list[str], cwd: str | Path | None = None, timeout: int = 3600, check: bool = False,
+       input: str | None = None, env: dict[str, str] | None = None) -> tuple[int, str]:
+    """(returncode, stdout + stderr) for logs and agents. Parse only sh_stdout's output."""
+    rc, out, err = run(cmd, cwd, timeout, input, env)
+    if check and rc != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed ({rc}):\n{tail(out + err)}")
+    return rc, out + err
+
+
+def sh_stdout(cmd: list[str], cwd: str | Path | None = None, timeout: int = 3600,
+              input: str | None = None, env: dict[str, str] | None = None) -> str:
+    """stdout of a command that must succeed; stderr only goes into the error."""
+    rc, out, err = run(cmd, cwd, timeout, input, env)
+    if rc != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed ({rc}):\n{tail(out + err)}")
+    return out
 
 
 def tail(text: str, lines: int = 120) -> str:
     return "\n".join(text.splitlines()[-lines:])
 
 
+# ---------------------------------------------------------------- builds
+
 def branch_of(build: str) -> int:
     """'253.28294.334' -> 253, '253.*' -> 253."""
     return int(build.strip().split(".")[0])
+
+
+def build_tuple(build: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in build.strip().split(".") if x.isdigit())
 
 
 # ---------------------------------------------------------------- gradle.properties
@@ -108,27 +153,79 @@ def parse_verifier_reports(root: Path, max_lines: int = 40) -> list[dict]:
     return problems
 
 
+_IDE_DIR = re.compile(r"^[A-Za-z]+-(\d+(?:\.\d+)+)$")  # IU-263.7307.200
+
+
+def verified_builds(root: Path) -> list[str]:
+    if not root.is_dir():
+        return []
+    return sorted(m.group(1) for d in root.iterdir() if d.is_dir() and (m := _IDE_DIR.match(d.name)))
+
+
+def target_verified(root: Path, target_build: str) -> bool:
+    """A report for the target build, or a newer build of the same branch. Without it a clean
+    verify proves nothing: the verifier config may not include the target at all (EAP, pinned ides)."""
+    target = build_tuple(target_build)
+    return any(b[0] == target[0] and b >= target for b in map(build_tuple, verified_builds(root)))
+
+
 def has_blocking(problems: list[dict]) -> bool:
     return any(p["kind"] in BLOCKING_KINDS for p in problems)
 
 
 # ---------------------------------------------------------------- guards on the agent's diff
 
+_DIFF_HEADER = re.compile(r'^diff --git "?a/(.*?)"? "?b/(.*?)"?$')
+_TEST_PATH = re.compile(r"(^|/)(test|tests|testData|test-data)/")
+# Files the agents and the reviewer load as instructions or hooks: an agent editing them could
+# steer the reviewer or widen its own permissions.
+_AGENT_CONFIG = re.compile(r"(^|/)(CLAUDE\.md|AGENTS\.md|\.claude/|\.codex/|\.mcp\.json)")
+
+
 def guard_checks(diff: str) -> list[str]:
-    """Hard rules the coding agent cannot talk its way around. Returns violations."""
+    """Hard rules the coding agent cannot talk its way around. Returns violations.
+
+    Line-based heuristics over `git diff` output: they catch the obvious ways to narrow the
+    supported range or weaken tests, and the LLM reviewer covers the rest.
+    """
     issues: list[str] = []
-    current = ""
+    paths: tuple[str, ...] = ()
+    rename_from = ""
+    tests_added = tests_removed = 0
     for line in diff.splitlines():
-        if line.startswith("diff --git "):
-            current = line.split(" b/", 1)[-1]
-            if current.startswith(".github/"):
-                issues.append(f"CI config touched: {current}")
-        elif line.startswith("deleted file mode") and "/test/" in f"/{current}":
+        if m := _DIFF_HEADER.match(line):
+            paths = m.groups()
+            for p in paths:
+                if p.startswith(".github/"):
+                    issues.append(f"CI config touched: {p}")
+                if _AGENT_CONFIG.search(p):
+                    issues.append(f"Agent configuration touched: {p}")
+            continue
+        current = paths[-1] if paths else ""
+        if line.startswith("deleted file mode") and _TEST_PATH.search(current):
             issues.append(f"Test file deleted: {current}")
-        elif re.match(r"^[+-]\s*pluginSinceBuild\s*=", line):
-            issues.append("pluginSinceBuild changed (factory must not narrow compatibility)")
-        elif line.startswith("+") and not line.startswith("+++") and re.search(r"@(Ignore|Disabled)\b", line):
-            issues.append(f"Test disabled in {current}")
+        elif line.startswith("rename from "):
+            rename_from = line[len("rename from "):].strip('"')
+        elif line.startswith("rename to "):
+            if _TEST_PATH.search(rename_from) and not _TEST_PATH.search(line[len("rename to "):].strip('"')):
+                issues.append(f"Test file moved out of test sources: {rename_from}")
+        elif line.startswith(("+++", "---")):
+            continue
+        elif line.startswith(("+", "-")):
+            body = line[1:]
+            if re.search(r"(?i)since-?build", body):
+                issues.append(f"since-build changed in {current} (factory must not narrow compatibility)")
+            if "failureLevel" in body:
+                issues.append(f"Plugin Verifier failureLevel changed in {current}")
+            if line.startswith("+") and re.search(r"@(Ignore|Disabled\w*)\b", body):
+                issues.append(f"Test disabled in {current}")
+            if re.match(r"\s*@Test\b", body):
+                if line.startswith("+"):
+                    tests_added += 1
+                else:
+                    tests_removed += 1
+    if tests_removed > tests_added:
+        issues.append(f"Test methods removed: {tests_removed - tests_added} more @Test removed than added")
     return sorted(set(issues))
 
 
@@ -148,19 +245,44 @@ def commit_all(worktree: str | Path, message: str) -> bool:
     return True
 
 
-def remote_branch_exists(remote: str, branch: str, cwd: str | Path | None) -> bool:
-    _, out = sh(["git", "ls-remote", "--heads", remote, branch], cwd=cwd)
-    return bool(out.strip())
+def head_sha(worktree: str | Path, short: bool = False) -> str:
+    return sh_stdout(["git", "rev-parse", *(["--short"] if short else []), "HEAD"], cwd=worktree).strip()
+
+
+def commits_ahead(worktree: str | Path, base_ref: str) -> int:
+    return int(sh_stdout(["git", "rev-list", "--count", f"{base_ref}..HEAD"], cwd=worktree).split()[0])
+
+
+def remote_ref_exists(remote: str, ref: str, cwd: str | Path | None) -> bool:
+    """Full ref name, e.g. refs/heads/compat/263.1.2. Raises when the remote can't be read: an
+    error must not look like "already handled", which would skip the target silently."""
+    rc, out, err = run(["git", "ls-remote", "--exit-code", remote, ref], cwd=cwd, timeout=300)
+    if rc == 2:  # --exit-code: no matching ref
+        return False
+    if rc != 0:
+        raise RuntimeError(f"git ls-remote {remote} {ref} failed ({rc}):\n{tail(out + err)}")
+    return any(line.split("\t")[-1] == ref for line in out.splitlines())
+
+
+# ---------------------------------------------------------------- GitHub PRs
+
+def _gh_pr_list(args: list[str], cwd: str | Path | None, repo: str | None) -> list[dict]:
+    out = sh_stdout(["gh", "pr", "list", *args, *(["--repo", repo] if repo else [])], cwd=cwd, timeout=300)
+    return json.loads(out or "[]")
 
 
 def pr_exists(branch: str, cwd: str | Path | None, repo: str | None = None) -> bool:
     """Any state: a merged PR's branch is often deleted, and a closed one means the maintainer said no."""
-    cmd = ["gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "1",
-           "--json", "number", "--jq", "length"]
-    _, out = sh(cmd + (["--repo", repo] if repo else []), cwd=cwd, check=True)
-    return int(out.split()[0]) > 0  # stdout comes first in sh's output
+    return bool(_gh_pr_list(["--head", branch, "--state", "all", "--limit", "1", "--json", "number"],
+                            cwd, repo))
 
 
-def commits_ahead(worktree: str | Path, base_ref: str) -> int:
-    _, out = sh(["git", "rev-list", "--count", f"{base_ref}..HEAD"], cwd=worktree, check=True)
-    return int(out.split()[0])
+def open_prs(cwd: str | Path | None, repo: str | None = None) -> list[dict]:
+    return _gh_pr_list(["--state", "open", "--limit", "200", "--json", "number,headRefName,url"], cwd, repo)
+
+
+def parse_pr_url(text: str) -> str:
+    urls = re.findall(r"https://\S+/pull/\d+", text)
+    if not urls:
+        raise RuntimeError(f"No PR URL in gh output:\n{tail(text, 20)}")
+    return urls[-1]
