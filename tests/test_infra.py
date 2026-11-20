@@ -5,8 +5,10 @@ from pathlib import Path
 import pytest
 
 from factory import nodes
-from factory.repo_ops import (TIMEOUT_RC, SetupError, guard_checks, parse_pr_url, remote_ref_exists,
-                              run, sh, target_verified, untrusted_env, verified_builds)
+from factory.agents import run_coding_agent
+from factory.repo_ops import (LAUNCH_FAILED_RC, TIMEOUT_RC, SetupError, guard_checks, parse_pr_url,
+                              remote_ref_exists, run, sh, target_verified, untrusted_env,
+                              verified_builds)
 
 
 def git(cwd, *args):
@@ -33,6 +35,26 @@ def repo(tmp_path: Path):
 def test_timeout_returns_rc_instead_of_raising():
     rc, out, err = run([sys.executable, "-c", "import time; time.sleep(5)"], timeout=1)
     assert rc == TIMEOUT_RC and "timed out" in err
+
+
+def test_launch_failure_returns_rc_instead_of_raising(tmp_path):
+    rc, out, err = run([str(tmp_path / "no-such-program")])
+    assert rc == LAUNCH_FAILED_RC and "could not start" in err
+
+
+def test_verify_command_runs_non_executable_gradlew_through_sh(tmp_path, monkeypatch):
+    (tmp_path / "gradlew").write_text("#!/bin/sh\n")
+    monkeypatch.setattr(nodes.os, "access", lambda p, mode: False)  # mode 100644 from a Windows commit
+    assert nodes.verify_command(tmp_path, windows=False)[:2] == ["sh", str(tmp_path / "gradlew")]
+    monkeypatch.setattr(nodes.os, "access", lambda p, mode: True)
+    assert nodes.verify_command(tmp_path, windows=False)[0] == str(tmp_path / "gradlew")
+    assert nodes.verify_command(tmp_path, windows=True)[0] == str(tmp_path / "gradlew.bat")
+
+
+def test_missing_agent_cli_is_a_setup_error(monkeypatch, tmp_path):
+    monkeypatch.setenv("FACTORY_AGENT_CMD", f"{tmp_path / 'no-such-agent'} {{prompt}}")
+    with pytest.raises(SetupError, match="coding agent didn't start"):
+        run_coding_agent(str(tmp_path), "fix it")
 
 
 def test_untrusted_env_drops_github_token(monkeypatch):
@@ -176,6 +198,7 @@ def test_push_and_pr_replaces_orphan_branch_and_reuses_pr(repo, monkeypatch, tmp
 
 @pytest.mark.parametrize("output, rc, outcome", [
     ("ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH.", 9009, "setup"),
+    ("", LAUNCH_FAILED_RC, "setup"),  # e.g. the PermissionError on a non-executable gradlew
     ("> Task :compileKotlin FAILED\nBUILD FAILED in 3s", 1, "build"),
     ("FAILURE: Build failed with an exception.\n* What went wrong:\nScript compilation error", 1, "build"),
 ])

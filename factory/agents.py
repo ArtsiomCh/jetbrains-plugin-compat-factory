@@ -17,7 +17,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .repo_ops import BLOCKING_KINDS, guard_checks, sh, sh_stdout, tail, untrusted_env
+from .repo_ops import (BLOCKING_KINDS, LAUNCH_FAILED_RC, SetupError, guard_checks, sh, sh_stdout,
+                       tail, untrusted_env)
 
 
 def parse_spec(spec: str) -> tuple[str, str, str]:
@@ -50,14 +51,18 @@ def agent_command(prompt: str) -> tuple[list[str], str | None]:
     name, model, effort = parse_spec(os.environ.get("FACTORY_AGENT", "claude"))
     if name == "claude":
         return ["claude", "-p", "--permission-mode", "acceptEdits",
-                "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(./gradlew:*)",
+                # sh ./gradlew: see nodes.verify_command (gradlew without the executable bit).
+                "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(./gradlew:*),Bash(sh ./gradlew:*)",
                 "--max-turns", "40", *_claude_model_flags(model, effort)], prompt
     return ["codex", "exec", "--full-auto", *_codex_model_flags(model, effort), "-"], prompt
 
 
 def run_coding_agent(worktree: str, prompt: str) -> tuple[int, str]:
     cmd, stdin = agent_command(prompt)
-    return sh(cmd, cwd=worktree, timeout=2 * 3600, input=stdin, env=untrusted_env(keep_ai_login=True))
+    rc, out = sh(cmd, cwd=worktree, timeout=2 * 3600, input=stdin, env=untrusted_env(keep_ai_login=True))
+    if rc == LAUNCH_FAILED_RC:  # a missing CLI would otherwise burn every fix attempt, then escalate
+        raise SetupError(f"The coding agent didn't start: {out.strip()}")
+    return rc, out
 
 
 RULES = (
@@ -66,7 +71,8 @@ RULES = (
     "- If an API you need only exists in newer builds, keep the old path working "
     "(version check or a small compat shim).\n"
     "- Prefer the replacement the deprecation notice names.\n"
-    "- Run ./gradlew buildPlugin test verifyPlugin before finishing."
+    "- Run ./gradlew buildPlugin test verifyPlugin before finishing (use `sh ./gradlew` if "
+    "./gradlew isn't executable)."
 )
 
 

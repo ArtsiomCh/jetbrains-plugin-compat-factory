@@ -30,6 +30,7 @@ REPORT_KINDS = {
 }
 
 TIMEOUT_RC = 124
+LAUNCH_FAILED_RC = 127  # the program couldn't be started (shell convention for "not found")
 
 
 class SetupError(RuntimeError):
@@ -57,8 +58,8 @@ def untrusted_env(keep_ai_login: bool = False) -> dict[str, str]:
 
 def run(cmd: list[str], cwd: str | Path | None = None, timeout: int = 3600,
         input: str | None = None, env: dict[str, str] | None = None) -> tuple[int, str, str]:
-    """(returncode, stdout, stderr). A timeout returns TIMEOUT_RC instead of raising, so a hung
-    build or agent becomes a problem the graph can route, not a crash."""
+    """(returncode, stdout, stderr). A timeout returns TIMEOUT_RC and a failed launch (missing or
+    non-executable program) LAUNCH_FAILED_RC instead of raising, so callers can route them, not crash."""
     # Windows CreateProcess finds only .exe on PATH; npm CLIs like codex are .cmd shims.
     # Bare names only: a path is used as given (pass absolute paths, see nodes.verify_command).
     if not any(sep in cmd[0] for sep in "/\\"):
@@ -71,6 +72,8 @@ def run(cmd: list[str], cwd: str | Path | None = None, timeout: int = 3600,
         # TimeoutExpired carries bytes even with text=True.
         decode = lambda b: b.decode("utf-8", "replace") if isinstance(b, bytes) else (b or "")
         return TIMEOUT_RC, decode(e.stdout), decode(e.stderr) + f"\n[timed out after {timeout} s]"
+    except OSError as e:  # FileNotFoundError, PermissionError
+        return LAUNCH_FAILED_RC, "", f"[could not start {cmd[0]}: {type(e).__name__}: {e}]"
     return p.returncode, p.stdout, p.stderr
 
 

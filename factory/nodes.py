@@ -116,11 +116,17 @@ def bump_versions(state):
 
 # ---------------------------------------------------------------- 4. build + Plugin Verifier
 
-def verify_command(wt: Path) -> list[str]:
+def verify_command(wt: Path, windows: bool = os.name == "nt") -> list[str]:
     # Absolute path: Windows CreateProcess resolves a relative program against the parent's
     # directory, not cwd, and can't run the POSIX `gradlew` script at all.
-    wrapper = wt / ("gradlew.bat" if os.name == "nt" else "gradlew")
-    return [str(wrapper), "--no-daemon", "--console=plain", "buildPlugin", "test", "verifyPlugin"]
+    args = ["--no-daemon", "--console=plain", "buildPlugin", "test", "verifyPlugin"]
+    if windows:
+        return [str(wt / "gradlew.bat"), *args]
+    wrapper = wt / "gradlew"
+    # Repos committed from Windows store gradlew without the executable bit (mode 100644), so
+    # exec fails with EACCES on Linux CI (TerminaLinker, 2026-11-20). sh runs it either way.
+    launcher = [str(wrapper)] if os.access(wrapper, os.X_OK) else ["sh", str(wrapper)]
+    return [*launcher, *args]
 
 
 def verify(state):
