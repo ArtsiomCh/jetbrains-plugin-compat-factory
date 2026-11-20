@@ -1,8 +1,10 @@
 """The two AI parts: a coding agent that edits the worktree, and an independent reviewer.
 
 Both are off-the-shelf CLI agents (wrapped, not reimplemented), so they run on the CLI's own
-login (a subscription) rather than an API key. The reviewer is Codex, a different vendor from the
-default coder, plus deterministic guard checks that the coder cannot influence.
+login (a subscription) rather than an API key. The reviewer always runs as a fresh read-only
+session, plus deterministic guard checks that the coder cannot influence.
+
+Agent specs are `<cli>[:<model>[:<effort>]]`, e.g. `claude:opus:high` or `codex:gpt-5.5`.
 """
 from __future__ import annotations
 
@@ -17,26 +19,55 @@ from pydantic import BaseModel, Field
 
 from .repo_ops import BLOCKING_KINDS, guard_checks, sh, tail
 
+
+def parse_spec(spec: str) -> tuple[str, str, str]:
+    name, model, effort = (spec.split(":") + ["", ""])[:3]
+    if name not in ("claude", "codex"):
+        raise ValueError(f"Unknown agent {name!r} in {spec!r}; expected claude or codex")
+    return name, model, effort
+
+
+def _claude_model_flags(model: str, effort: str) -> list[str]:
+    return (["--model", model] if model else []) + (["--effort", effort] if effort else [])
+
+
+def _codex_model_flags(model: str, effort: str) -> list[str]:
+    return (["--model", model] if model else []) + (
+        ["-c", f"model_reasoning_effort={effort}"] if effort else [])
+
+
 # ---------------------------------------------------------------- coding agent
 
-AGENT_COMMANDS = {
-    "claude": lambda p: ["claude", "-p", p, "--permission-mode", "acceptEdits",
-                         "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(./gradlew:*)",
-                         "--max-turns", "40"],
-    "codex": lambda p: ["codex", "exec", "--full-auto", p],
-}
+def agent_command(prompt: str) -> tuple[list[str], str | None]:
+    """Command and its stdin. FACTORY_AGENT=<spec>, or FACTORY_AGENT_CMD='my-agent --task {prompt}'.
 
-
-def agent_command(prompt: str) -> list[str]:
-    """FACTORY_AGENT=claude|codex, or FACTORY_AGENT_CMD='my-agent --task {prompt}'."""
+    Built-in agents read the prompt from stdin: a prompt with long problem lists or review
+    comments exceeds the Windows command-line limit (32k chars).
+    """
     custom = os.environ.get("FACTORY_AGENT_CMD")
     if custom:
-        return [prompt if tok == "{prompt}" else tok for tok in shlex.split(custom)]
-    return AGENT_COMMANDS[os.environ.get("FACTORY_AGENT", "claude")](prompt)
+        return [prompt if tok == "{prompt}" else tok for tok in shlex.split(custom)], None
+    name, model, effort = parse_spec(os.environ.get("FACTORY_AGENT", "claude"))
+    if name == "claude":
+        return ["claude", "-p", "--permission-mode", "acceptEdits",
+                "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(./gradlew:*)",
+                "--max-turns", "40", *_claude_model_flags(model, effort)], prompt
+    return ["codex", "exec", "--full-auto", *_codex_model_flags(model, effort), "-"], prompt
 
 
 def run_coding_agent(worktree: str, prompt: str) -> tuple[int, str]:
-    return sh(agent_command(prompt), cwd=worktree, timeout=2 * 3600)
+    cmd, stdin = agent_command(prompt)
+    return sh(cmd, cwd=worktree, timeout=2 * 3600, input=stdin)
+
+
+RULES = (
+    "Rules:\n"
+    "- Do not change pluginSinceBuild, CI files under .github/, or delete/disable tests.\n"
+    "- If an API you need only exists in newer builds, keep the old path working "
+    "(version check or a small compat shim).\n"
+    "- Prefer the replacement the deprecation notice names.\n"
+    "- Run ./gradlew buildPlugin test verifyPlugin before finishing."
+)
 
 
 def build_fix_prompt(state) -> str:
@@ -50,12 +81,7 @@ def build_fix_prompt(state) -> str:
         f"This IntelliJ Platform plugin must also work on {state.get('target_version')} "
         f"(build {state.get('target_build')}), without dropping support for the builds it "
         "supports today. Make the Gradle build, tests and `verifyPlugin` pass.",
-        "Rules:\n"
-        "- Do not change pluginSinceBuild, CI files under .github/, or delete/disable tests.\n"
-        "- If an API you need only exists in newer builds, keep the old path working "
-        "(version check or a small compat shim).\n"
-        "- Prefer the replacement the deprecation notice names.\n"
-        "- Run ./gradlew buildPlugin test verifyPlugin before finishing.",
+        RULES,
     ]
     if blocking:
         parts.append("Blocking problems:\n" + "\n".join(f"- [{p['kind']}] {p['text']}" for p in blocking))
@@ -67,6 +93,25 @@ def build_fix_prompt(state) -> str:
     if note:
         parts.append(f"Note from the maintainer: {note}")
     return "\n\n".join(parts)
+
+
+# Written by the agent in the worktree root, read and deleted before committing.
+VERDICTS_FILE = ".codex-review-verdicts.json"
+
+
+def build_codex_review_prompt(state, findings: list[dict]) -> str:
+    items = "\n\n".join(f"[{f['id']}] {f['path']}:{f.get('line') or '?'}\n{f['body']}" for f in findings)
+    return "\n\n".join([
+        f"This branch makes an IntelliJ Platform plugin compatible with {state.get('target_version')} "
+        f"(build {state.get('target_build')}). Codex reviewed its pull request and left the comments below.",
+        "For each comment, check the code and decide whether the issue is real. Fix only issues you "
+        "confirm; leave the code alone for the rest. Codex can be wrong, so read the code before "
+        "agreeing.",
+        RULES,
+        f"When done, write {VERDICTS_FILE} in the repository root: a JSON array with one object per "
+        'comment, {"id": <comment id>, "verdict": "fixed" | "not_an_issue", "reason": "<one sentence>"}.',
+        "Codex comments:\n\n" + items,
+    ])
 
 
 # ---------------------------------------------------------------- reviewer
@@ -102,36 +147,53 @@ REVIEW_SCHEMA = {
 }
 
 
-def reviewer_command(model: str, schema: Path, out: Path) -> list[str]:
+def reviewer_command(model: str, schema: Path, out: Path, effort: str = "") -> list[str]:
     # Prompt goes on stdin ("-"): a 60k-char diff exceeds the Windows command-line limit.
     cmd = ["codex", "exec", "--sandbox", "read-only", "--ephemeral",
            "--output-schema", str(schema), "--output-last-message", str(out)]
-    return cmd + (["--model", model] if model else []) + ["-"]
+    return cmd + _codex_model_flags(model, effort) + ["-"]
 
 
-def _codex_review(diff: str, state, model: str) -> Review:
-    prompt = (f"{REVIEW_SYSTEM}\n\nTarget: {state.get('target_version')} "
-              f"({state.get('target_build')})\n\nDiff:\n{diff[:MAX_DIFF_CHARS]}")
+def claude_reviewer_command(model: str, effort: str) -> list[str]:
+    # --tools, not --allowedTools: the reviewer must not even have Edit/Write/Bash available.
+    # --json-schema puts the parsed result in the output's "structured_output" (checked on 2.1.329).
+    return ["claude", "-p", "--output-format", "json", "--json-schema", json.dumps(REVIEW_SCHEMA),
+            "--tools", "Read,Glob,Grep", "--max-turns", "30", *_claude_model_flags(model, effort)]
+
+
+def _review_prompt(diff: str, state) -> str:
+    return (f"{REVIEW_SYSTEM}\n\nTarget: {state.get('target_version')} "
+            f"({state.get('target_build')})\n\nDiff:\n{diff[:MAX_DIFF_CHARS]}")
+
+
+def _codex_review(diff: str, state, model: str, effort: str) -> Review:
     with tempfile.TemporaryDirectory() as tmp:
         schema, out = Path(tmp, "review.schema.json"), Path(tmp, "review.json")
         schema.write_text(json.dumps(REVIEW_SCHEMA), encoding="utf-8")
-        sh(reviewer_command(model, schema, out), cwd=state["worktree"], timeout=1800,
-           check=True, input=prompt)
+        sh(reviewer_command(model, schema, out, effort), cwd=state["worktree"], timeout=1800,
+           check=True, input=_review_prompt(diff, state))
         return Review.model_validate_json(out.read_text(encoding="utf-8"))
 
 
+def _claude_review(diff: str, state, model: str, effort: str) -> Review:
+    _, out = sh(claude_reviewer_command(model, effort), cwd=state["worktree"], timeout=1800,
+                check=True, input=_review_prompt(diff, state))
+    result, _ = json.JSONDecoder().raw_decode(out.lstrip())  # stdout first; stderr may follow
+    if result.get("is_error") or "structured_output" not in result:
+        raise RuntimeError(f"Claude reviewer returned no verdict: {tail(out, 20)}")
+    return Review.model_validate(result["structured_output"])
+
+
 def review_diff(diff: str, state) -> dict:
-    """Guard checks always run. FACTORY_REVIEWER: codex (default) | codex:<model> | none."""
+    """Guard checks always run. FACTORY_REVIEWER: <spec> (default codex) | none."""
     violations = guard_checks(diff)
     reviewer = os.environ.get("FACTORY_REVIEWER", "codex")
 
     if reviewer == "none":
         review = Review(verdict="approve", summary="LLM review disabled; guard checks only.")
     else:
-        name, _, model = reviewer.partition(":")
-        if name != "codex":
-            raise ValueError(f"FACTORY_REVIEWER must be codex, codex:<model> or none, not {reviewer!r}")
-        review = _codex_review(diff, state, model)
+        name, model, effort = parse_spec(reviewer)
+        review = (_claude_review if name == "claude" else _codex_review)(diff, state, model, effort)
 
     result = review.model_dump()
     if violations:

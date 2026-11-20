@@ -29,6 +29,7 @@ class FactoryState(TypedDict):
     max_fix_attempts: NotRequired[int] # default 3
     auto_gate: NotRequired[bool]       # skip the interrupt; the draft PR review is the gate
     verify_cmd: NotRequired[list[str]] # override the Gradle verification command
+    codex_review_wait: NotRequired[int] # minutes to wait for Codex's PR review; 0 = skip
 
     # ---- working state -----------------------------------------------------
     branch: NotRequired[str]           # compat/<branch-number>
@@ -40,6 +41,11 @@ class FactoryState(TypedDict):
     review: NotRequired[dict]
     decision: NotRequired[Decision]
     pr_url: NotRequired[str]
+    phase: NotRequired[str]            # "codex_review" once Codex's PR comments are being addressed
+    pr_head: NotRequired[str]          # PR head before the Codex fixes; restored if they fail checks
+    codex_findings: NotRequired[list[dict]]  # Codex inline comments: id, path, line, body
+    codex_verdicts: NotRequired[list[dict]]  # agent's verdicts: id, verdict (fixed | not_an_issue), reason
+    codex_changed: NotRequired[bool]   # the agent committed changes for the Codex comments
     status: NotRequired[str]           # running | already_handled | already_compatible | pr_opened | escalated | rejected
 
     # Append-only audit log; every node adds lines, the PR body includes it.

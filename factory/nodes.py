@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import os
 import shutil
+import time
 from pathlib import Path
 
 from langgraph.types import interrupt
 
-from .agents import build_fix_prompt, review_diff, run_coding_agent, summarize_agent_output
+from .agents import (VERDICTS_FILE, build_codex_review_prompt, build_fix_prompt, review_diff,
+                     run_coding_agent, summarize_agent_output)
+from .codex_pr_review import (codex_activity, codex_findings, post_reply, pr_number, read_verdicts,
+                              reply_text, review_finished)
 from .jetbrains import latest_release
 from .repo_ops import (bump_gradle_properties, branch_of, commit_all, commits_ahead,
                        parse_verifier_reports, pr_exists, remote_branch_exists, has_blocking, sh, tail)
@@ -163,7 +167,8 @@ def _pr_body(state, header: str) -> str:
 
 def _push_and_pr(state, title: str, body: str, draft: bool) -> str:
     wt = state["worktree"]
-    # Plain push: detect_target checked the branch is new, so a conflict here should fail loudly.
+    # Plain push (also in reply_codex_review): detect_target checked the branch is new, and only
+    # the factory pushes to it, so a conflict here should fail loudly.
     sh(["git", "push", "-u", "origin", state["branch"]], cwd=wt, check=True)
     cmd = ["gh", "pr", "create", "--base", _base(state), "--head", state["branch"],
            "--title", title, "--body", body] + (["--draft"] if draft else [])
@@ -173,9 +178,11 @@ def _push_and_pr(state, title: str, body: str, draft: bool) -> str:
 
 def open_pr(state):
     v = state["target_version"]
+    # Not a draft even under auto_gate: Codex's automatic review runs when a PR is opened for review,
+    # and merging is the maintainer's gate.
     url = _push_and_pr(state, f"Compatibility with {v}",
                        _pr_body(state, f"Widens compatibility to {v} ({state['target_build']})."),
-                       draft=bool(state.get("auto_gate")))
+                       draft=False)
     return {"pr_url": url, "status": "pr_opened", "history": [f"PR opened: {url}"]}
 
 
@@ -186,6 +193,62 @@ def escalate(state):
                                        f"after {state.get('attempts', 0)} agent attempts."),
                        draft=True)
     return {"pr_url": url, "status": "escalated", "history": [f"Escalated as draft PR: {url}"]}
+
+
+# ---------------------------------------------------------------- 9. Codex review on the PR
+
+CODEX_POLL_SECONDS = 60
+
+
+def wait_codex_review(state):
+    minutes = state.get("codex_review_wait", 0)
+    pr, wt = pr_number(state["pr_url"]), state["worktree"]
+    deadline = time.monotonic() + minutes * 60
+    while not review_finished(activity := codex_activity(pr, wt)):
+        if time.monotonic() >= deadline:
+            return {"codex_findings": [],
+                    "history": [f"No Codex review within {minutes} min; check Code review is on for the repo"]}
+        time.sleep(CODEX_POLL_SECONDS)
+    findings = codex_findings(activity["inline"])
+    return {"codex_findings": findings, "history": [f"Codex review: {len(findings)} inline comment(s)"]}
+
+
+def address_codex_review(state):
+    wt = state["worktree"]
+    _, head = sh(["git", "rev-parse", "HEAD"], cwd=wt, check=True)
+    rc, out = run_coding_agent(wt, build_codex_review_prompt(state, state["codex_findings"]))
+    verdicts = read_verdicts(Path(wt) / VERDICTS_FILE)  # before commit_all, which would commit it
+    changed = commit_all(wt, f"Address Codex review of {state['target_version']} compatibility")
+    fixed = sum(v.get("verdict") == "fixed" for v in verdicts)
+    history = [f"Codex comments: agent exit {rc}, {fixed}/{len(state['codex_findings'])} judged real, "
+               f"{'changes committed' if changed else 'no changes'}"]
+    if out.strip():
+        history.append(summarize_agent_output(out))
+    # attempts restarts: the fix loop after this verify gets its own budget.
+    return {"phase": "codex_review", "pr_head": head.split()[0], "attempts": 0,
+            "codex_verdicts": verdicts, "codex_changed": changed, "history": history}
+
+
+def reply_codex_review(state):
+    """Push the Codex fixes only if they passed verify and review; otherwise drop them. Then answer
+    every Codex comment in its thread."""
+    wt, pr = state["worktree"], pr_number(state["pr_url"])
+    changed = bool(state.get("codex_changed"))
+    passed = (changed and state.get("build_ok") and not has_blocking(state.get("problems", []))
+              and (state.get("review") or {}).get("verdict") == "approve")
+    sha = None
+    if passed:
+        sh(["git", "push", "origin", state["branch"]], cwd=wt, check=True)
+        _, out = sh(["git", "rev-parse", "--short", "HEAD"], cwd=wt, check=True)
+        sha = out.split()[0]
+    elif changed:
+        sh(["git", "reset", "--hard", state["pr_head"]], cwd=wt, check=True)
+
+    verdicts = {str(v["id"]): v for v in state.get("codex_verdicts", [])}
+    for f in state.get("codex_findings", []):
+        post_reply(pr, f["id"], reply_text(verdicts.get(str(f["id"])), sha, changed and not passed), wt)
+    outcome = f"pushed {sha}" if sha else ("fixes dropped" if changed else "no code changes")
+    return {"history": [f"Codex review handled: {outcome}, replied to {len(state.get('codex_findings', []))} comment(s)"]}
 
 
 def no_changes(state):

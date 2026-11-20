@@ -20,7 +20,13 @@ flowchart LR
     H -->|approve| P[open_pr]
     H -->|revise + note| F
     H -->|reject| X
+    P -->|--codex-review-wait| C[wait_codex_review<br/>Codex GitHub review]
+    C -->|inline comments| A[address_codex_review<br/>agent judges + fixes]
+    A -->|changes| V
+    A --> Y[reply_codex_review<br/>push or drop, reply per comment]
 ```
+
+After `address_codex_review`, verify and review run again on the Codex fixes and end in `reply_codex_review` instead of opening a PR.
 
 ## Design choices
 
@@ -29,8 +35,9 @@ flowchart LR
 | Deterministic work stays deterministic | Version bump, verifier parsing and guards are plain Python (`repo_ops.py`), with no LLM involved |
 | Agents are wrapped, not rebuilt | `fix` shells out to Claude Code (`claude -p`) or Codex (`codex exec`) in an isolated git worktree |
 | Subscriptions, not API keys | Both the coder and the reviewer are CLIs (`claude`, `codex`) running on their own login |
-| The generator doesn't grade itself | `review` runs `codex exec` (a different vendor from the default Claude coder) read-only in the worktree, with a JSON output schema, plus hard guards the agent can't argue with: no `pluginSinceBuild` change, no `.github/` edits, no deleted or `@Disabled` tests |
-| Bounded loops | `max_fix_attempts` (default 3) for both build failures and review concerns, then escalate as a draft PR |
+| The generator doesn't grade itself | `review` runs a fresh read-only session (`codex exec`, or `claude -p` with only Read/Glob/Grep) with a JSON output schema, plus hard guards the agent can't argue with: no `pluginSinceBuild` change, no `.github/` edits, no deleted or `@Disabled` tests. CI uses Claude for both, so Codex's GitHub PR review is the cross-vendor check |
+| Second opinion is checked, not obeyed | Each Codex PR comment is judged by the agent against the code; only confirmed issues are fixed, the fixes must pass verify and review again or they are dropped, and every comment gets a reply saying which |
+| Bounded loops | `max_fix_attempts` (default 3) for both build failures and review concerns, then escalate as a draft PR. One Codex review round per PR |
 | Human in the loop | `human_gate` calls `interrupt()`. The run is checkpointed and can be resumed hours later |
 | Idempotent triggers | Skips a target if `compat/<branch>` exists on the remote or a PR from it exists in any state (merged, closed or open), so a daily cron is safe after a merge deletes the branch. When the target needs no change (e.g. open-ended `pluginUntilBuild`), CI pushes `compat/<branch>` at the base commit, without a PR, as the "already checked" marker |
 | Auditable | Every node appends to `history`, which goes into the PR body |
@@ -41,7 +48,8 @@ flowchart LR
 factory/state.py      graph state (TypedDict, append-only history)
 factory/repo_ops.py   gradle.properties bump, verifier report parsing, guard checks, git helpers
 factory/routes.py     edge routing as pure functions
-factory/agents.py     coding-agent CLI wrapper, fix prompt, Codex reviewer (structured output)
+factory/agents.py     coding-agent CLI wrapper, fix prompts, Claude/Codex reviewer (structured output)
+factory/codex_pr_review.py  read Codex's GitHub review of the PR, reply to its comments
 factory/jetbrains.py  latest IDE build from data.services.jetbrains.com
 factory/nodes.py      graph nodes
 factory/graph.py      wiring; exports `graph` for LangSmith Deployment
@@ -70,7 +78,7 @@ pytest
 
 ## Deploy options
 
-- **GitHub Actions** (simplest). Use the included workflow with `--auto-gate`: there's no interactive pause, and the PR is opened as a draft, so reviewing the PR is the human gate. Use a PAT for `GH_TOKEN`, because PRs opened with the default `GITHUB_TOKEN` don't trigger your other workflows.
+- **GitHub Actions** (simplest). Use the included workflow with `--auto-gate`: there's no interactive pause, the PR is opened ready for review, and merging it is the human gate (escalations are still drafts). It runs `claude:opus:high` as both fixer and reviewer, then waits up to 20 minutes for Codex's automatic GitHub review and addresses it. Use a PAT for `GH_TOKEN`, because PRs opened with the default `GITHUB_TOKEN` don't trigger your other workflows.
 - **LangSmith Deployment**. Run `langgraph deploy`. Start runs with `repo_url` instead of `repo_path`, and the interrupt shows up in Studio or through `langgraph-sdk` (`client.runs.create(..., command={"resume": {...}})`). The image needs a JDK, `gh` and the agent CLIs (see `dockerfile_lines`), logged in, and Gradle builds are heavy for a shared runtime.
 - **AWS Bedrock AgentCore Runtime**. Each session gets its own isolated environment, which suits a Gradle and coding-agent workload. Wrap `graph` in a `BedrockAgentCoreApp` entrypoint and pass a Postgres or DynamoDB checkpointer for the gate.
 
@@ -82,8 +90,9 @@ These parts are deliberately thin and easy to adjust:
 2. **Which IDEs `verifyPlugin` checks.** With IntelliJ Platform Gradle Plugin 2.x and `pluginVerification { ides { recommended() } }`, the new build is covered once `untilBuild` includes it. For EAP builds, add an explicit `ide(...)` or pass `verify_cmd`.
 3. **Product code.** The default is `IIU`. Use whatever product your plugins target (e.g. `CL` for CLion).
 4. **gradle.properties keys.** These follow the IntelliJ Platform Plugin Template (`pluginSinceBuild`, `pluginUntilBuild`, `platformVersion`). An empty `pluginUntilBuild` is treated as open-ended and left alone.
-5. **Agent CLI flags.** Flags for `claude -p` and `codex exec` change between versions. Override the coder with `FACTORY_AGENT_CMD`; the reviewer's flags are in `reviewer_command` (checked against codex-cli 0.166).
-6. **Subscription auth in CI.** The workflow passes `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) and restores `~/.codex/auth.json` from a secret. Codex refreshes that token, so the secret goes stale eventually; set `FACTORY_REVIEWER: none` if that becomes a chore.
+5. **Agent CLI flags.** Flags for `claude -p` and `codex exec` change between versions. Override the coder with `FACTORY_AGENT_CMD`; the reviewers' flags are in `reviewer_command` (checked against codex-cli 0.166) and `claude_reviewer_command` (claude 2.1.329).
+6. **Subscription auth in CI.** The workflow passes `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`). Codex is not run in CI: its ChatGPT login uses single-use refresh tokens, so a copy of `~/.codex/auth.json` in CI and on your machine log each other out ([CI/CD auth docs](https://developers.openai.com/codex/auth/ci-cd-auth)). Codex reviews the PR through its GitHub integration instead.
+7. **Codex PR review.** Turn on Code review and Automatic reviews for each plugin repo in Codex settings. Unconfirmed until the first real run: the Codex app's login (`FACTORY_CODEX_BOT`, default `chatgpt-codex-connector[bot]`; any Bot with "codex" in its login also matches) and that it posts inline comments as a PR review. Without a review in 20 minutes the run ends and notes it.
 
 ## Next steps
 

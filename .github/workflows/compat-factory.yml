@@ -21,7 +21,8 @@ permissions:
 jobs:
   compat:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    # Fix loop (up to 4 verifies) + Codex review wait (20 min) + a second fix loop; GitHub's cap is 360.
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,28 +45,23 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: npm install -g @anthropic-ai/claude-code @openai/codex
+      # Codex is not installed here: its ChatGPT login can't be shared with CI (single-use refresh
+      # tokens). Codex reviews the PR through its GitHub integration instead; turn on Code review
+      # and Automatic reviews for this repo in Codex settings.
+      - run: npm install -g @anthropic-ai/claude-code
       - run: pip install ./.factory
 
-      # Codex subscription login: the contents of ~/.codex/auth.json after `codex login`.
-      - name: Restore Codex login
-        env:
-          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
-        run: |
-          mkdir -p ~/.codex
-          printf '%s' "$CODEX_AUTH_JSON" > ~/.codex/auth.json
-          chmod 600 ~/.codex/auth.json
-
-      - name: Run factory (auto gate - the draft PR review is the human gate)
+      - name: Run factory (auto gate - merging the PR is the human gate)
         env:
           # Subscription token from `claude setup-token`.
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # A PAT (not GITHUB_TOKEN), so the PR it opens triggers your normal CI.
           GH_TOKEN: ${{ secrets.FACTORY_GH_TOKEN }}
-          FACTORY_REVIEWER: codex
+          FACTORY_AGENT: claude:opus:high
+          FACTORY_REVIEWER: claude:opus:high
         run: |
           git config user.name  "compat-factory"
           git config user.email "compat-factory@users.noreply.github.com"
-          ARGS="--repo . --auto-gate --channel ${{ inputs.channel || 'release' }}"
+          ARGS="--repo . --auto-gate --codex-review-wait 20 --channel ${{ inputs.channel || 'release' }}"
           if [ -n "${{ inputs.target_build }}" ]; then ARGS="$ARGS --target-build ${{ inputs.target_build }}"; fi
           python .factory/run.py --db "$RUNNER_TEMP/factory.sqlite" start $ARGS

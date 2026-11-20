@@ -3,7 +3,7 @@
 
   python run.py start  --repo ../terminalinker --base master   # detect latest IDE, run, ask at the gate
   python run.py start  --repo ../terminalinker --base master --target-build 253.28294.334 --target-version 2025.3
-  python run.py start  --repo . --auto-gate                    # CI: no prompt, PR opens as draft
+  python run.py start  --repo . --auto-gate --codex-review-wait 20   # CI: no prompt; then handle Codex's PR review
   python run.py start  --repo ../terminalinker --base master --no-wait   # pause at the gate and exit
   python run.py resume --thread <id> --action approve|revise|reject [--note "..."]
 """
@@ -59,6 +59,8 @@ def main() -> None:
     s.add_argument("--platform-version")
     s.add_argument("--max-fix-attempts", type=int, default=3)
     s.add_argument("--auto-gate", action="store_true")
+    s.add_argument("--codex-review-wait", type=int, default=0,
+                   help="minutes to wait for Codex's GitHub review of the PR, then address it; 0 = skip")
     s.add_argument("--no-wait", action="store_true")
     s.add_argument("--thread")
 
@@ -74,7 +76,8 @@ def main() -> None:
         if args.cmd == "start":
             inp = {"repo_path": args.repo, "base_branch": args.base, "product_code": args.product,
                    "channel": args.channel, "max_fix_attempts": args.max_fix_attempts,
-                   "auto_gate": args.auto_gate, "history": []}
+                   "auto_gate": args.auto_gate, "codex_review_wait": args.codex_review_wait,
+                   "history": []}
             for key in ("target_build", "target_version", "platform_version"):
                 if getattr(args, key):
                     inp[key] = getattr(args, key)
