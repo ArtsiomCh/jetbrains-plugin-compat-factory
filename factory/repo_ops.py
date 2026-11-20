@@ -151,3 +151,16 @@ def commit_all(worktree: str | Path, message: str) -> bool:
 def remote_branch_exists(remote: str, branch: str, cwd: str | Path | None) -> bool:
     _, out = sh(["git", "ls-remote", "--heads", remote, branch], cwd=cwd)
     return bool(out.strip())
+
+
+def pr_exists(branch: str, cwd: str | Path | None, repo: str | None = None) -> bool:
+    """Any state: a merged PR's branch is often deleted, and a closed one means the maintainer said no."""
+    cmd = ["gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "1",
+           "--json", "number", "--jq", "length"]
+    _, out = sh(cmd + (["--repo", repo] if repo else []), cwd=cwd, check=True)
+    return int(out.split()[0]) > 0  # stdout comes first in sh's output
+
+
+def commits_ahead(worktree: str | Path, base_ref: str) -> int:
+    _, out = sh(["git", "rev-list", "--count", f"{base_ref}..HEAD"], cwd=worktree, check=True)
+    return int(out.split()[0])

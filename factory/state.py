@@ -35,11 +35,12 @@ class FactoryState(TypedDict):
     worktree: NotRequired[str]
     build_ok: NotRequired[bool]
     problems: NotRequired[list[Problem]]
+    has_changes: NotRequired[bool]     # commits ahead of the base branch
     attempts: NotRequired[int]
     review: NotRequired[dict]
     decision: NotRequired[Decision]
     pr_url: NotRequired[str]
-    status: NotRequired[str]           # running | already_handled | pr_opened | escalated | rejected
+    status: NotRequired[str]           # running | already_handled | already_compatible | pr_opened | escalated | rejected
 
     # Append-only audit log; every node adds lines, the PR body includes it.
     history: Annotated[list[str], operator.add]

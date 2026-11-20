@@ -8,9 +8,10 @@ and then opens a PR.
 ```mermaid
 flowchart LR
     S([new IDE build]) --> D[detect_target]
-    D -->|branch exists| X([done])
+    D -->|branch or PR exists| X([done])
     D --> W[prepare_worktree] --> B[bump_versions] --> V[verify<br/>build · test · verifyPlugin]
     V -->|clean| R[review<br/>guards + other model]
+    V -->|clean, nothing committed| N[no_changes<br/>CI: push marker branch]
     V -->|problems, attempts left| F[fix<br/>coding agent]
     V -->|out of attempts| E[escalate<br/>draft PR]
     F --> V
@@ -31,7 +32,7 @@ flowchart LR
 | The generator doesn't grade itself | `review` runs `codex exec` (a different vendor from the default Claude coder) read-only in the worktree, with a JSON output schema, plus hard guards the agent can't argue with: no `pluginSinceBuild` change, no `.github/` edits, no deleted or `@Disabled` tests |
 | Bounded loops | `max_fix_attempts` (default 3) for both build failures and review concerns, then escalate as a draft PR |
 | Human in the loop | `human_gate` calls `interrupt()`. The run is checkpointed and can be resumed hours later |
-| Idempotent triggers | Skips if `compat/<branch>` already exists on the remote, so a daily cron is safe |
+| Idempotent triggers | Skips a target if `compat/<branch>` exists on the remote or a PR from it exists in any state (merged, closed or open), so a daily cron is safe after a merge deletes the branch. When the target needs no change (e.g. open-ended `pluginUntilBuild`), CI pushes `compat/<branch>` at the base commit, without a PR, as the "already checked" marker |
 | Auditable | Every node appends to `history`, which goes into the PR body |
 
 ## Files

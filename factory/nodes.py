@@ -9,8 +9,8 @@ from langgraph.types import interrupt
 
 from .agents import build_fix_prompt, review_diff, run_coding_agent, summarize_agent_output
 from .jetbrains import latest_release
-from .repo_ops import (bump_gradle_properties, branch_of, commit_all, parse_verifier_reports,
-                       remote_branch_exists, has_blocking, sh, tail)
+from .repo_ops import (bump_gradle_properties, branch_of, commit_all, commits_ahead,
+                       parse_verifier_reports, pr_exists, remote_branch_exists, has_blocking, sh, tail)
 
 DEFAULT_VERIFY = ["./gradlew", "--no-daemon", "--console=plain",
                   "buildPlugin", "test", "verifyPlugin"]
@@ -45,8 +45,14 @@ def detect_target(state):
     remote = state.get("repo_url") or "origin"
     cwd = None if state.get("repo_url") else _repo(state)
     if remote_branch_exists(remote, branch, cwd):
+        handled = f"{branch} already exists on the remote"
+    elif pr_exists(branch, cwd, state.get("repo_url")):
+        handled = f"a PR from {branch} already exists (open, merged or closed)"
+    else:
+        handled = None
+    if handled:
         return {"status": "already_handled", "target_build": build, "target_version": version,
-                "history": [f"{branch} already exists on the remote; nothing to do"]}
+                "history": [f"{handled}; nothing to do"]}
 
     return {"status": "running", "target_build": build, "target_version": version,
             "branch": branch, "attempts": 0,
@@ -95,6 +101,7 @@ def verify(state):
     for p in problems:
         counts[p["kind"]] = counts.get(p["kind"], 0) + 1
     return {"build_ok": rc == 0, "problems": problems,
+            "has_changes": commits_ahead(wt, f"origin/{_base(state)}") > 0,
             "history": [f"Verify (attempt {state.get('attempts', 0)}): exit {rc}, problems {counts or 'none'}"]}
 
 
@@ -179,6 +186,19 @@ def escalate(state):
                                        f"after {state.get('attempts', 0)} agent attempts."),
                        draft=True)
     return {"pr_url": url, "status": "escalated", "history": [f"Escalated as draft PR: {url}"]}
+
+
+def no_changes(state):
+    """Verified clean with nothing to commit: the range already covers the target (open-ended
+    pluginUntilBuild, or a merged bump), so there is no PR to open."""
+    v = state["target_version"]
+    if not state.get("auto_gate"):
+        return {"status": "already_compatible", "history": [f"Already compatible with {v}; nothing to ship"]}
+    # Scheduled runs skip a target only if its branch or PR exists; without this marker the next
+    # run would build and verify the same target again.
+    sh(["git", "push", "origin", state["branch"]], cwd=state["worktree"], check=True)
+    return {"status": "already_compatible",
+            "history": [f"Already compatible with {v}; pushed {state['branch']} as a marker"]}
 
 
 def finish(state):

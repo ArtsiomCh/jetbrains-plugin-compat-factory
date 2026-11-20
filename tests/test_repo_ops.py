@@ -1,8 +1,8 @@
 from pathlib import Path
 
 from factory import routes
-from factory.repo_ops import (branch_of, bump_gradle_properties, get_prop, guard_checks,
-                              has_blocking, parse_verifier_reports)
+from factory.repo_ops import (branch_of, bump_gradle_properties, commits_ahead, get_prop,
+                              guard_checks, has_blocking, parse_verifier_reports, sh)
 
 PROPS = """pluginGroup = com.example.plugin
 pluginSinceBuild = 241
@@ -66,6 +66,17 @@ def test_parse_verifier_reports_all_ides_and_blocking_kinds(tmp_path: Path):
     assert has_blocking(problems)
 
 
+def test_commits_ahead(tmp_path: Path):
+    def git(*args):
+        sh(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=tmp_path, check=True)
+    git("init", "-q", "-b", "main")
+    git("commit", "-q", "--allow-empty", "-m", "base")
+    git("branch", "base")
+    assert commits_ahead(tmp_path, "base") == 0
+    git("commit", "-q", "--allow-empty", "-m", "bump")
+    assert commits_ahead(tmp_path, "base") == 1
+
+
 def test_guard_checks():
     diff = """diff --git a/gradle.properties b/gradle.properties
 -pluginSinceBuild = 241
@@ -88,6 +99,9 @@ diff --git a/src/test/kotlin/BarTest.kt b/src/test/kotlin/BarTest.kt
 def test_routes():
     ok = {"build_ok": True, "problems": [{"kind": "deprecated", "text": "", "source": ""}]}
     assert routes.after_verify(ok) == "review"
+    assert routes.after_verify({**ok, "has_changes": True}) == "review"
+    assert routes.after_verify({**ok, "has_changes": False}) == "no_changes"
+    assert routes.after_verify({"build_ok": False, "problems": [], "has_changes": False}) == "fix"
     broken = {"build_ok": False, "problems": [], "attempts": 1}
     assert routes.after_verify(broken) == "fix"
     assert routes.after_verify({**broken, "attempts": 3}) == "escalate"

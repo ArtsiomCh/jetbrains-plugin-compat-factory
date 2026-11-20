@@ -16,7 +16,7 @@ def after_detect(state) -> str:
 
 def after_verify(state) -> str:
     if state.get("build_ok") and not has_blocking(state.get("problems", [])):
-        return "review"
+        return "review" if state.get("has_changes", True) else "no_changes"
     return "fix" if _attempts_left(state) else "escalate"
 
 
