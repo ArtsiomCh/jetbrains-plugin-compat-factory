@@ -1,4 +1,5 @@
-# Put this file in each PLUGIN repo (not in the factory repo).
+# Copy to .github/workflows/ in each PLUGIN repo (the factory repo keeps it in templates/, where
+# it doesn't run).
 # Runs daily; does nothing if the latest IDE build was already checked (tag compat-checked/<build>),
 # has a PR from compat/<build>, or a compat PR for the same IDE version is still open.
 name: IDE compatibility factory

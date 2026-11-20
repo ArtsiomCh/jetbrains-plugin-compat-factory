@@ -58,7 +58,8 @@ factory/nodes.py      graph nodes
 factory/graph.py      wiring; exports `graph` for LangSmith Deployment
 run.py                local runner with SQLite checkpoints, interactive gate, resume
 langgraph.json        `langgraph dev` / `langgraph deploy` config (adds JDK, gh, Claude Code to the image)
-.github/workflows/compat-factory.yml   daily trigger to drop into each plugin repo
+templates/compat-factory.yml   daily trigger; copy to .github/workflows/ in each plugin repo
+                      (kept out of this repo's .github/ so it doesn't run here)
 tests/                unit tests for the deterministic parts and the routing
 ```
 
@@ -84,7 +85,7 @@ Gradle needs a JDK the plugin builds with: set `JAVA_HOME` first if `java` isn't
 
 ## Deploy options
 
-- **GitHub Actions** (simplest). Use the included workflow with `--auto-gate`: there's no interactive pause, the PR is opened ready for review, and merging it is the human gate (escalations are still drafts). It runs `claude:opus:high` as both fixer and reviewer, then waits up to 20 minutes for Codex's automatic GitHub review and addresses it. Use a PAT for `GH_TOKEN`, because PRs opened with the default `GITHUB_TOKEN` don't trigger your other workflows.
+- **GitHub Actions** (simplest). Copy `templates/compat-factory.yml` to `.github/workflows/` in the plugin repo and add the secrets `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) and `FACTORY_GH_TOKEN` (a fine-grained PAT: Contents and Pull requests read/write on the plugin repo, Contents read on this repo). It runs with `--auto-gate`: there's no interactive pause, the PR is opened ready for review, and merging it is the human gate (escalations are still drafts). It runs `claude:opus:high` as both fixer and reviewer, then waits up to 20 minutes for Codex's automatic GitHub review and addresses it. Use a PAT for `GH_TOKEN`, because PRs opened with the default `GITHUB_TOKEN` don't trigger your other workflows.
 - **LangSmith Deployment**. Run `langgraph deploy`. Start runs with `repo_url` instead of `repo_path`, and the interrupt shows up in Studio or through `langgraph-sdk` (`client.runs.create(..., command={"resume": {...}})`). The image needs a JDK, `gh` and the agent CLIs (see `dockerfile_lines`), logged in, and Gradle builds are heavy for a shared runtime.
 - **AWS Bedrock AgentCore Runtime**. Each session gets its own isolated environment, which suits a Gradle and coding-agent workload. Wrap `graph` in a `BedrockAgentCoreApp` entrypoint and pass a Postgres or DynamoDB checkpointer for the gate.
 
