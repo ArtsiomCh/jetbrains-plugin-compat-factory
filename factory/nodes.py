@@ -13,10 +13,10 @@ from .agents import (VERDICTS_FILE, build_codex_review_prompt, build_fix_prompt,
 from .codex_pr_review import (codex_activity, codex_findings, post_reply, pr_number, read_verdicts,
                               reply_text, review_finished)
 from .jetbrains import latest_release
-from .repo_ops import (bump_gradle_properties, branch_of, commit_all, commits_ahead, has_blocking,
-                       head_sha, open_prs, parse_pr_url, parse_verifier_reports, pr_exists,
-                       remote_ref_exists, sh, sh_stdout, tail, target_verified, untrusted_env,
-                       verified_builds)
+from .repo_ops import (GRADLE_RAN, SetupError, bump_gradle_properties, branch_of, commit_all,
+                       commits_ahead, has_blocking, head_sha, open_prs, parse_pr_url,
+                       parse_verifier_reports, pr_exists, remote_ref_exists, sh, sh_stdout, tail,
+                       target_verified, untrusted_env, verified_builds)
 
 WORK_ROOT = Path(os.environ.get("FACTORY_WORK_ROOT", "/tmp/compat-factory"))
 
@@ -133,6 +133,10 @@ def verify(state):
         cmd = [str(wt / cmd[0]), *cmd[1:]]
     # Gradle runs build code the agent may have edited: no GitHub or AI credentials.
     rc, out = sh(cmd, cwd=wt, timeout=2 * 3600, env=untrusted_env())
+    # Only for the default command: a custom verify_cmd needn't print Gradle's markers.
+    if rc != 0 and not state.get("verify_cmd") and not GRADLE_RAN.search(out):
+        raise SetupError(f"Gradle didn't start (exit {rc}). Fix the environment (e.g. JAVA_HOME) "
+                         f"and start a new run:\n{tail(out, 20)}")
     problems = parse_verifier_reports(reports)
     if rc != 0 and not has_blocking(problems):
         problems.append({"kind": "build", "text": tail(out, 80), "source": "gradle"})

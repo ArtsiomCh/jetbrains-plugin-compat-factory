@@ -13,12 +13,14 @@ import argparse
 import json
 import os
 import shlex
+import sys
 import uuid
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
 from factory.graph import build_graph
+from factory.repo_ops import SetupError
 
 
 def drive(graph, inp, config, interactive: bool) -> None:
@@ -97,4 +99,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SetupError as e:  # no traceback: the message says what to fix
+        print(f"\nstatus=setup_error\n{e}", file=sys.stderr)
+        sys.exit(2)

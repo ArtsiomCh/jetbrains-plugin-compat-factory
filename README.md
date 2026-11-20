@@ -78,6 +78,8 @@ python run.py resume --thread compat-1a2b3c4d --action revise --note "use the ne
 pytest
 ```
 
+Gradle needs a JDK the plugin builds with: set `JAVA_HOME` first if `java` isn't on `PATH`. If Gradle can't even start, the run stops with `status=setup_error` (exit 2) instead of handing the error to the fixer.
+
 `langgraph dev` opens the same graph in LangGraph Studio, where you can step through nodes and resume the interrupt from the UI.
 
 ## Deploy options

@@ -5,8 +5,8 @@ from pathlib import Path
 import pytest
 
 from factory import nodes
-from factory.repo_ops import (TIMEOUT_RC, guard_checks, parse_pr_url, remote_ref_exists, run, sh,
-                              target_verified, untrusted_env, verified_builds)
+from factory.repo_ops import (TIMEOUT_RC, SetupError, guard_checks, parse_pr_url, remote_ref_exists,
+                              run, sh, target_verified, untrusted_env, verified_builds)
 
 
 def git(cwd, *args):
@@ -172,6 +172,27 @@ def test_push_and_pr_replaces_orphan_branch_and_reuses_pr(repo, monkeypatch, tmp
     # Retried after gh created the PR: reuses it instead of failing on "already exists".
     assert nodes._push_and_pr(state, "t", "b", draft=False) == "https://github.com/o/r/pull/9"
     assert len(created) == 1
+
+
+@pytest.mark.parametrize("output, rc, outcome", [
+    ("ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH.", 9009, "setup"),
+    ("> Task :compileKotlin FAILED\nBUILD FAILED in 3s", 1, "build"),
+    ("FAILURE: Build failed with an exception.\n* What went wrong:\nScript compilation error", 1, "build"),
+])
+def test_verify_stops_when_gradle_did_not_start(repo, monkeypatch, output, rc, outcome):
+    checkout, _ = repo
+    state = _state(checkout)
+    state.update(nodes.prepare_worktree(state))
+    script = f"import sys; print({output!r}); sys.exit({rc})"
+    monkeypatch.setattr(nodes, "verify_command", lambda wt: [sys.executable, "-c", script])
+    if outcome == "setup":
+        with pytest.raises(SetupError, match="Gradle didn't start"):
+            nodes.verify(state)
+    else:
+        assert [p["kind"] for p in nodes.verify(state)["problems"]] == ["build"]
+    # A custom command isn't held to Gradle's output markers.
+    custom = nodes.verify({**state, "verify_cmd": [sys.executable, "-c", script]})
+    assert [p["kind"] for p in custom["problems"]] == ["build"]
 
 
 def test_no_changes_pushes_checked_tag_in_ci_only(repo):

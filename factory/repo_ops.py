@@ -31,6 +31,16 @@ REPORT_KINDS = {
 
 TIMEOUT_RC = 124
 
+
+class SetupError(RuntimeError):
+    """The environment is broken, not the plugin (no JDK, a broken Gradle wrapper). The agent can't
+    fix that, so the run stops instead of spending fix attempts and escalating a pointless PR."""
+
+
+# Any of these in the output means Gradle ran far enough to judge the plugin, so a failure is the
+# plugin's (a build-script error shows as "FAILURE:"); none of them means it never started.
+GRADLE_RAN = re.compile(r"^(> Task |FAILURE: |BUILD (FAILED|SUCCESSFUL))", re.M)
+
 # ---------------------------------------------------------------- processes
 
 GITHUB_SECRETS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
