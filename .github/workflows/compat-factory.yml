@@ -29,7 +29,10 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          repository: YOUR_GITHUB_USER/plugin-compat-factory   # <- your factory repo
+          repository: ArtsiomCh/jetbrains-plugin-compat-factory
+          # The factory repo is private; this repo's GITHUB_TOKEN can't read another repo.
+          # The PAT needs Contents: read on plugin-compat-factory, besides its access to this repo.
+          token: ${{ secrets.FACTORY_GH_TOKEN }}
           path: .factory
 
       - uses: actions/setup-java@v4
