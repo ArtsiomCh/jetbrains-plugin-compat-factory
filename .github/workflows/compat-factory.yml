@@ -71,6 +71,9 @@ jobs:
           gh auth setup-git
           git config user.name  "compat-factory"
           git config user.email "compat-factory@users.noreply.github.com"
-          ARGS="--repo . --auto-gate --codex-review-wait 20 --channel ${{ inputs.channel || 'release' }}"
+          # The repo's default branch (master in older repos), from the API: scheduled runs'
+          # event payload doesn't reliably carry the repository.
+          BASE=$(gh repo view "$GITHUB_REPOSITORY" --json defaultBranchRef --jq .defaultBranchRef.name)
+          ARGS="--repo . --base $BASE --auto-gate --codex-review-wait 20 --channel ${{ inputs.channel || 'release' }}"
           if [ -n "${{ inputs.target_build }}" ]; then ARGS="$ARGS --target-build ${{ inputs.target_build }}"; fi
           python .factory/run.py --db "$RUNNER_TEMP/factory.sqlite" start $ARGS
