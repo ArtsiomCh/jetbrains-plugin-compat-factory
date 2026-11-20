@@ -1,0 +1,59 @@
+# Operations
+
+## Run locally
+
+```bash
+pip install -e ".[dev]"
+claude /login && codex login    # once; both run on your subscription
+cp .env.example .env            # FACTORY_AGENT, FACTORY_REVIEWER, ...
+export $(grep -v '^#' .env | xargs)
+
+python run.py start --repo ../terminalinker --base master --verify-only   # check only: no agent, no PR
+python run.py start --repo ../terminalinker --base master                 # full run; asks you at the gate
+python run.py start --repo ../terminalinker --base master --no-wait       # pause at the gate and exit
+python run.py start --repo ../terminalinker --base master --channel eap   # track EAP builds instead
+python run.py start --repo ../terminalinker --base master --verify-cmd "./gradlew verifyPlugin"
+python run.py resume --thread compat-1a2b3c4d --action revise --note "use the new ProjectActivity API"
+pytest
+```
+
+- **JDK:** Gradle needs one. If `java` isn't on `PATH`, set `JAVA_HOME` first; otherwise the run stops with `status=setup_error` (exit 2).
+- **Don't set `ANTHROPIC_API_KEY`:** `claude -p` then bills the API instead of the subscription.
+- **Side effects of a full run:** approving at the gate opens a PR, and running out of fix attempts pushes a draft "[needs human]" PR without asking (open item R in [decisions](decisions.md#open-items-2026-11-20)). Locally a clean build pushes nothing.
+- **Stopping a run on Windows:** stopping the parent shell leaves `python run.py` and a running `claude -p` agent alive; find them by command line and stop them by process ID.
+- Worktrees go to `<plugin repo>/../.compat-worktrees/<repo>-<build>`, recreated on every new run.
+- `langgraph dev` opens the same graph in LangGraph Studio, where you can step through nodes and resume the interrupt.
+
+## Set up a plugin repo
+
+1. Copy [templates/compat-factory.yml](../templates/compat-factory.yml) to `.github/workflows/` in the plugin repo. Copies don't update themselves: when the template changes, update each copy.
+2. Add the secrets (`gh secret set NAME -R ArtsiomCh/<repo>` asks for the value):
+   - `CLAUDE_CODE_OAUTH_TOKEN`: from `claude setup-token`. Each run of it makes a new, independent token.
+   - `FACTORY_GH_TOKEN`: a fine-grained PAT with Contents and Pull requests read/write on the plugin repo and Contents read on plugin-compat-factory. To reuse an existing PAT, add the repo under its Repository access; editing access keeps the token's value.
+   - Personal accounts have no account-wide Actions secrets, so each repo needs its own copies.
+3. In Codex settings for the repo: Code review on, Automatic review on, trigger "On PR open".
+4. First run in verify-only mode, then a full run:
+   ```bash
+   gh workflow run compat-factory.yml -R ArtsiomCh/<repo> -f verify_only=true
+   gh workflow run compat-factory.yml -R ArtsiomCh/<repo>
+   gh run view <id> -R ArtsiomCh/<repo> --log-failed
+   ```
+   A clean full run ends with `status=already_compatible` and pushes tag `compat-checked/<build>`.
+
+Live: terminalinker (since 2026-11-20). The schedule is 04:17 UTC daily; scheduled runs use only the default branch's copy.
+
+## Deploy options
+
+- **GitHub Actions** (in use). `--auto-gate`: no interactive pause, the PR is opened ready for review, and merging it is the human gate (escalations are drafts). Fixer and reviewer are `claude:opus:high`; then it waits up to 20 minutes for Codex's automatic GitHub review and addresses it. Pushes and PRs use the PAT, because events made with `GITHUB_TOKEN` don't trigger other workflows.
+- **LangSmith Deployment.** `langgraph deploy`; start runs with `repo_url` instead of `repo_path`, and resume the interrupt in Studio or through `langgraph-sdk`. The image needs a JDK, `gh` and the agent CLIs (`dockerfile_lines` in `langgraph.json`), logged in; Gradle builds are heavy for a shared runtime.
+- **AWS Bedrock AgentCore Runtime.** Each session gets its own isolated environment. Wrap `graph` in a `BedrockAgentCoreApp` entrypoint and pass a Postgres or DynamoDB checkpointer for the gate.
+
+## Verify against your setup
+
+These parts are deliberately thin:
+
+1. **Verifier report layout:** `build/reports/pluginVerifier/<ide>/plugins/<id>/<version>/<category>.txt`, checked against verifier-cli 1.411. A new category goes into `REPORT_KINDS`.
+2. **Which IDEs `verifyPlugin` checks:** the target build (or a newer one of its version) must be in `pluginVerification { ides { ... } }`, or the run escalates as unverified. For EAP builds, add an explicit `ide(...)` or pass `--verify-cmd`.
+3. **Product code:** default `IIU`; e.g. `CL` for CLion.
+4. **gradle.properties keys:** IntelliJ Platform Plugin Template names (`pluginSinceBuild`, `pluginUntilBuild`, `platformVersion`). An empty `pluginUntilBuild` is open-ended and left alone.
+5. **Agent CLI flags:** override the coder with `FACTORY_AGENT_CMD`; the reviewers' flags are in `reviewer_command` (codex-cli 0.166) and `claude_reviewer_command` (claude 2.1.329).
