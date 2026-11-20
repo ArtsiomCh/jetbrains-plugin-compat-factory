@@ -30,12 +30,20 @@ def drive(graph, inp, config, interactive: bool) -> None:
         for chunk in graph.stream(inp, config, stream_mode="updates"):
             for node, update in chunk.items():
                 if node == "__interrupt__":
-                    paused = update[0].value
+                    if update:  # empty for a static breakpoint (--verify-only), handled below
+                        paused = update[0].value
                     continue
                 for line in (update or {}).get("history", []):
                     print(f"[{node}] {line}")
         if paused is None:
-            final = graph.get_state(config).values
+            snap = graph.get_state(config)
+            final = snap.values
+            if snap.next:  # stopped at the --verify-only breakpoint
+                print("\n=== Verify only: stopped before", ", ".join(snap.next), "===")
+                for p in final.get("problems", []):
+                    print(f"\n[{p['kind']}] {p['source']}\n{p['text']}")
+                print(f"\nstatus=verified build_ok={final.get('build_ok')} thread={thread}")
+                return
             print(f"\nstatus={final.get('status')} pr={final.get('pr_url', '-')} thread={thread}")
             return
 
@@ -68,6 +76,8 @@ def main() -> None:
     s.add_argument("--verify-cmd",
                    help="replaces `gradlew --no-daemon --console=plain buildPlugin test verifyPlugin`; "
                         "runs in the worktree, and a relative program path is resolved there")
+    s.add_argument("--verify-only", action="store_true",
+                   help="stop after verify and print the problems: no agent, no review, no push or PR")
     s.add_argument("--no-wait", action="store_true")
     s.add_argument("--thread")
 
@@ -78,7 +88,9 @@ def main() -> None:
 
     args = ap.parse_args()
     with SqliteSaver.from_conn_string(args.db) as saver:
-        graph = build_graph().compile(checkpointer=saver)
+        verify_only = args.cmd == "start" and args.verify_only
+        graph = build_graph().compile(checkpointer=saver,
+                                      interrupt_after=["verify"] if verify_only else None)
 
         if args.cmd == "start":
             inp = {"repo_path": args.repo, "base_branch": args.base, "product_code": args.product,

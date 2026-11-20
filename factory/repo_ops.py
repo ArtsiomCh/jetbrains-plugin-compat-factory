@@ -244,13 +244,18 @@ def guard_checks(diff: str) -> list[str]:
 
 # ---------------------------------------------------------------- git
 
-# Never commit build output, even if the repo's .gitignore misses it.
-COMMIT_EXCLUDES = [":(exclude)build", ":(exclude).gradle", ":(exclude).intellijPlatform",
-                   ":(exclude)**/build/**"]
+_BUILD_OUTPUT = re.compile(r"(^|/)(build|\.gradle|\.intellijPlatform)/")
 
 
 def commit_all(worktree: str | Path, message: str) -> bool:
-    sh(["git", "add", "-A", "--", ".", *COMMIT_EXCLUDES], cwd=worktree, check=True)
+    sh(["git", "add", "-A"], cwd=worktree, check=True)
+    # Never commit build output, even if the repo's .gitignore misses it. Unstaged after the fact:
+    # `git add` with exclude pathspecs fails once those paths exist and are gitignored.
+    added = sh_stdout(["git", "diff", "--cached", "--name-only", "--diff-filter=A", "-z"], cwd=worktree)
+    stray = [p for p in added.split("\0") if p and _BUILD_OUTPUT.search(p)]
+    if stray:  # paths on stdin: build/ can hold more files than a command line takes
+        sh(["git", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"], cwd=worktree,
+           check=True, input="\0".join(stray))
     rc, _ = sh(["git", "diff", "--cached", "--quiet"], cwd=worktree)
     if rc == 0:
         return False

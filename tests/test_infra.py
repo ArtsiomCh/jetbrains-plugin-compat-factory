@@ -6,7 +6,7 @@ import pytest
 
 from factory import nodes
 from factory.agents import run_coding_agent
-from factory.repo_ops import (LAUNCH_FAILED_RC, TIMEOUT_RC, SetupError, guard_checks, parse_pr_url,
+from factory.repo_ops import (LAUNCH_FAILED_RC, TIMEOUT_RC, SetupError, commit_all, guard_checks, parse_pr_url,
                               remote_ref_exists, run, sh, target_verified, untrusted_env,
                               verified_builds)
 
@@ -216,6 +216,39 @@ def test_verify_stops_when_gradle_did_not_start(repo, monkeypatch, output, rc, o
     # A custom command isn't held to Gradle's output markers.
     custom = nodes.verify({**state, "verify_cmd": [sys.executable, "-c", script]})
     assert [p["kind"] for p in custom["problems"]] == ["build"]
+
+
+def test_build_failure_excerpt():
+    out = "\n".join(["> Task :test", "LinkerTest > windowsPath() FAILED",
+                     "    AssertionError at LinkerTest.kt:42", "noise"] + ["x"] * 50 +
+                    ["FAILURE: Build failed with an exception.", "", "* What went wrong:",
+                     "Execution failed for task ':test'.", "> There were failing tests.", "",
+                     "* Try:", "> Run with --stacktrace"])
+    excerpt = nodes.build_failure_excerpt(out)
+    assert "LinkerTest > windowsPath() FAILED" in excerpt and "There were failing tests" in excerpt
+    assert "* Try:" not in excerpt and "noise" not in excerpt
+    assert nodes.build_failure_excerpt("a\nb\nc").endswith("a\nb\nc")  # no markers: the tail
+
+
+@pytest.mark.parametrize("gitignored", [True, False])
+def test_commit_all_skips_build_output(tmp_path, gitignored):
+    """A gitignored build/ made `git add` with exclude pathspecs fail (CI run, 2026-11-20); build
+    output the .gitignore misses must still stay out of the commit."""
+    git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / ".gitignore").write_text("build\n.gradle\n" if gitignored else "")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "A.kt").write_text("val a = 1\n")
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "commit", "-q", "-m", "base")
+    for d in ("build", ".gradle", ".intellijPlatform", "sub/build"):
+        (tmp_path / d).mkdir(parents=True)
+        (tmp_path / d / "out.bin").write_text("x")
+    (tmp_path / "src" / "A.kt").write_text("val a = 2\n")
+    git(tmp_path, "config", "user.name", "t")
+    git(tmp_path, "config", "user.email", "t@t")
+    assert commit_all(tmp_path, "change")
+    assert git(tmp_path, "show", "--name-only", "--format=", "HEAD").split() == ["src/A.kt"]
+    assert not commit_all(tmp_path, "nothing new")
 
 
 def test_no_changes_pushes_checked_tag_in_ci_only(repo):

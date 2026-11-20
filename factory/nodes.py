@@ -1,7 +1,9 @@
 """Graph nodes. Each takes the state and returns a partial update."""
 from __future__ import annotations
 
+import itertools
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -156,9 +158,24 @@ def verify(state):
     counts: dict[str, int] = {}
     for p in problems:
         counts[p["kind"]] = counts.get(p["kind"], 0) + 1
+    history = [f"Verify (attempt {state.get('attempts', 0)}): exit {rc}, problems {counts or 'none'}"]
+    if any(p["kind"] == "build" for p in problems):
+        history.append(build_failure_excerpt(out))  # the run log is often all a CI run leaves
     return {"build_ok": rc == 0, "problems": problems,
-            "has_changes": commits_ahead(wt, f"origin/{_base(state)}") > 0,
-            "history": [f"Verify (attempt {state.get('attempts', 0)}): exit {rc}, problems {counts or 'none'}"]}
+            "has_changes": commits_ahead(wt, f"origin/{_base(state)}") > 0, "history": history}
+
+
+def build_failure_excerpt(out: str, max_lines: int = 25) -> str:
+    """Gradle's failed tests and "What went wrong" section, else the output's tail."""
+    lines = out.splitlines()
+    failed_tests = [ln for ln in lines if re.match(r"^\S.* > .* FAILED$", ln)]
+    wrong: list[str] = []
+    for i, ln in enumerate(lines):
+        if ln.startswith("* What went wrong:"):
+            wrong = list(itertools.takewhile(lambda l: not l.startswith("* Try:"), lines[i:]))
+            break
+    picked = failed_tests[:10] + wrong
+    return "Build failure:\n" + "\n".join((picked or lines[-max_lines:])[:max_lines])
 
 
 # ---------------------------------------------------------------- 5. coding agent

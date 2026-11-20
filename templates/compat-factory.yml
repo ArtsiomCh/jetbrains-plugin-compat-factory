@@ -15,6 +15,10 @@ on:
       target_build:
         description: Optional explicit build, e.g. 253.28294.334
         required: false
+      verify_only:
+        description: Stop after verify and print the problems (no agent, no PR)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -77,4 +81,5 @@ jobs:
           BASE=$(gh repo view "$GITHUB_REPOSITORY" --json defaultBranchRef --jq .defaultBranchRef.name)
           ARGS="--repo . --base $BASE --auto-gate --codex-review-wait 20 --channel ${{ inputs.channel || 'release' }}"
           if [ -n "${{ inputs.target_build }}" ]; then ARGS="$ARGS --target-build ${{ inputs.target_build }}"; fi
+          if [ "${{ inputs.verify_only }}" = "true" ]; then ARGS="$ARGS --verify-only"; fi
           python .factory/run.py --db "$RUNNER_TEMP/factory.sqlite" start $ARGS
