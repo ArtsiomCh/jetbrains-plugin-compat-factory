@@ -41,6 +41,8 @@ class SetupError(RuntimeError):
 # Any of these in the output means Gradle ran far enough to judge the plugin, so a failure is the
 # plugin's (a build-script error shows as "FAILURE:"); none of them means it never started.
 GRADLE_RAN = re.compile(r"^(> Task |FAILURE: |BUILD (FAILED|SUCCESSFUL))", re.M)
+# Failures of the machine, not the plugin, even though Gradle ran: the agent can't fix them.
+MACHINE_FAILURE = re.compile(r"No space left on device")
 
 # ---------------------------------------------------------------- processes
 

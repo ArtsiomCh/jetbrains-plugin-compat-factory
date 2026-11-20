@@ -15,7 +15,7 @@ from .agents import (VERDICTS_FILE, build_codex_review_prompt, build_fix_prompt,
 from .codex_pr_review import (codex_activity, codex_findings, post_reply, pr_number, read_verdicts,
                               reply_text, review_finished)
 from .jetbrains import latest_release
-from .repo_ops import (GRADLE_RAN, SetupError, bump_gradle_properties, branch_of, commit_all,
+from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, SetupError, bump_gradle_properties, branch_of, commit_all,
                        commits_ahead, has_blocking, head_sha, open_prs, parse_pr_url,
                        parse_verifier_reports, pr_exists, remote_ref_exists, sh, sh_stdout, tail,
                        target_verified, untrusted_env, verified_builds)
@@ -145,6 +145,9 @@ def verify(state):
     if rc != 0 and not state.get("verify_cmd") and not GRADLE_RAN.search(out):
         raise SetupError(f"Gradle didn't start (exit {rc}). Fix the environment (e.g. JAVA_HOME) "
                          f"and start a new run:\n{tail(out, 20)}")
+    if rc != 0 and (m := MACHINE_FAILURE.search(out)):
+        raise SetupError(f"The build machine failed, not the plugin ({m.group(0)}). Fix it and "
+                         f"start a new run:\n{build_failure_excerpt(out)}")
     problems = parse_verifier_reports(reports)
     if rc != 0 and not has_blocking(problems):
         problems.append({"kind": "build", "text": tail(out, 80), "source": "gradle"})

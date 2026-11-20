@@ -48,6 +48,14 @@ jobs:
           persist-credentials: false
           path: .factory
 
+      # The Plugin Verifier unpacks every IDE it checks (several GB each) next to the platform the
+      # plugin compiles against; a standard runner's ~14 GB free ran out ("No space left on device",
+      # TerminaLinker 2026-11-20). These preinstalled toolchains are unused here and free ~30 GB.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

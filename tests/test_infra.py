@@ -199,6 +199,7 @@ def test_push_and_pr_replaces_orphan_branch_and_reuses_pr(repo, monkeypatch, tmp
 @pytest.mark.parametrize("output, rc, outcome", [
     ("ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH.", 9009, "setup"),
     ("", LAUNCH_FAILED_RC, "setup"),  # e.g. the PermissionError on a non-executable gradlew
+    ("> Task :verifyPlugin\njava.io.IOException: No space left on device\nBUILD FAILED in 3m", 1, "setup"),
     ("> Task :compileKotlin FAILED\nBUILD FAILED in 3s", 1, "build"),
     ("FAILURE: Build failed with an exception.\n* What went wrong:\nScript compilation error", 1, "build"),
 ])
@@ -208,14 +209,19 @@ def test_verify_stops_when_gradle_did_not_start(repo, monkeypatch, output, rc, o
     state.update(nodes.prepare_worktree(state))
     script = f"import sys; print({output!r}); sys.exit({rc})"
     monkeypatch.setattr(nodes, "verify_command", lambda wt: [sys.executable, "-c", script])
+    machine = "No space left" in output
     if outcome == "setup":
-        with pytest.raises(SetupError, match="Gradle didn't start"):
+        with pytest.raises(SetupError, match="build machine failed" if machine else "Gradle didn't start"):
             nodes.verify(state)
     else:
         assert [p["kind"] for p in nodes.verify(state)["problems"]] == ["build"]
-    # A custom command isn't held to Gradle's output markers.
-    custom = nodes.verify({**state, "verify_cmd": [sys.executable, "-c", script]})
-    assert [p["kind"] for p in custom["problems"]] == ["build"]
+    # A custom command isn't held to Gradle's output markers; a full disk stops it all the same.
+    custom_state = {**state, "verify_cmd": [sys.executable, "-c", script]}
+    if machine:
+        with pytest.raises(SetupError):
+            nodes.verify(custom_state)
+    else:
+        assert [p["kind"] for p in nodes.verify(custom_state)["problems"]] == ["build"]
 
 
 def test_build_failure_excerpt():
