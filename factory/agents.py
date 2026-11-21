@@ -17,8 +17,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .repo_ops import (BLOCKING_KINDS, LAUNCH_FAILED_RC, SetupError, goal_texts, guard_checks, sh,
-                       sh_stdout, tail, untrusted_env)
+from .repo_ops import (BLOCKING_KINDS, LAUNCH_FAILED_RC, SetupError, goal_texts, guard_checks,
+                       has_blocking, sh, sh_stdout, tail, untrusted_env)
 
 
 def parse_spec(spec: str) -> tuple[str, str, str]:
@@ -85,6 +85,14 @@ def goal_usages(state) -> list[str]:
     return sorted(goal_texts(state.get("problems", []), state.get("also_fix", [])))
 
 
+def asks_for_cleanup(state) -> bool:
+    """Not while the build is blocked: the cleanup baseline is the first clean verify, so usages
+    removed alongside a compatibility fix would go uncounted (or the run would end nothing_to_fix
+    and drop that fix). Not in the Codex phase: only confirmed comments are fixed there."""
+    return (bool(state.get("also_fix")) and state.get("phase") != "codex_review"
+            and not has_blocking(state.get("problems", [])))
+
+
 def build_fix_prompt(state) -> str:
     problems = state.get("problems", [])
     kinds = state.get("also_fix", [])
@@ -101,7 +109,7 @@ def build_fix_prompt(state) -> str:
     ]
     if blocking:
         parts.append("Blocking problems:\n" + "\n".join(f"- [{p['kind']}] {p['text']}" for p in blocking))
-    if usages := goal_usages(state):
+    if asks_for_cleanup(state) and (usages := goal_usages(state)):
         parts.append(
             f"Must address: remove these {', '.join(kinds)} API usages. Use the replacement the "
             "notice names. If it doesn't exist in the oldest build the plugin supports, call it behind "

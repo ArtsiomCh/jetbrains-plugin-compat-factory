@@ -10,8 +10,9 @@ from pathlib import Path
 
 from langgraph.types import interrupt
 
-from .agents import (LEFTOVERS_FILE, VERDICTS_FILE, build_codex_review_prompt, build_fix_prompt,
-                     goal_usages, read_leftovers, review_diff, run_coding_agent, summarize_agent_output)
+from .agents import (LEFTOVERS_FILE, VERDICTS_FILE, asks_for_cleanup, build_codex_review_prompt,
+                     build_fix_prompt, goal_usages, read_leftovers, review_diff, run_coding_agent,
+                     summarize_agent_output)
 from .codex_pr_review import (codex_activity, codex_findings, post_reply, pr_number, read_verdicts,
                               reply_text, review_finished)
 from .jetbrains import latest_release
@@ -103,8 +104,11 @@ def detect_target(state):
 
 def prepare_worktree(state):
     repo = _repo(state)
-    # Named by branch: a cleanup run and a compat run for the same build must not share a worktree.
-    wt = repo.parent / ".compat-worktrees" / f"{repo.name}-{state['branch'].replace('/', '-')}"
+    # A cleanup run and a compat run for the same build must not share a worktree. Compat runs keep
+    # the original <repo>-<build> name: a worktree left there by an earlier run still has the branch
+    # checked out, and `worktree add -B` refuses it unless this path removes it first.
+    kind = "cleanup-" if state.get("also_fix") else ""
+    wt = repo.parent / ".compat-worktrees" / f"{repo.name}-{kind}{state['target_build']}"
     sh(["git", "fetch", "--prune", "origin"], cwd=repo, check=True)
     # Always fresh: a leftover worktree holds an older run's commits on an older base. A resumed
     # run never gets here again, because the checkpoint is past this node.
@@ -213,7 +217,9 @@ def build_failure_excerpt(out: str, max_lines: int = 25) -> str:
 def fix(state):
     attempt = state.get("attempts", 0) + 1
     rc, out = run_coding_agent(state["worktree"], build_fix_prompt(state))
-    reasons = read_leftovers(Path(state["worktree"]) / LEFTOVERS_FILE, goal_usages(state))  # before commit_all
+    # Before commit_all, and only when the prompt asked for the file: a plugin could track one.
+    reasons = (read_leftovers(Path(state["worktree"]) / LEFTOVERS_FILE, goal_usages(state))
+               if asks_for_cleanup(state) else {})
     what = (f"Remove {', '.join(state['also_fix'])} API usages" if state.get("also_fix")
             else f"Fix compatibility with {state['target_version']}")
     changed = commit_all(state["worktree"], f"{what} (agent attempt {attempt})")
@@ -259,11 +265,18 @@ def _pr_body(state, header: str) -> str:
     review = state.get("review") or {}
     lines = [header, "", f"**Review:** {review.get('verdict', 'n/a')} - {review.get('summary', '')}"]
     lines += [f"- {c}" for c in review.get("concerns", [])]
-    if kinds := state.get("also_fix"):
-        left = sorted(goal_texts(state.get("problems", []), kinds))
+    if (kinds := state.get("also_fix")) and "goal_baseline" in state:
+        baseline, problems = state["goal_baseline"], state.get("problems", [])
+        if not state.get("build_ok") or has_blocking(problems):
+            # A failed build leaves no reports, so the current findings would read as all removed.
+            lines += ["", f"**Usages removed:** unknown for the final commit (it didn't verify); "
+                          f"{baseline - state.get('goal_count', baseline)} of {baseline} "
+                          f"({', '.join(kinds)}) at the last clean verify"]
+            left = []
+        else:
+            left = sorted(goal_texts(problems, kinds))
+            lines += ["", f"**Usages removed:** {baseline - len(left)} of {baseline} ({', '.join(kinds)})"]
         reasons = state.get("leftover_reasons", {})
-        lines += ["", f"**Usages removed:** {state.get('goal_baseline', 0) - len(left)} of "
-                      f"{state.get('goal_baseline', 0)} ({', '.join(kinds)})"]
         if left:
             lines += ["", "**Left in place:**"]
             lines += [f"- `{t}`: {reasons.get(t) or 'no reason given'}" for t in left[:50]]
@@ -280,6 +293,15 @@ def _pr_body(state, header: str) -> str:
 def _push_and_pr(state, title: str, body: str, draft: bool) -> str:
     """Idempotent, so the node can be retried or resumed after any step succeeded."""
     wt = state["worktree"]
+    if state.get("also_fix"):
+        # detect_target's open-PR check may be hours old (another run, or a PR reopened while this
+        # one waited at the gate), and the lease below accepts a tip fetched after that PR's push.
+        # A PR at our own HEAD is this node's earlier attempt (retry), not someone else's.
+        head = head_sha(wt)
+        if theirs := [p for p in open_prs(wt)
+                      if p["headRefName"] == state["branch"] and p.get("headRefOid") != head]:
+            raise RuntimeError(f"cleanup PR {theirs[0]['url']} was opened while this run worked; "
+                               "not overwriting it")
     # --force-with-lease: a branch left by a run that died before opening its PR is factory-owned
     # (detect_target found no PR for it) and is replaced; the lease still refuses if the branch
     # moved since prepare_worktree's fetch.
@@ -376,11 +398,16 @@ def reply_codex_review(state):
     every Codex comment in its thread."""
     wt, pr = state["worktree"], pr_number(state["pr_url"])
     changed = bool(state.get("codex_changed"))
-    passed = (changed and state.get("build_ok") and not has_blocking(state.get("problems", []))
-              and not new_goal_usages(state)
-              and (state.get("review") or {}).get("verdict") == "approve")
+    checks_ok = (changed and state.get("build_ok") and not has_blocking(state.get("problems", []))
+                 and (state.get("review") or {}).get("verdict") == "approve")
+    added = new_goal_usages(state) if checks_ok else set()
     sha, dropped = None, None
-    if passed:
+    if added:
+        # Own reason: compared by text, so a rename that changes an unchanged usage's location
+        # text also lands here, and "didn't pass the build" would mislead.
+        dropped = (f"with it Plugin Verifier reports {len(added)} {', '.join(state['also_fix'])} "
+                   "usage(s) the PR didn't have")
+    elif checks_ok:
         try:
             # Plain push: if someone pushed to the PR meanwhile, the fix was built on a stale head.
             sh(["git", "push", "origin", state["branch"]], cwd=wt, check=True)

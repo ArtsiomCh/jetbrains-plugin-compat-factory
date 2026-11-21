@@ -159,6 +159,20 @@ def test_push_rejected_when_pr_moved(pr_worktree, monkeypatch, tmp_path):
     assert "PR branch changed" in replies[0][1]
 
 
+def test_cleanup_fix_adding_a_goal_usage_is_dropped_with_its_own_reason(pr_worktree, monkeypatch):
+    state, wt, remote, replies = pr_worktree
+    pushed = git(remote, "rev-parse", "compat/263").strip()
+    monkeypatch.setattr(nodes, "run_coding_agent", fake_agent(VERDICTS))
+    state.update(also_fix=["deprecated"], goal_at_pr=["use A"], verify_cmd=[sys.executable, "-c", "\n".join([
+        "import os",
+        "d = 'build/reports/pluginVerifier/IU-263.1/plugins/p/1'",
+        "os.makedirs(d, exist_ok=True)",
+        "open(d + '/deprecated-usages.txt', 'w').write('use A\\nuse Z\\n')"])])
+    run_codex_phase(state)
+    assert git(remote, "rev-parse", "compat/263").strip() == pushed
+    assert "reports 1 deprecated usage(s) the PR didn't have" in replies[0][1]
+
+
 def test_no_code_change_goes_straight_to_replies(pr_worktree, monkeypatch):
     state, wt, remote, replies = pr_worktree
     verdicts = [{"id": 11, "verdict": "not_an_issue", "reason": "No."},

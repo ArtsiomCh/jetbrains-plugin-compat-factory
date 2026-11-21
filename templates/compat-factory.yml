@@ -35,6 +35,13 @@ permissions:
   contents: write
   pull-requests: write
 
+# One factory run per repo at a time: two runs for the same branch (a manual run during the daily
+# one, or two cleanup dispatches) could force-push over each other's PR. A running one isn't
+# cancelled; GitHub keeps one queued run per group, and a newer one replaces it.
+concurrency:
+  group: compat-factory-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
   compat:
     runs-on: ubuntu-latest

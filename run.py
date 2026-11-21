@@ -36,6 +36,12 @@ def also_fix_arg(spec: str) -> list[str]:
         raise argparse.ArgumentTypeError(str(e)) from e
 
 
+def thread_exists(saver, config) -> bool:
+    """A start on a used thread would merge into its old values: input fields left out (also_fix,
+    the goal counts, phase) keep their previous values, so a plain start could run as a cleanup."""
+    return saver.get_tuple(config) is not None
+
+
 def drive(graph, inp, config, interactive: bool) -> str | None:
     """Returns the final status; None while paused at the gate or the verify-only breakpoint."""
     thread = config["configurable"]["thread_id"]
@@ -122,6 +128,8 @@ def main() -> int:
             if args.also_fix:
                 inp["also_fix"] = args.also_fix
             config = {"configurable": {"thread_id": args.thread or f"compat-{uuid.uuid4().hex[:8]}"}}
+            if thread_exists(saver, config):
+                ap.error(f"thread {args.thread} already has a run; use `resume`, or start without --thread")
             status = drive(graph, inp, config, interactive=not (args.no_wait or args.auto_gate))
         else:
             config = {"configurable": {"thread_id": args.thread}}

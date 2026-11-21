@@ -22,7 +22,7 @@ pytest
 - **Don't set `ANTHROPIC_API_KEY`:** `claude -p` then bills the API instead of the subscription.
 - **Side effects of a full run:** approving at the gate opens a PR, and running out of fix attempts pushes a draft "[needs human]" PR without asking (open item R in [decisions](decisions.md#open-items-2026-11-20)). Locally a clean build pushes nothing.
 - **Stopping a run on Windows:** stopping the parent shell leaves `python run.py` and a running `claude -p` agent alive; find them by command line and stop them by process ID.
-- Worktrees go to `<plugin repo>/../.compat-worktrees/<repo>-<branch>` (slashes as dashes), recreated on every new run.
+- Worktrees go to `<plugin repo>/../.compat-worktrees/<repo>-<build>` (cleanup runs: `<repo>-cleanup-<build>`), recreated on every new run. `start --thread` takes only a new thread ID; continue an existing one with `resume`.
 - `langgraph dev` opens the same graph in LangGraph Studio, where you can step through nodes and resume the interrupt.
 
 ## Set up a plugin repo

@@ -319,7 +319,8 @@ def pr_exists(branch: str, cwd: str | Path | None, repo: str | None = None) -> b
 
 
 def open_prs(cwd: str | Path | None, repo: str | None = None) -> list[dict]:
-    return _gh_pr_list(["--state", "open", "--limit", "200", "--json", "number,headRefName,url"], cwd, repo)
+    return _gh_pr_list(["--state", "open", "--limit", "200", "--json", "number,headRefName,headRefOid,url"],
+                       cwd, repo)
 
 
 def parse_pr_url(text: str) -> str:

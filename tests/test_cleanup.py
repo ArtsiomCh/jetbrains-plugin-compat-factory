@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from factory import nodes, routes
-from factory.agents import LEFTOVERS_FILE, build_fix_prompt, read_leftovers
+from factory.agents import LEFTOVERS_FILE, asks_for_cleanup, build_fix_prompt, read_leftovers
 from factory.repo_ops import CLEANUP_KINDS, parse_also_fix, parse_verifier_reports, remote_ref_exists, sh
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -160,6 +160,7 @@ def test_partial_progress_opens_a_pr_and_stops_when_stalled(cleanup_run):
     state, calls, pushed, _ = cleanup_run("use A\nuse B\n", agent_removing(["use A"], leftovers=leftovers))
     assert calls == ["verify", "fix", "verify", "fix", "verify", "review"]  # attempt 2 removed nothing
     assert state["status"] == "pr_opened" and state["goal_at_pr"] == ["use B"]
+    assert Path(state["worktree"]).name == "plugin-cleanup-263.1"  # compat runs keep plugin-263.1
     title, body = pushed[0]
     assert title == "Remove deprecated API usages (verified on 2026.3)"
     assert "**Usages removed:** 1 of 2" in body and "- `use B`: No replacement in 253." in body
@@ -196,6 +197,61 @@ def test_fix_prompt_numbers_goal_usages_once():
     prompt = build_fix_prompt({"problems": problems, "also_fix": ["deprecated"]})
     assert "1. use A\n2. use B" in prompt and prompt.count("use A") == 1
     assert "Non-blocking" in prompt and "internal X" in prompt
+
+
+@pytest.mark.parametrize("extra, asks", [
+    ({}, True),
+    ({"phase": "codex_review"}, False),  # only confirmed Codex comments are fixed there
+    ({"problems_extra": [{"kind": "compatibility", "text": "gone API", "source": "s"}]}, False),
+    ({"also_fix": []}, False),
+])
+def test_cleanup_is_asked_only_on_a_clean_build_outside_the_codex_phase(extra, asks):
+    state = {"also_fix": ["deprecated"], "problems": [{"kind": "deprecated", "text": "use A", "source": "s"}]}
+    state["problems"] += extra.pop("problems_extra", [])
+    state.update(extra)
+    assert asks_for_cleanup(state) is asks
+    assert ("Must address" in build_fix_prompt(state)) is asks
+
+
+def test_escalation_body_after_a_broken_build_reports_the_last_clean_count():
+    state = {"also_fix": ["deprecated"], "goal_baseline": 5, "goal_count": 3, "build_ok": False,
+             "problems": [{"kind": "build", "text": "compile error", "source": "gradle"}]}
+    body = nodes._pr_body(state, "header")
+    assert "unknown for the final commit" in body and "2 of 5 (deprecated) at the last clean verify" in body
+    assert "5 of 5" not in body
+    never_clean = {k: v for k, v in state.items() if k != "goal_baseline"}
+    assert "Usages removed" not in nodes._pr_body(never_clean, "h")
+
+
+def test_push_refuses_a_cleanup_pr_opened_meanwhile(monkeypatch):
+    state = {"worktree": ".", "branch": "compat-cleanup/263.1", "also_fix": ["deprecated"]}
+    monkeypatch.setattr(nodes, "head_sha", lambda wt: "ours")
+    monkeypatch.setattr(nodes, "sh", lambda *a, **k: pytest.fail("must not push"))
+    monkeypatch.setattr(nodes, "open_prs", lambda cwd: [
+        {"headRefName": "compat-cleanup/263.1", "headRefOid": "theirs", "url": "u/5"}])
+    with pytest.raises(RuntimeError, match="u/5 was opened while this run worked"):
+        nodes._push_and_pr(state, "t", "b", draft=False)
+    # A PR at our own HEAD is this node's earlier attempt: reused on retry.
+    monkeypatch.setattr(nodes, "sh", lambda *a, **k: (0, ""))
+    monkeypatch.setattr(nodes, "open_prs", lambda cwd: [
+        {"headRefName": "compat-cleanup/263.1", "headRefOid": "ours", "url": "u/5"}])
+    assert nodes._push_and_pr(state, "t", "b", draft=False) == "u/5"
+
+
+def test_start_refuses_a_used_thread(tmp_path):
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from langgraph.graph import END, START, StateGraph
+    sys.path.insert(0, str(ROOT))
+    from run import thread_exists
+
+    g = StateGraph(dict)
+    g.add_node("n", lambda s: {})
+    g.add_edge(START, "n")
+    g.add_edge("n", END)
+    with SqliteSaver.from_conn_string(str(tmp_path / "f.sqlite")) as saver:
+        used, new = ({"configurable": {"thread_id": t}} for t in ("used", "new"))
+        g.compile(checkpointer=saver).invoke({"x": 1}, used)
+        assert thread_exists(saver, used) and not thread_exists(saver, new)
 
 
 def test_codex_fix_adding_a_goal_usage_is_rejected():

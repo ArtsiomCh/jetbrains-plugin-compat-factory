@@ -25,6 +25,8 @@ How it differs from a compat run:
 - **Branch:** its own `compat-cleanup/<build>`. Its PRs don't mark a build handled and don't make daily runs wait. It ignores the `compat-checked` tag and never pushes one.
 - **Open PRs:** an open cleanup PR is skipped, not reused. The worktree starts from base, so pushing to it would drop commits added to the PR.
 - **Success:** fewer distinct goal usages than at the first clean verify, not zero. A replacement can be missing in the oldest supported build. Fixing stops as soon as an attempt removes nothing. The agent writes a reason for each usage it leaves, and the PR body lists them.
+- **Blocked builds:** while compatibility problems block the build, the fixer isn't asked to remove usages. Otherwise removals made together with a compatibility fix would come before the baseline: undercounted, or the run would end `nothing_to_fix` and drop the compatibility fix.
+- **Concurrency:** the workflow runs one factory job per repo at a time, and the push re-checks for an open cleanup PR at another commit, so two cleanup runs can't overwrite each other's PR.
 - **No PR:** `nothing_to_fix` (exit 0) or `goal_not_met` (exit 1). Neither pushes anything.
 - **Codex fixes:** in the Codex phase they may not add a goal usage, compared by text, not count.
 
@@ -54,6 +56,8 @@ Why: as `.github/workflows/` in this repo it ran here on schedule and failed (no
 - **Untested on a real PR:** fixer, review, `open_pr` and the Codex loop. Unconfirmed: the Codex app's login (`FACTORY_CODEX_BOT`, default `chatgpt-codex-connector[bot]`) and that it posts inline comments as a PR review.
 - **Rollout deferred:** ga_helper and github-pr-comments-plugin. Their tests have only run on Windows, so start with a `verify_only` run ([operations](operations.md#set-up-a-plugin-repo)).
 - **R:** locally, running out of fix attempts escalates straight to a pushed draft PR without asking at `human_gate`. Proposed: route local escalation through the gate.
+- **S (2026-11-21):** a second local run for the same build and branch removes the worktree of a run paused at `human_gate`; approving the paused one then pushes the second run's commits. Compat and cleanup runs alike. Proposed: run-specific worktrees, and push the reviewed commit recorded in the checkpoint.
+- **T (2026-11-21):** a cleanup run that escalates after a clean verify with progress opens a broken draft instead of the last clean commit. Proposed: record that commit in `goal_progress` and open it as the PR.
 - Deferred review findings (full review, 2026-11-20), each narrow:
   - L: `workflow_dispatch` inputs are interpolated into the shell step that holds the secrets (only repo writers can dispatch).
   - M: a Codex review isn't tied to a commit; only the first 100 comments are read.
