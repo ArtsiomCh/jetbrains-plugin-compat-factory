@@ -17,15 +17,23 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy
 
 from . import nodes, routes
+from .repo_ops import SetupError
 from .state import FactoryState
 
 # Network-bound steps get retries; agent and build steps are retried by the fix loop instead.
 # retry_on is explicit: LangGraph's default skips RuntimeError and OSError, i.e. every failed
 # git/gh call (sh raises RuntimeError) and urllib error, so it would retry almost nothing.
 # These nodes are idempotent (see _push_and_pr), so a retry after a partial success is safe.
-NET_RETRY = RetryPolicy(max_attempts=3, initial_interval=5.0, retry_on=(RuntimeError, OSError))
+# SetupError (a RuntimeError) is excluded: a missing login or JDK fails the same way every time.
+
+
+def transient(e: Exception) -> bool:
+    return isinstance(e, (RuntimeError, OSError)) and not isinstance(e, SetupError)
+
+
+NET_RETRY = RetryPolicy(max_attempts=3, initial_interval=5.0, retry_on=transient)
 # The reviewer can take up to 30 min; one retry covers a transient CLI or API failure.
-REVIEW_RETRY = RetryPolicy(max_attempts=2, initial_interval=5.0, retry_on=(RuntimeError, OSError))
+REVIEW_RETRY = RetryPolicy(max_attempts=2, initial_interval=5.0, retry_on=transient)
 
 
 def build_graph() -> StateGraph:

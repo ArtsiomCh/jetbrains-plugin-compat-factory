@@ -89,6 +89,20 @@ jobs:
       - run: npm install -g @anthropic-ai/claude-code
       - run: pip install ./.factory
 
+      # Fails in seconds, not after the Gradle build. `auth status` exits 1 when claude sees no token
+      # (a blank secret, 2026-11-21) but doesn't validate one: a rejected token fails in the run.
+      # verify_only runs never call claude.
+      - name: Check Claude login
+        if: ${{ !inputs.verify_only }}
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if ! out=$(claude auth status 2>&1); then
+            echo "$out"
+            echo "::error::claude sees no token; reset the CLAUDE_CODE_OAUTH_TOKEN secret (claude setup-token)"
+            exit 1
+          fi
+
       - name: Run factory (auto gate - merging the PR is the human gate)
         env:
           # Subscription token from `claude setup-token`.

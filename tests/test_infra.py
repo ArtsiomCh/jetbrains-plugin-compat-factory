@@ -1,11 +1,13 @@
 """Process, git and GitHub plumbing: real git with local bare remotes; gh is faked."""
+import json
 import sys
 from pathlib import Path
 
 import pytest
 
-from factory import nodes
+from factory import agents, nodes
 from factory.agents import run_coding_agent
+from factory.graph import transient
 from factory.repo_ops import (LAUNCH_FAILED_RC, TIMEOUT_RC, SetupError, commit_all, guard_checks, parse_pr_url,
                               remote_ref_exists, run, sh, target_verified, untrusted_env,
                               verified_builds)
@@ -55,6 +57,61 @@ def test_missing_agent_cli_is_a_setup_error(monkeypatch, tmp_path):
     monkeypatch.setenv("FACTORY_AGENT_CMD", f"{tmp_path / 'no-such-agent'} {{prompt}}")
     with pytest.raises(SetupError, match="coding agent didn't start"):
         run_coding_agent(str(tmp_path), "fix it")
+
+
+# claude 2.1.330's messages, measured with a throwaway config dir (2026-11-21).
+NO_TOKEN = "Not logged in · Please run /login"
+REJECTED = "Failed to authenticate. API Error: 401 OAuth access token is invalid."
+LINE_BREAK = ("Invalid auth token · Fix external auth token · Invalid Authorization header value from "
+              "CLAUDE_CODE_OAUTH_TOKEN: it contains a line break at character 16 (19 characters on 2 lines).")
+
+
+@pytest.mark.parametrize("cli, rc, out, setup_error", [
+    ("claude", 1, NO_TOKEN, True),          # a blank secret (CI, 2026-11-21)
+    ("claude", 1, REJECTED, True),
+    ("claude", 1, LINE_BREAK, True),
+    ("claude", 1, "Plugin test failed: expected Not logged in · Please run /login", False),  # quoted
+    ("claude", 1, "Usage limit reached", False),
+    ("claude", 0, NO_TOKEN, False),         # a working agent quoting it
+    ("codex", 1, NO_TOKEN, False),          # codex prints its transcript, plugin code included
+])
+def test_agent_login_failure_is_a_setup_error(monkeypatch, cli, rc, out, setup_error):
+    monkeypatch.setattr(agents, "agent_command", lambda prompt: ([cli, "-p"], prompt))
+    monkeypatch.setattr(agents, "sh", lambda *a, **k: (rc, f"some earlier line\n{out}\n"))
+    if setup_error:
+        with pytest.raises(SetupError, match="coding agent isn't logged in"):
+            run_coding_agent(".", "fix it")
+    else:
+        assert run_coding_agent(".", "fix it")[0] == rc
+
+
+def _review_json(**fields) -> str:
+    return json.dumps({"type": "result", "subtype": "success", **fields})
+
+
+@pytest.mark.parametrize("rc, out, raises", [
+    (1, _review_json(is_error=True, result=NO_TOKEN), SetupError),           # measured shape
+    (1, _review_json(is_error=True, result="API Error: 529 Overloaded"), RuntimeError),
+    (0, _review_json(is_error=False, result="The diff adds a 'Not logged in · Please run /login' label"),
+     RuntimeError),                                                          # no verdict, not a login
+    (1, "not json at all", RuntimeError),
+])
+def test_reviewer_failures(monkeypatch, rc, out, raises):
+    monkeypatch.setattr(agents, "run", lambda *a, **k: (rc, out, ""))
+    with pytest.raises(raises) as e:
+        agents._claude_review("diff", {"worktree": "."}, "opus", "high")
+    assert (e.type is SetupError) == (raises is SetupError)
+
+
+def test_reviewer_verdict(monkeypatch):
+    verdict = {"verdict": "approve", "concerns": [], "summary": "ok"}
+    monkeypatch.setattr(agents, "run", lambda *a, **k: (0, _review_json(is_error=False, structured_output=verdict), ""))
+    assert agents._claude_review("diff", {"worktree": "."}, "opus", "high").verdict == "approve"
+
+
+def test_setup_errors_are_not_retried():
+    assert transient(RuntimeError("gh hiccup")) and transient(OSError("reset"))
+    assert not transient(SetupError("not logged in")) and not transient(ValueError("bug"))
 
 
 def test_untrusted_env_drops_github_token(monkeypatch):

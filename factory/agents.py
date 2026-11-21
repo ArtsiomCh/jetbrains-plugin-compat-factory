@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import tempfile
 from pathlib import Path
@@ -18,7 +19,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from .repo_ops import (BLOCKING_KINDS, LAUNCH_FAILED_RC, SetupError, goal_texts, guard_checks,
-                       has_blocking, sh, sh_stdout, tail, untrusted_env)
+                       has_blocking, run, sh, tail, untrusted_env)
 
 
 def parse_spec(spec: str) -> tuple[str, str, str]:
@@ -57,11 +58,29 @@ def agent_command(prompt: str) -> tuple[list[str], str | None]:
     return ["codex", "exec", "--full-auto", *_codex_model_flags(model, effort), "-"], prompt
 
 
+# claude's whole-line messages (2.1.330) for a missing or blank token, a rejected one, and one with a
+# pasted line break. Line-anchored so quoted plugin text ("expected Not logged in") doesn't match.
+# The first CI cleanup run (2026-11-21) read the first as "the agent changed nothing", goal_not_met.
+_LOGIN_FAILED = re.compile(r"^(Not logged in · Please run /login|Failed to authenticate\. API Error: 401"
+                           r"|Invalid auth token · )", re.M)
+
+
+def raise_if_login_failed(message: str, who: str) -> None:
+    """message: claude's own output (text mode) or its JSON `result` field, not a transcript."""
+    if m := _LOGIN_FAILED.search(message):
+        raise SetupError(f"The {who} isn't logged in ({m.group(0).strip(' ·')}). In CI check the "
+                         f"CLAUDE_CODE_OAUTH_TOKEN secret; locally run `claude /login`:\n{tail(message, 5)}")
+
+
 def run_coding_agent(worktree: str, prompt: str) -> tuple[int, str]:
     cmd, stdin = agent_command(prompt)
     rc, out = sh(cmd, cwd=worktree, timeout=2 * 3600, input=stdin, env=untrusted_env(keep_ai_login=True))
     if rc == LAUNCH_FAILED_RC:  # a missing CLI would otherwise burn every fix attempt, then escalate
         raise SetupError(f"The coding agent didn't start: {out.strip()}")
+    # Only claude's text mode, which prints just its final message: codex exec and custom agents
+    # print their transcript, plugin code included. Only on failure: a working agent may quote these.
+    if rc != 0 and cmd[0] == "claude":
+        raise_if_login_failed(tail(out, 5), "coding agent")
     return rc, out
 
 
@@ -240,11 +259,18 @@ def _codex_review(diff: str, state, model: str, effort: str) -> Review:
 
 
 def _claude_review(diff: str, state, model: str, effort: str) -> Review:
-    out = sh_stdout(claude_reviewer_command(model, effort), cwd=state["worktree"], timeout=1800,
-                    input=_review_prompt(diff, state), env=untrusted_env(keep_ai_login=True))
-    result = json.loads(out)
-    if result.get("is_error") or "structured_output" not in result:
-        raise RuntimeError(f"Claude reviewer returned no verdict: {tail(out, 20)}")
+    # run(), not sh_stdout: claude prints its JSON even when it exits 1, e.g. with no login
+    # (is_error true, result "Not logged in · Please run /login"; 2.1.330).
+    rc, out, err = run(claude_reviewer_command(model, effort), cwd=state["worktree"], timeout=1800,
+                       input=_review_prompt(diff, state), env=untrusted_env(keep_ai_login=True))
+    try:
+        result = json.loads(out)
+    except ValueError:
+        result = {}
+    if result.get("is_error"):
+        raise_if_login_failed(str(result.get("result", "")), "Claude reviewer")
+    if rc != 0 or result.get("is_error") or "structured_output" not in result:
+        raise RuntimeError(f"Claude reviewer returned no verdict (exit {rc}): {tail(out + err, 20)}")
     return Review.model_validate(result["structured_output"])
 
 

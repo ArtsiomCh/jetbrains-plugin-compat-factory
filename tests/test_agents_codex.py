@@ -44,11 +44,11 @@ def test_claude_review_reads_structured_output(monkeypatch):
                       {"verdict": "request_changes", "concerns": ["a.kt:3 no guard"], "summary": "s"}})
     seen = {}
 
-    def fake_sh_stdout(cmd, cwd=None, timeout=0, input=None, env=None):
+    def fake_run(cmd, cwd=None, timeout=0, input=None, env=None):
         seen.update(cmd=cmd, input=input, env=env)
-        return out
+        return 0, out, ""
 
-    monkeypatch.setattr(agents, "sh_stdout", fake_sh_stdout)
+    monkeypatch.setattr(agents, "run", fake_run)
     monkeypatch.setenv("GH_TOKEN", "secret")
     monkeypatch.setenv("FACTORY_REVIEWER", "claude:opus:high")
     result = agents.review_diff("diff --git a/src/A.kt b/src/A.kt\n+x\n", {"worktree": "."})
