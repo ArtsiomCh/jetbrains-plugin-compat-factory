@@ -13,6 +13,7 @@ python run.py start --repo ../terminalinker --base master                 # full
 python run.py start --repo ../terminalinker --base master --no-wait       # pause at the gate and exit
 python run.py start --repo ../terminalinker --base master --channel eap   # track EAP builds instead
 python run.py start --repo ../terminalinker --base master --verify-cmd "./gradlew verifyPlugin"
+python run.py start --repo ../terminalinker --base master --also-fix deprecated   # cleanup PR from compat-cleanup/<build>
 python run.py resume --thread compat-1a2b3c4d --action revise --note "use the new ProjectActivity API"
 pytest
 ```
@@ -21,7 +22,7 @@ pytest
 - **Don't set `ANTHROPIC_API_KEY`:** `claude -p` then bills the API instead of the subscription.
 - **Side effects of a full run:** approving at the gate opens a PR, and running out of fix attempts pushes a draft "[needs human]" PR without asking (open item R in [decisions](decisions.md#open-items-2026-11-20)). Locally a clean build pushes nothing.
 - **Stopping a run on Windows:** stopping the parent shell leaves `python run.py` and a running `claude -p` agent alive; find them by command line and stop them by process ID.
-- Worktrees go to `<plugin repo>/../.compat-worktrees/<repo>-<build>`, recreated on every new run.
+- Worktrees go to `<plugin repo>/../.compat-worktrees/<repo>-<branch>` (slashes as dashes), recreated on every new run.
 - `langgraph dev` opens the same graph in LangGraph Studio, where you can step through nodes and resume the interrupt.
 
 ## Set up a plugin repo
@@ -39,6 +40,10 @@ pytest
    gh run view <id> -R ArtsiomCh/<repo> --log-failed
    ```
    A clean full run ends with `status=already_compatible` and pushes tag `compat-checked/<build>`.
+5. Optional: remove deprecated (or other) API usages with a manual cleanup run. It needs no new IDE build, opens a PR from `compat-cleanup/<build>`, and exits 1 (`goal_not_met`) if the agent removed nothing:
+   ```bash
+   gh workflow run compat-factory.yml -R ArtsiomCh/<repo> -f also_fix=deprecated
+   ```
 
 Live: terminalinker (since 2026-11-20). The schedule is 04:17 UTC daily; scheduled runs use only the default branch's copy.
 

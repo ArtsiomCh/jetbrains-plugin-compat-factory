@@ -30,9 +30,16 @@ class FactoryState(TypedDict):
     auto_gate: NotRequired[bool]       # skip the interrupt; the draft PR review is the gate
     verify_cmd: NotRequired[list[str]] # override the Gradle verification command
     codex_review_wait: NotRequired[int] # minutes to wait for Codex's PR review; 0 = skip
+    also_fix: NotRequired[list[str]]   # manual cleanup run: verifier kinds to remove too (CLEANUP_KINDS)
 
     # ---- working state -----------------------------------------------------
-    branch: NotRequired[str]           # compat/<branch-number>
+    branch: NotRequired[str]           # compat/<build>, or compat-cleanup/<build> with also_fix
+    # also_fix progress, measured on clean verifies only (a failed build leaves no reports):
+    goal_baseline: NotRequired[int]    # distinct goal usages at the first clean verify
+    goal_prev: NotRequired[int]        # ... at the clean verify before the latest one
+    goal_count: NotRequired[int]       # ... at the latest clean verify
+    goal_at_pr: NotRequired[list[str]] # goal usages left when the PR opened; Codex fixes must not add any
+    leftover_reasons: NotRequired[dict[str, str]]  # usage text -> why the agent left it
     worktree: NotRequired[str]
     build_ok: NotRequired[bool]
     problems: NotRequired[list[Problem]]
@@ -46,7 +53,9 @@ class FactoryState(TypedDict):
     codex_findings: NotRequired[list[dict]]  # Codex inline comments: id, path, line, body
     codex_verdicts: NotRequired[list[dict]]  # agent's verdicts: id, verdict (fixed | not_an_issue), reason
     codex_changed: NotRequired[bool]   # the agent committed changes for the Codex comments
-    status: NotRequired[str]           # running | already_handled | already_compatible | pr_opened | escalated | rejected
+    # running | already_handled | already_compatible | pr_opened | escalated | rejected
+    # | nothing_to_fix | goal_not_met (also_fix runs)
+    status: NotRequired[str]
 
     # Append-only audit log; every node adds lines, the PR body includes it.
     history: Annotated[list[str], operator.add]

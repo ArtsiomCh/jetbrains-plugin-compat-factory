@@ -2,6 +2,8 @@
 # it doesn't run).
 # Runs daily; does nothing if the latest IDE build was already checked (tag compat-checked/<build>),
 # has a PR from compat/<build>, or a compat PR for the same IDE version is still open.
+# A manual run with also_fix also removes deprecated (etc.) API usages; it ignores those checks
+# and skips only while its own compat-cleanup/<build> PR is open.
 name: IDE compatibility factory
 
 on:
@@ -19,6 +21,15 @@ on:
         description: Stop after verify and print the problems (no agent, no PR)
         type: boolean
         default: false
+      also_fix:
+        description: Also remove these Plugin Verifier findings (PR from compat-cleanup/<build>)
+        type: choice
+        default: none
+        options:
+          - none
+          - deprecated
+          - deprecated,internal,experimental
+          - all
 
 permissions:
   contents: write
@@ -90,4 +101,8 @@ jobs:
           ARGS="--repo . --base $BASE --auto-gate --codex-review-wait 20 --channel ${{ inputs.channel || 'release' }}"
           if [ -n "${{ inputs.target_build }}" ]; then ARGS="$ARGS --target-build ${{ inputs.target_build }}"; fi
           if [ "${{ inputs.verify_only }}" = "true" ]; then ARGS="$ARGS --verify-only"; fi
+          # Manual runs only: scheduled runs keep compatibility-only blocking.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.also_fix }}" != "none" ]; then
+            ARGS="$ARGS --also-fix ${{ inputs.also_fix }}"
+          fi
           python .factory/run.py --db "$RUNNER_TEMP/factory.sqlite" start $ARGS

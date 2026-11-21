@@ -2,7 +2,7 @@
 
 detect_target -> prepare_worktree -> bump_versions -> verify
 verify  -> review | no_changes (clean, nothing committed) | fix (problems, attempts left)
-           | escalate (out of attempts)
+           | escalate (out of attempts) | cleanup_done (also_fix: nothing to fix, or no progress)
 fix     -> verify
 review  -> human_gate | fix (reviewer/guard concerns) | open_pr / escalate (auto_gate)
 human_gate (interrupt) -> open_pr | fix (revise + note) | done (reject)
@@ -41,6 +41,7 @@ def build_graph() -> StateGraph:
     g.add_node("open_pr", nodes.open_pr, retry_policy=NET_RETRY)
     g.add_node("escalate", nodes.escalate, retry_policy=NET_RETRY)
     g.add_node("no_changes", nodes.no_changes, retry_policy=NET_RETRY)
+    g.add_node("cleanup_done", nodes.cleanup_done)
     g.add_node("wait_codex_review", nodes.wait_codex_review, retry_policy=NET_RETRY)
     g.add_node("address_codex_review", nodes.address_codex_review)
     # No retry: a retry after some replies were posted would post them twice.
@@ -52,7 +53,7 @@ def build_graph() -> StateGraph:
     g.add_edge("prepare_worktree", "bump_versions")
     g.add_edge("bump_versions", "verify")
     g.add_conditional_edges("verify", routes.after_verify,
-                            ["review", "no_changes", "fix", "escalate", "reply_codex_review"])
+                            ["review", "no_changes", "fix", "escalate", "reply_codex_review", "cleanup_done"])
     g.add_edge("fix", "verify")
     g.add_conditional_edges("review", routes.after_review,
                             ["fix", "human_gate", "open_pr", "escalate", "reply_codex_review"])
@@ -64,6 +65,7 @@ def build_graph() -> StateGraph:
     g.add_edge("reply_codex_review", END)
     g.add_edge("escalate", END)
     g.add_edge("no_changes", END)
+    g.add_edge("cleanup_done", END)
     g.add_edge("done", END)
     return g
 

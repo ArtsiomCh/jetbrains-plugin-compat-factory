@@ -19,6 +19,17 @@
 
 ## Log
 
+**2026-11-21: Manual runs can also remove non-blocking verifier findings (`--also-fix`, workflow input `also_fix`).**
+Why: a clean build with deprecated usages ended in `no_changes`, so nothing exercised the fixer, review and PR path, and the deprecations stayed. Scheduled runs never set it.
+How it differs from a compat run:
+- **Branch:** its own `compat-cleanup/<build>`. Its PRs don't mark a build handled and don't make daily runs wait. It ignores the `compat-checked` tag and never pushes one.
+- **Open PRs:** an open cleanup PR is skipped, not reused. The worktree starts from base, so pushing to it would drop commits added to the PR.
+- **Success:** fewer distinct goal usages than at the first clean verify, not zero. A replacement can be missing in the oldest supported build. Fixing stops as soon as an attempt removes nothing. The agent writes a reason for each usage it leaves, and the PR body lists them.
+- **No PR:** `nothing_to_fix` (exit 0) or `goal_not_met` (exit 1). Neither pushes anything.
+- **Codex fixes:** in the Codex phase they may not add a goal usage, compared by text, not count.
+
+Rejected: an ordered level like "deprecations and up", because the verifier kinds have no severity order. Also rejected: reusing `compat/<build>`, because a closed cleanup PR would mark the build rejected for daily runs.
+
 **2026-11-20: Codex doesn't run in CI; its GitHub PR review is the cross-vendor check.**
 Why: Codex's ChatGPT login uses single-use, rotating refresh tokens, so a copy of `~/.codex/auth.json` in CI and on the maintainer's machine log each other out ([CI/CD auth docs](https://developers.openai.com/codex/auth/ci-cd-auth); openai/codex issues #9634, #17340).
 Rejected: copying `auth.json` into a secret (tried first, see above); a Codex API key (pay per use, the maintainer declined); `CODEX_ACCESS_TOKEN` (ChatGPT Business/Enterprise workspaces only).

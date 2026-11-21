@@ -5,7 +5,11 @@
   python run.py start  --repo ../terminalinker --base master --target-build 253.28294.334 --target-version 2025.3
   python run.py start  --repo . --auto-gate --codex-review-wait 20   # CI: no prompt; then handle Codex's PR review
   python run.py start  --repo ../terminalinker --base master --no-wait   # pause at the gate and exit
+  python run.py start  --repo ../terminalinker --base master --also-fix deprecated   # manual cleanup run
   python run.py resume --thread <id> --action approve|revise|reject [--note "..."]
+
+Exit codes: 0 done (including a PR or a draft escalation), 1 goal_not_met (--also-fix removed
+nothing), 2 setup_error.
 """
 from __future__ import annotations
 
@@ -20,10 +24,20 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
 from factory.graph import build_graph
-from factory.repo_ops import SetupError
+from factory.repo_ops import CLEANUP_KINDS, SetupError, parse_also_fix
+
+FAILED_STATUSES = {"goal_not_met"}
 
 
-def drive(graph, inp, config, interactive: bool) -> None:
+def also_fix_arg(spec: str) -> list[str]:
+    try:
+        return parse_also_fix(spec)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from e
+
+
+def drive(graph, inp, config, interactive: bool) -> str | None:
+    """Returns the final status; None while paused at the gate or the verify-only breakpoint."""
     thread = config["configurable"]["thread_id"]
     while True:
         paused = None
@@ -43,20 +57,20 @@ def drive(graph, inp, config, interactive: bool) -> None:
                 for p in final.get("problems", []):
                     print(f"\n[{p['kind']}] {p['source']}\n{p['text']}")
                 print(f"\nstatus=verified build_ok={final.get('build_ok')} thread={thread}")
-                return
+                return None
             print(f"\nstatus={final.get('status')} pr={final.get('pr_url', '-')} thread={thread}")
-            return
+            return final.get("status")
 
         print("\n=== Waiting for you ===\n" + json.dumps(paused, indent=2, default=str))
         if not interactive:
             print(f"\nResume later: python run.py resume --thread {thread} --action approve")
-            return
+            return None
         action = input("approve / revise / reject > ").strip() or "reject"
         note = input("note for the agent > ").strip() if action == "revise" else ""
         inp = Command(resume={"action": action, "note": note})
 
 
-def main() -> None:
+def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="factory.sqlite")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -78,6 +92,9 @@ def main() -> None:
                         "runs in the worktree, and a relative program path is resolved there")
     s.add_argument("--verify-only", action="store_true",
                    help="stop after verify and print the problems: no agent, no review, no push or PR")
+    s.add_argument("--also-fix", type=also_fix_arg, default=[], metavar="KINDS",
+                   help=f"manual cleanup: also remove these verifier kinds ({', '.join(CLEANUP_KINDS)}, "
+                        "comma-separated, or all) on branch compat-cleanup/<build>")
     s.add_argument("--no-wait", action="store_true")
     s.add_argument("--thread")
 
@@ -102,17 +119,20 @@ def main() -> None:
                     inp[key] = getattr(args, key)
             if args.verify_cmd:
                 inp["verify_cmd"] = shlex.split(args.verify_cmd, posix=os.name != "nt")
+            if args.also_fix:
+                inp["also_fix"] = args.also_fix
             config = {"configurable": {"thread_id": args.thread or f"compat-{uuid.uuid4().hex[:8]}"}}
-            drive(graph, inp, config, interactive=not (args.no_wait or args.auto_gate))
+            status = drive(graph, inp, config, interactive=not (args.no_wait or args.auto_gate))
         else:
             config = {"configurable": {"thread_id": args.thread}}
-            drive(graph, Command(resume={"action": args.action, "note": args.note}), config,
-                  interactive=True)
+            status = drive(graph, Command(resume={"action": args.action, "note": args.note}), config,
+                           interactive=True)
+    return 1 if status in FAILED_STATUSES else 0
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except SetupError as e:  # no traceback: the message says what to fix
         print(f"\nstatus=setup_error\n{e}", file=sys.stderr)
         sys.exit(2)

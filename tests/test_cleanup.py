@@ -1,0 +1,206 @@
+"""--also-fix: a manual run that also removes deprecated (etc.) API usages. Real git with a local
+bare remote; the verifier is a script that reports the lines of usages.txt, the agent is faked."""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from factory import nodes, routes
+from factory.agents import LEFTOVERS_FILE, build_fix_prompt, read_leftovers
+from factory.repo_ops import CLEANUP_KINDS, parse_also_fix, parse_verifier_reports, remote_ref_exists, sh
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def git(cwd, *args):
+    return sh(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True)[1]
+
+
+# ---------------------------------------------------------------- the setting
+
+def test_parse_also_fix():
+    assert parse_also_fix("deprecated, internal") == ["deprecated", "internal"]
+    assert parse_also_fix("all") == CLEANUP_KINDS and "compatibility" not in CLEANUP_KINDS
+    assert parse_also_fix("none") == parse_also_fix("") == []
+    for bad in ("compatibility", "deprecatd"):  # a blocking kind, a typo
+        with pytest.raises(ValueError, match="unknown kind"):
+            parse_also_fix(bad)
+
+
+def test_cli_rejects_unknown_kind():
+    r = subprocess.run([sys.executable, str(ROOT / "run.py"), "start", "--repo", ".", "--also-fix", "compatibility"],
+                       capture_output=True, text=True, cwd=ROOT)
+    assert r.returncode == 2 and "unknown kind(s) compatibility" in r.stderr
+
+
+def test_goal_kinds_are_not_capped(tmp_path):
+    d = tmp_path / "IU-263.1" / "plugins" / "p" / "1"
+    d.mkdir(parents=True)
+    (d / "deprecated-usages.txt").write_text("\n".join(f"use {i}" for i in range(50)))
+    assert len(parse_verifier_reports(tmp_path)) == 41  # 40 lines + "... 10 more lines"
+    assert len(parse_verifier_reports(tmp_path, uncapped=frozenset({"deprecated"}))) == 50
+
+
+# ---------------------------------------------------------------- routing
+
+CLEAN = {"build_ok": True, "problems": [], "also_fix": ["deprecated"], "max_fix_attempts": 3}
+
+
+@pytest.mark.parametrize("goal, attempts, expected", [
+    ({"goal_baseline": 0, "goal_count": 0}, 0, "cleanup_done"),             # nothing to fix
+    ({"goal_baseline": 2, "goal_count": 2}, 0, "fix"),                       # first clean verify
+    ({"goal_baseline": 2, "goal_count": 1, "goal_prev": 2}, 1, "fix"),       # progress: keep going
+    ({"goal_baseline": 2, "goal_count": 1, "goal_prev": 1}, 2, "review"),    # stalled after progress
+    ({"goal_baseline": 2, "goal_count": 0, "goal_prev": 1}, 2, "review"),    # all gone
+    ({"goal_baseline": 2, "goal_count": 2, "goal_prev": 2}, 1, "cleanup_done"),  # no progress at all
+    ({"goal_baseline": 2, "goal_count": 1, "goal_prev": 2}, 3, "review"),    # out of attempts
+])
+def test_cleanup_routing(goal, attempts, expected):
+    assert routes.after_verify({**CLEAN, **goal, "attempts": attempts}) == expected
+
+
+def test_blocking_problems_and_codex_phase_keep_their_routes():
+    broken = {**CLEAN, "build_ok": False, "problems": [{"kind": "build", "text": "x"}], "attempts": 0}
+    assert routes.after_verify(broken) == "fix"
+    codex = {**CLEAN, "goal_baseline": 2, "goal_count": 2, "phase": "codex_review", "attempts": 0}
+    assert routes.after_verify(codex) == "review"  # leftovers aren't fixed in the Codex phase
+
+
+def test_goal_progress_counts_clean_verifies_only():
+    first = nodes.goal_progress({}, 2)
+    assert first == {"goal_count": 2, "goal_prev": None, "goal_baseline": 2}
+    assert nodes.goal_progress(first, 1) == {"goal_count": 1, "goal_prev": 2, "goal_baseline": 2}
+
+
+# ---------------------------------------------------------------- detect_target
+
+@pytest.mark.parametrize("open_heads, handled", [
+    (["compat-cleanup/263.7307.200"], True),
+    (["compat/263.7000.1", "compat-cleanup/263.1.1"], False),  # a compat PR doesn't hold it back
+])
+def test_detect_target_cleanup_ignores_daily_bookkeeping(monkeypatch, open_heads, handled):
+    monkeypatch.setattr(nodes, "_repo", lambda s: Path("."))
+    monkeypatch.setattr(nodes, "remote_ref_exists", lambda *a: pytest.fail("the tag must not be checked"))
+    monkeypatch.setattr(nodes, "pr_exists", lambda *a: pytest.fail("closed PRs must not count"))
+    monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [{"headRefName": h, "url": f"u/{h}"} for h in open_heads])
+    out = nodes.detect_target({"repo_path": ".", "target_build": "263.7307.200", "target_version": "2026.3",
+                               "also_fix": ["deprecated"]})
+    if handled:
+        assert out["status"] == "already_handled" and "still open" in out["history"][0]
+    else:
+        assert out["status"] == "running" and out["branch"] == "compat-cleanup/263.7307.200"
+
+
+# ---------------------------------------------------------------- the flow on a real repo
+
+# Reports every line of usages.txt as a deprecated usage, for two IDEs (the same usage twice).
+VERIFY = [sys.executable, "-c", "\n".join([
+    "import pathlib",
+    "u = pathlib.Path('usages.txt')",
+    "for ide in ('IU-253.1', 'IU-263.1'):",
+    "    d = pathlib.Path('build/reports/pluginVerifier', ide, 'plugins/p/1')",
+    "    d.mkdir(parents=True, exist_ok=True)",
+    "    (d / 'deprecated-usages.txt').write_text(u.read_text() if u.exists() else '')",
+])]
+
+
+@pytest.fixture
+def cleanup_run(tmp_path: Path, monkeypatch):
+    remote, checkout = tmp_path / "remote.git", tmp_path / "plugin"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    git(tmp_path, "clone", "-q", str(remote), str(checkout))
+    git(checkout, "commit", "-q", "--allow-empty", "-m", "base")
+    git(checkout, "push", "-q", "origin", "main")
+    git(checkout, "config", "user.name", "t")
+    git(checkout, "config", "user.email", "t@t")
+    monkeypatch.setenv("FACTORY_REVIEWER", "none")
+    pushed = []
+    monkeypatch.setattr(nodes, "_push_and_pr", lambda state, title, body, draft: pushed.append((title, body)) or "https://x/pull/3")
+
+    def start(usages: str, agent):
+        state = {"repo_path": str(checkout), "base_branch": "main", "branch": "compat-cleanup/263.1",
+                 "target_build": "263.1", "target_version": "2026.3", "auto_gate": True,
+                 "also_fix": ["deprecated"], "max_fix_attempts": 3, "attempts": 0, "verify_cmd": VERIFY}
+        state.update(nodes.prepare_worktree(state))
+        wt = Path(state["worktree"])
+        (wt / "usages.txt").write_text(usages)
+        git(wt, "add", "-A")
+        git(wt, "commit", "-q", "-m", "bump")  # commits ahead of base must not count as progress
+        monkeypatch.setattr(nodes, "run_coding_agent", agent)
+        nxt, calls = "verify", []
+        while nxt in ("verify", "fix", "review"):
+            calls.append(nxt)
+            state = {**state, **getattr(nodes, nxt)(state)}
+            nxt = {"verify": routes.after_verify, "fix": lambda s: "verify", "review": routes.after_review}[nxt](state)
+        state = {**state, **getattr(nodes, nxt)(state)}
+        return state, calls, pushed, remote
+
+    return start
+
+
+def agent_removing(*per_attempt: list[str], leftovers=None):
+    """Attempt i removes the usages in per_attempt[i]; later attempts change nothing."""
+    attempt = iter(per_attempt)
+
+    def run(worktree, prompt):
+        assert "Must address" in prompt
+        remove = next(attempt, [])
+        u = Path(worktree, "usages.txt")
+        u.write_text("".join(ln for ln in u.read_text().splitlines(keepends=True) if ln.strip() not in remove))
+        if leftovers is not None:
+            Path(worktree, LEFTOVERS_FILE).write_text(json.dumps(leftovers), encoding="utf-8")
+        return 0, "done"
+    return run
+
+
+def test_partial_progress_opens_a_pr_and_stops_when_stalled(cleanup_run):
+    leftovers = [{"usage": 1, "reason": "No replacement in 253."}]
+    state, calls, pushed, _ = cleanup_run("use A\nuse B\n", agent_removing(["use A"], leftovers=leftovers))
+    assert calls == ["verify", "fix", "verify", "fix", "verify", "review"]  # attempt 2 removed nothing
+    assert state["status"] == "pr_opened" and state["goal_at_pr"] == ["use B"]
+    title, body = pushed[0]
+    assert title == "Remove deprecated API usages (verified on 2026.3)"
+    assert "**Usages removed:** 1 of 2" in body and "- `use B`: No replacement in 253." in body
+    assert LEFTOVERS_FILE not in git(Path(state["worktree"]), "log", "--name-only", "--format=")
+
+
+def test_no_progress_ends_without_pr_or_tag(cleanup_run):
+    state, calls, pushed, remote = cleanup_run("use A\n", agent_removing())
+    assert calls == ["verify", "fix", "verify"] and state["status"] == "goal_not_met"
+    assert not pushed and not git(remote, "tag")
+
+
+def test_nothing_to_fix_skips_the_agent(cleanup_run):
+    state, calls, pushed, remote = cleanup_run("", lambda wt, p: pytest.fail("agent must not run"))
+    assert calls == ["verify"] and state["status"] == "nothing_to_fix"
+    assert not pushed and not git(remote, "tag")
+
+
+# ---------------------------------------------------------------- agent files and the Codex phase
+
+def test_read_leftovers(tmp_path):
+    f = tmp_path / LEFTOVERS_FILE
+    f.write_text(json.dumps([{"usage": 2, "reason": "r"}, {"usage": 9}, {"usage": "x"}, "junk"]))
+    assert read_leftovers(f, ["a", "b"]) == {"b": "r"} and not f.exists()
+    f.write_text("{not json")
+    assert read_leftovers(f, ["a"]) == {} and not f.exists()
+
+
+def test_fix_prompt_numbers_goal_usages_once():
+    problems = [{"kind": "deprecated", "text": "use B", "source": "IU-263"},
+                {"kind": "deprecated", "text": "use A", "source": "IU-253"},
+                {"kind": "deprecated", "text": "use A", "source": "IU-263"},
+                {"kind": "internal", "text": "internal X", "source": "IU-263"}]
+    prompt = build_fix_prompt({"problems": problems, "also_fix": ["deprecated"]})
+    assert "1. use A\n2. use B" in prompt and prompt.count("use A") == 1
+    assert "Non-blocking" in prompt and "internal X" in prompt
+
+
+def test_codex_fix_adding_a_goal_usage_is_rejected():
+    state = {"also_fix": ["deprecated"], "goal_at_pr": ["use B"],
+             "problems": [{"kind": "deprecated", "text": "use C", "source": "s"}]}  # same count, new usage
+    assert nodes.new_goal_usages(state) == {"use C"}
+    assert nodes.new_goal_usages({**state, "problems": []}) == set()
+    assert nodes.new_goal_usages({"problems": state["problems"]}) == set()  # not a cleanup run

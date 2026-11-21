@@ -6,7 +6,8 @@ has a coding agent fix whatever broke, reviews the change independently, and ope
 
 **Status (2026-11-20):** live in TerminaLinker's CI (daily). Its first full run found TerminaLinker
 compatible with 2026.3 (263.7307.200) and tagged it. Not yet exercised on a real PR: the fixer, review,
-PR and Codex review loop. Open items: [docs/decisions.md](docs/decisions.md#open-items-2026-11-20).
+PR and Codex review loop; a manual `also_fix=deprecated` run (2026-11-21) is the way to exercise them.
+Open items: [docs/decisions.md](docs/decisions.md#open-items-2026-11-20).
 
 ```mermaid
 flowchart LR
@@ -15,6 +16,7 @@ flowchart LR
     D --> W[prepare_worktree] --> B[bump_versions] --> V[verify<br/>build · test · verifyPlugin]
     V -->|clean| R[review<br/>guards + reviewer model]
     V -->|clean, nothing committed| N[no_changes<br/>CI: push compat-checked tag]
+    V -->|--also-fix: nothing to fix or no progress| G([cleanup_done])
     V -->|target build not verified| E
     V -->|problems, attempts left| F[fix<br/>coding agent]
     V -->|out of attempts| E[escalate<br/>draft PR]

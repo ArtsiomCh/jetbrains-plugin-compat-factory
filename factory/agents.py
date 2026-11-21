@@ -17,8 +17,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .repo_ops import (BLOCKING_KINDS, LAUNCH_FAILED_RC, SetupError, guard_checks, sh, sh_stdout,
-                       tail, untrusted_env)
+from .repo_ops import (BLOCKING_KINDS, LAUNCH_FAILED_RC, SetupError, goal_texts, guard_checks, sh,
+                       sh_stdout, tail, untrusted_env)
 
 
 def parse_spec(spec: str) -> tuple[str, str, str]:
@@ -76,10 +76,20 @@ RULES = (
 )
 
 
+# Written by the agent in the worktree root during an --also-fix run, read and deleted before committing.
+LEFTOVERS_FILE = ".cleanup-leftovers.json"
+
+
+def goal_usages(state) -> list[str]:
+    """Numbered in this order in the prompt; LEFTOVERS_FILE refers to them by number."""
+    return sorted(goal_texts(state.get("problems", []), state.get("also_fix", [])))
+
+
 def build_fix_prompt(state) -> str:
     problems = state.get("problems", [])
+    kinds = state.get("also_fix", [])
     blocking = [p for p in problems if p["kind"] in BLOCKING_KINDS]
-    other = [p for p in problems if p not in blocking]
+    other = [p for p in problems if p not in blocking and p["kind"] not in kinds]
     review = state.get("review") or {}
     note = (state.get("decision") or {}).get("note")
 
@@ -91,6 +101,15 @@ def build_fix_prompt(state) -> str:
     ]
     if blocking:
         parts.append("Blocking problems:\n" + "\n".join(f"- [{p['kind']}] {p['text']}" for p in blocking))
+    if usages := goal_usages(state):
+        parts.append(
+            f"Must address: remove these {', '.join(kinds)} API usages. Use the replacement the "
+            "notice names. If it doesn't exist in the oldest build the plugin supports, call it behind "
+            "a version check, or leave the usage. Never hide a usage (reflection, string lookups, "
+            "suppressions) and never raise the supported build range to get rid of it.\n"
+            f"For every usage you leave, write {LEFTOVERS_FILE} in the repository root: a JSON array of "
+            '{"usage": <number>, "reason": "<one sentence>"}.\n'
+            + "\n".join(f"{i}. {t}" for i, t in enumerate(usages, 1)))
     if other:
         parts.append("Non-blocking (fix if the change is small and safe):\n"
                      + "\n".join(f"- [{p['kind']}] {p['text']}" for p in other[:60]))
@@ -99,6 +118,26 @@ def build_fix_prompt(state) -> str:
     if note:
         parts.append(f"Note from the maintainer: {note}")
     return "\n\n".join(parts)
+
+
+def read_leftovers(path: Path, usages: list[str]) -> dict[str, str]:
+    """Usage text -> the agent's reason for leaving it, for the PR body. The file is deleted so it is
+    never committed; unknown numbers and a missing or malformed file are ignored."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    finally:
+        path.unlink(missing_ok=True)
+    reasons = {}
+    for item in data if isinstance(data, list) else []:
+        try:
+            n = int(item["usage"])
+        except (TypeError, KeyError, ValueError):
+            continue
+        if 1 <= n <= len(usages):
+            reasons[usages[n - 1]] = str(item.get("reason") or "")
+    return reasons
 
 
 # Written by the agent in the worktree root, read and deleted before committing.
@@ -171,8 +210,15 @@ def claude_reviewer_command(model: str, effort: str) -> list[str]:
             *_claude_model_flags(model, effort)]
 
 
+REVIEW_CLEANUP = """This run also removes {kinds} API usages. Request changes too if a usage was
+hidden (reflection, string-based lookups, suppressions) instead of replaced, or a replacement is
+used without a guard where the oldest supported build lacks it."""
+
+
 def _review_prompt(diff: str, state) -> str:
-    return (f"{REVIEW_SYSTEM}\n\nTarget: {state.get('target_version')} "
+    cleanup = (f"\n{REVIEW_CLEANUP.format(kinds=', '.join(state['also_fix']))}"
+               if state.get("also_fix") else "")
+    return (f"{REVIEW_SYSTEM}{cleanup}\n\nTarget: {state.get('target_version')} "
             f"({state.get('target_build')})\n\nDiff:\n{diff[:MAX_DIFF_CHARS]}")
 
 

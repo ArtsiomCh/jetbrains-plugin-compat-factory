@@ -29,6 +29,20 @@ REPORT_KINDS = {
     "non-extendable-api-usages": "non-extendable",
 }
 
+# Kinds a manual run can ask the fixer to remove too (--also-fix); see docs/decisions.md.
+CLEANUP_KINDS = sorted(set(REPORT_KINDS.values()) - BLOCKING_KINDS)
+
+
+def parse_also_fix(spec: str) -> list[str]:
+    """`deprecated,internal`, `all` or `none`/empty. Raises ValueError on an unknown kind."""
+    names = [s.strip() for s in spec.split(",") if s.strip() and s.strip() != "none"]
+    if names == ["all"]:
+        return list(CLEANUP_KINDS)
+    unknown = sorted(set(names) - set(CLEANUP_KINDS))
+    if unknown:
+        raise ValueError(f"unknown kind(s) {', '.join(unknown)}; choose from {', '.join(CLEANUP_KINDS)} or all")
+    return sorted(set(names))
+
 TIMEOUT_RC = 124
 LAUNCH_FAILED_RC = 127  # the program couldn't be started (shell convention for "not found")
 
@@ -150,8 +164,9 @@ def bump_gradle_properties(text: str, target_branch: int,
 
 # ---------------------------------------------------------------- Plugin Verifier
 
-def parse_verifier_reports(root: Path, max_lines: int = 40) -> list[dict]:
-    """Collect problems from build/reports/pluginVerifier/<ide>/plugins/<id>/<version>/<category>.txt."""
+def parse_verifier_reports(root: Path, max_lines: int = 40, uncapped: frozenset[str] = frozenset()) -> list[dict]:
+    """Collect problems from build/reports/pluginVerifier/<ide>/plugins/<id>/<version>/<category>.txt.
+    Kinds in `uncapped` keep every line: --also-fix progress is measured on their exact set."""
     problems: list[dict] = []
     if not root.exists():
         return problems
@@ -161,10 +176,11 @@ def parse_verifier_reports(root: Path, max_lines: int = 40) -> list[dict]:
             continue
         lines = [ln.rstrip() for ln in f.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
         src = str(f.relative_to(root))
-        problems += [{"kind": kind, "text": ln, "source": src} for ln in lines[:max_lines]]
-        if len(lines) > max_lines:
+        limit = len(lines) if kind in uncapped else max_lines
+        problems += [{"kind": kind, "text": ln, "source": src} for ln in lines[:limit]]
+        if len(lines) > limit:
             problems.append({"kind": kind, "source": src,
-                             "text": f"... {len(lines) - max_lines} more lines in {f.name}"})
+                             "text": f"... {len(lines) - limit} more lines in {f.name}"})
     return problems
 
 
@@ -186,6 +202,11 @@ def target_verified(root: Path, target_build: str) -> bool:
 
 def has_blocking(problems: list[dict]) -> bool:
     return any(p["kind"] in BLOCKING_KINDS for p in problems)
+
+
+def goal_texts(problems: list[dict], kinds) -> set[str]:
+    """Distinct usages of the --also-fix kinds: the verifier reports the same usage once per IDE."""
+    return {p["text"] for p in problems if p["kind"] in kinds}
 
 
 # ---------------------------------------------------------------- guards on the agent's diff

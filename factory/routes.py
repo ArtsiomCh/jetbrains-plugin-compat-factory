@@ -19,10 +19,23 @@ def after_detect(state) -> str:
     return "done" if state.get("status") == "already_handled" else "prepare_worktree"
 
 
+def _after_clean_cleanup_verify(state) -> str:
+    """--also-fix: keep fixing only while each attempt removes usages; ship only real progress.
+    Zero left isn't required: a replacement may be missing in the oldest supported build."""
+    baseline, count, prev = state.get("goal_baseline", 0), state.get("goal_count", 0), state.get("goal_prev")
+    if count and _attempts_left(state) and (prev is None or count < prev):
+        return "fix"
+    return "review" if count < baseline else "cleanup_done"
+
+
 def after_verify(state) -> str:
     problems = state.get("problems", [])
     if state.get("build_ok") and not has_blocking(problems):
-        return "review" if _codex_phase(state) or state.get("has_changes", True) else "no_changes"
+        if _codex_phase(state):  # goal usages are checked in reply_codex_review, not fixed here
+            return "review"
+        if state.get("also_fix"):
+            return _after_clean_cleanup_verify(state)
+        return "review" if state.get("has_changes", True) else "no_changes"
     # The verifier config doesn't cover the target: the agent can't fix that (guards keep it out of
     # verifier settings), so don't spend fix attempts on it.
     unverified = any(p["kind"] == "unverified" for p in problems)

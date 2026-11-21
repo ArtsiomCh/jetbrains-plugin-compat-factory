@@ -10,13 +10,13 @@ from pathlib import Path
 
 from langgraph.types import interrupt
 
-from .agents import (VERDICTS_FILE, build_codex_review_prompt, build_fix_prompt, review_diff,
-                     run_coding_agent, summarize_agent_output)
+from .agents import (LEFTOVERS_FILE, VERDICTS_FILE, build_codex_review_prompt, build_fix_prompt,
+                     goal_usages, read_leftovers, review_diff, run_coding_agent, summarize_agent_output)
 from .codex_pr_review import (codex_activity, codex_findings, post_reply, pr_number, read_verdicts,
                               reply_text, review_finished)
 from .jetbrains import latest_release
 from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, SetupError, bump_gradle_properties, branch_of, commit_all,
-                       commits_ahead, has_blocking, head_sha, open_prs, parse_pr_url,
+                       commits_ahead, goal_texts, has_blocking, head_sha, open_prs, parse_pr_url,
                        parse_verifier_reports, pr_exists, remote_ref_exists, sh, sh_stdout, tail,
                        target_verified, untrusted_env, verified_builds)
 
@@ -64,10 +64,24 @@ def detect_target(state):
     if not build:
         version, build = latest_release(state.get("product_code", "IIU"), state.get("channel", "release"))
     version = version or f"build {build}"
-    branch = f"compat/{build}"
-
     repo_url = state.get("repo_url")
     remote, cwd = repo_url or "origin", (None if repo_url else _repo(state))
+
+    if state.get("also_fix"):
+        # A manual cleanup run stays out of the daily bookkeeping: its own branch prefix (so its PR
+        # neither marks the build handled nor makes daily runs wait), no tag check (the tag means
+        # compatible at the default level), and it never pushes one. An open cleanup PR is skipped,
+        # not reused: prepare_worktree starts from base, so pushing would drop commits added to it.
+        branch = f"compat-cleanup/{build}"
+        if open_cleanup := [p for p in open_prs(cwd, repo_url) if p["headRefName"] == branch]:
+            return {"status": "already_handled", "target_build": build, "target_version": version,
+                    "history": [f"cleanup PR {open_cleanup[0]['url']} is still open; nothing to do"]}
+        return {"status": "running", "target_build": build, "target_version": version,
+                "branch": branch, "attempts": 0,
+                "history": [f"Cleanup of {', '.join(state['also_fix'])} usages on {version} "
+                            f"(build {build}), branch {branch}"]}
+
+    branch = f"compat/{build}"
     if remote_ref_exists(remote, f"refs/tags/{checked_tag(build)}", cwd):
         handled = f"build {build} was already checked (tag {checked_tag(build)})"
     elif pr_exists(branch, cwd, repo_url):
@@ -89,7 +103,8 @@ def detect_target(state):
 
 def prepare_worktree(state):
     repo = _repo(state)
-    wt = repo.parent / ".compat-worktrees" / f"{repo.name}-{state['target_build']}"
+    # Named by branch: a cleanup run and a compat run for the same build must not share a worktree.
+    wt = repo.parent / ".compat-worktrees" / f"{repo.name}-{state['branch'].replace('/', '-')}"
     sh(["git", "fetch", "--prune", "origin"], cwd=repo, check=True)
     # Always fresh: a leftover worktree holds an older run's commits on an older base. A resumed
     # run never gets here again, because the checkpoint is past this node.
@@ -148,7 +163,8 @@ def verify(state):
     if rc != 0 and (m := MACHINE_FAILURE.search(out)):
         raise SetupError(f"The build machine failed, not the plugin ({m.group(0)}). Fix it and "
                          f"start a new run:\n{build_failure_excerpt(out)}")
-    problems = parse_verifier_reports(reports)
+    goal_kinds = frozenset(state.get("also_fix", []))
+    problems = parse_verifier_reports(reports, uncapped=goal_kinds)
     if rc != 0 and not has_blocking(problems):
         problems.append({"kind": "build", "text": tail(out, 80), "source": "gradle"})
     elif rc == 0 and not target_verified(reports, state["target_build"]):
@@ -164,8 +180,19 @@ def verify(state):
     history = [f"Verify (attempt {state.get('attempts', 0)}): exit {rc}, problems {counts or 'none'}"]
     if any(p["kind"] == "build" for p in problems):
         history.append(build_failure_excerpt(out))  # the run log is often all a CI run leaves
-    return {"build_ok": rc == 0, "problems": problems,
-            "has_changes": commits_ahead(wt, f"origin/{_base(state)}") > 0, "history": history}
+    update = {"build_ok": rc == 0, "problems": problems,
+              "has_changes": commits_ahead(wt, f"origin/{_base(state)}") > 0}
+    if goal_kinds and rc == 0 and not has_blocking(problems):
+        update.update(goal_progress(state, len(goal_texts(problems, goal_kinds))))
+        history.append(f"Goal usages ({', '.join(sorted(goal_kinds))}): {update['goal_count']}, "
+                       f"{update['goal_baseline']} at the start")
+    return {**update, "history": history}
+
+
+def goal_progress(state, count: int) -> dict:
+    """Only clean verifies count: a failed build leaves no reports, which would read as zero."""
+    return {"goal_count": count, "goal_prev": state.get("goal_count"),
+            "goal_baseline": state.get("goal_baseline", count)}
 
 
 def build_failure_excerpt(out: str, max_lines: int = 25) -> str:
@@ -186,13 +213,18 @@ def build_failure_excerpt(out: str, max_lines: int = 25) -> str:
 def fix(state):
     attempt = state.get("attempts", 0) + 1
     rc, out = run_coding_agent(state["worktree"], build_fix_prompt(state))
-    changed = commit_all(state["worktree"],
-                         f"Fix compatibility with {state['target_version']} (agent attempt {attempt})")
+    reasons = read_leftovers(Path(state["worktree"]) / LEFTOVERS_FILE, goal_usages(state))  # before commit_all
+    what = (f"Remove {', '.join(state['also_fix'])} API usages" if state.get("also_fix")
+            else f"Fix compatibility with {state['target_version']}")
+    changed = commit_all(state["worktree"], f"{what} (agent attempt {attempt})")
     history = [f"Agent attempt {attempt}: exit {rc}, {'changes committed' if changed else 'no changes'}"]
     if out.strip():
         history.append(summarize_agent_output(out))
-    return {"attempts": attempt, "decision": {},  # the maintainer's note has been used
-            "history": history}
+    update = {"attempts": attempt, "decision": {},  # the maintainer's note has been used
+              "history": history}
+    if reasons:
+        update["leftover_reasons"] = {**state.get("leftover_reasons", {}), **reasons}
+    return update
 
 
 # ---------------------------------------------------------------- 6. independent review
@@ -227,6 +259,14 @@ def _pr_body(state, header: str) -> str:
     review = state.get("review") or {}
     lines = [header, "", f"**Review:** {review.get('verdict', 'n/a')} - {review.get('summary', '')}"]
     lines += [f"- {c}" for c in review.get("concerns", [])]
+    if kinds := state.get("also_fix"):
+        left = sorted(goal_texts(state.get("problems", []), kinds))
+        reasons = state.get("leftover_reasons", {})
+        lines += ["", f"**Usages removed:** {state.get('goal_baseline', 0) - len(left)} of "
+                      f"{state.get('goal_baseline', 0)} ({', '.join(kinds)})"]
+        if left:
+            lines += ["", "**Left in place:**"]
+            lines += [f"- `{t}`: {reasons.get(t) or 'no reason given'}" for t in left[:50]]
     leftover = [p for p in state.get("problems", []) if p["kind"] != "build"]
     if leftover:
         lines += ["", "<details><summary>Verifier findings</summary>", "", "```"]
@@ -253,21 +293,31 @@ def _push_and_pr(state, title: str, body: str, draft: bool) -> str:
 
 
 def open_pr(state):
-    v = state["target_version"]
+    v, kinds = state["target_version"], state.get("also_fix")
+    if kinds:
+        title = f"Remove {', '.join(kinds)} API usages (verified on {v})"
+        header = (f"Replaces {', '.join(kinds)} API usages reported by Plugin Verifier for {v} "
+                  f"({state['target_build']}). Started manually with --also-fix.")
+    else:
+        title, header = f"Compatibility with {v}", f"Widens compatibility to {v} ({state['target_build']})."
     # Not a draft even under auto_gate: Codex's automatic review runs when a PR is opened for review,
     # and merging is the maintainer's gate.
-    url = _push_and_pr(state, f"Compatibility with {v}",
-                       _pr_body(state, f"Widens compatibility to {v} ({state['target_build']})."),
-                       draft=False)
-    return {"pr_url": url, "status": "pr_opened", "history": [f"PR opened: {url}"]}
+    url = _push_and_pr(state, title, _pr_body(state, header), draft=False)
+    update = {"pr_url": url, "status": "pr_opened", "history": [f"PR opened: {url}"]}
+    if kinds:
+        update["goal_at_pr"] = sorted(goal_texts(state.get("problems", []), kinds))
+    return update
 
 
 def escalate(state):
     v = state["target_version"]
     unverified = [p for p in state.get("problems", []) if p["kind"] == "unverified"]
+    what = f"the {', '.join(state['also_fix'])} cleanup on {v}" if state.get("also_fix") else f"{v} compatibility"
     header = (f"The factory could not verify {v}: {unverified[0]['text']}" if unverified else
-              f"The factory could not finish {v} compatibility after {state.get('attempts', 0)} agent attempts.")
-    url = _push_and_pr(state, f"[needs human] Compatibility with {v}", _pr_body(state, header), draft=True)
+              f"The factory could not finish {what} after {state.get('attempts', 0)} agent attempts.")
+    title = (f"[needs human] Remove {', '.join(state['also_fix'])} API usages ({v})" if state.get("also_fix")
+             else f"[needs human] Compatibility with {v}")
+    url = _push_and_pr(state, title, _pr_body(state, header), draft=True)
     return {"pr_url": url, "status": "escalated", "history": [f"Escalated as draft PR: {url}"]}
 
 
@@ -327,6 +377,7 @@ def reply_codex_review(state):
     wt, pr = state["worktree"], pr_number(state["pr_url"])
     changed = bool(state.get("codex_changed"))
     passed = (changed and state.get("build_ok") and not has_blocking(state.get("problems", []))
+              and not new_goal_usages(state)
               and (state.get("review") or {}).get("verdict") == "approve")
     sha, dropped = None, None
     if passed:
@@ -352,6 +403,23 @@ def reply_codex_review(state):
     replied = len(state.get("codex_findings", [])) - failed
     return {"history": [f"Codex review handled: {outcome}, replied to {replied} comment(s)"
                         + (f", {failed} replies failed" if failed else "")]}
+
+
+def new_goal_usages(state) -> set[str]:
+    """Usages the cleanup PR removes or left, added back by the Codex fixes. Compared by text, not
+    count: removing one usage and adding another keeps the count."""
+    if not state.get("also_fix"):
+        return set()
+    return goal_texts(state.get("problems", []), state["also_fix"]) - set(state.get("goal_at_pr", []))
+
+
+def cleanup_done(state):
+    """--also-fix ended without a PR. No tag either: tags mark the daily compatibility check."""
+    kinds = ", ".join(state["also_fix"])
+    if not state.get("goal_baseline"):
+        return {"status": "nothing_to_fix", "history": [f"No {kinds} usages reported; nothing to fix"]}
+    return {"status": "goal_not_met", "history": [
+        f"No {kinds} usage removed after {state.get('attempts', 0)} agent attempt(s); no PR"]}
 
 
 def no_changes(state):
