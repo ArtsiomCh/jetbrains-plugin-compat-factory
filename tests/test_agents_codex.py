@@ -203,8 +203,8 @@ LONG = "Replace the deprecated runReadAction helper with Application.runReadActi
     ("Fix it [skip ci]\n", f"{FB}\n\n{TR}"),                                       # would skip PR checks
     ("Fix it\n\n[CI SKIP] please", f"{FB}\n\n{TR}"),
     ("Fix\x00 it\x1b[31m\n", f"Fix it[31m\n\n{TR}"),                               # control characters
-    ("Fix it\n\n" + "\n".join(f"line {i}" for i in range(20)),
-     "Fix it\n\n" + "\n".join(f"line {i}" for i in range(10)) + f"\n\n{TR}"),     # body capped
+    ("Fix it\n\n" + "\n".join(f"line {i}" for i in range(50)),
+     "Fix it\n\n" + "\n".join(f"line {i}" for i in range(40)) + f"\n\n{TR}"),     # body capped
     ("﻿Fix it\n".encode("utf-8"), f"Fix it\n\n{TR}"),                         # BOM
     ("Fix it\n".encode("utf-16"), None),                                           # PowerShell `>`: no crash
 ])

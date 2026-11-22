@@ -36,7 +36,7 @@ flowchart LR
 
 - [factory/graph.py](factory/graph.py) wires the nodes; [factory/routes.py](factory/routes.py) holds the routing as pure functions.
 - [factory/nodes.py](factory/nodes.py): the steps above. [factory/repo_ops.py](factory/repo_ops.py): deterministic parts (version bump, verifier parsing, guards, git, processes).
-- [factory/agents.py](factory/agents.py): the coding agent and reviewer CLIs (`claude -p`, `codex exec`). [factory/codex_pr_review.py](factory/codex_pr_review.py): Codex's GitHub review of the PR.
+- [factory/agents.py](factory/agents.py): the coding agent and reviewer CLIs (`claude -p`, `codex exec`). [factory/platform_sources.py](factory/platform_sources.py): the IntelliJ sources both read. [factory/codex_pr_review.py](factory/codex_pr_review.py): Codex's GitHub review of the PR.
 - [run.py](run.py): local runner with SQLite checkpoints. [templates/compat-factory.yml](templates/compat-factory.yml): the daily workflow each plugin repo copies.
 
 ## Key decisions

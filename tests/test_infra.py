@@ -76,7 +76,7 @@ LINE_BREAK = ("Invalid auth token · Fix external auth token · Invalid Authoriz
     ("codex", 1, NO_TOKEN, False),          # codex prints its transcript, plugin code included
 ])
 def test_agent_login_failure_is_a_setup_error(monkeypatch, cli, rc, out, setup_error):
-    monkeypatch.setattr(agents, "agent_command", lambda prompt: ([cli, "-p"], prompt))
+    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): ([cli, "-p"], prompt))
     monkeypatch.setattr(agents, "sh", lambda *a, **k: (rc, f"some earlier line\n{out}\n"))
     if setup_error:
         with pytest.raises(SetupError, match="coding agent isn't logged in"):

@@ -17,10 +17,11 @@ from .codex_pr_review import (REVIEW_REQUEST, codex_activity, codex_findings, ha
                               post_reply, pr_number, read_verdicts, reply_text, review_outcome,
                               review_state)
 from .jetbrains import latest_release
-from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, SetupError, bump_gradle_properties, branch_of, commit_all,
-                       commits_ahead, goal_texts, has_blocking, head_sha, open_prs, parse_pr_url,
-                       parse_verifier_reports, pr_exists, remote_ref_exists, sh, sh_stdout, tail,
-                       target_verified, untrusted_env, verified_builds)
+from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
+from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, SetupError, bump_gradle_properties, branch_of, build_tuple,
+                       commit_all, commits_ahead, get_prop, goal_texts, has_blocking, head_sha, open_prs,
+                       parse_pr_url, parse_verifier_reports, pr_exists, remote_ref_exists, sh, sh_stdout,
+                       tail, target_verified, untrusted_env, verified_builds, verified_ides)
 
 WORK_ROOT = Path(os.environ.get("FACTORY_WORK_ROOT", "/tmp/compat-factory"))
 
@@ -187,6 +188,14 @@ def verify(state):
         history.append(build_failure_excerpt(out))  # the run log is often all a CI run leaves
     update = {"build_ok": rc == 0, "problems": problems,
               "has_changes": commits_ahead(wt, f"origin/{_base(state)}") > 0}
+    # What the fixes answer, for the reviewer: the first verify, plus the first verifier notices when
+    # the build failed before the verifier ran (a cleanup's deprecations only show up then).
+    start = state.get("start_problems")
+    if start is None:
+        update["start_problems"] = problems
+    elif (state.get("phase") != "codex_review" and all(p["kind"] == "build" for p in start)
+          and (notices := [p for p in problems if p["kind"] != "build"])):
+        update["start_problems"] = start + notices
     if goal_kinds and rc == 0 and not has_blocking(problems):
         update.update(goal_progress(state, len(goal_texts(problems, goal_kinds))))
         history.append(f"Goal usages ({', '.join(sorted(goal_kinds))}): {update['goal_count']}, "
@@ -215,10 +224,69 @@ def build_failure_excerpt(out: str, max_lines: int = 25) -> str:
 
 # ---------------------------------------------------------------- 5. coding agent
 
+IDEA_PRODUCTS = ("IU", "IC")  # other IDEs' build numbers have no IDEA sources jar
+ROLE_TEXT = {"target": "target", "oldest": "oldest supported"}
+
+
+def _dedupe(items: list[str]) -> list[str]:
+    return list(dict.fromkeys(i for i in items if i))
+
+
+def source_roles(state) -> dict[str, list[str]]:
+    """Coordinates to try per role, best first. The oldest supported branch is the lowest of the
+    oldest verified IDE, platformVersion and pluginSinceBuild, so it is found also when the build
+    failed before the verifier ran or the verifier checks only the target's branch."""
+    wt, target = Path(state["worktree"]), state["target_build"]
+    roles = {"target": _dedupe([target, state.get("target_version") or ""])}
+    ides = verified_ides(wt / "build" / "reports" / "pluginVerifier")
+    props = (wt / "gradle.properties").read_text() if (wt / "gradle.properties").exists() else ""
+    idea = sorted((b for p, b in ides if p in IDEA_PRODUCTS), key=build_tuple)
+    candidates = idea[:1] + [get_prop(props, "platformVersion") or ""]
+    candidates += [version_of_branch(b) for b in (branch_of_coord(c) for c in
+                   [get_prop(props, "pluginSinceBuild") or "", *(b for p, b in ides if p not in IDEA_PRODUCTS)]) if b]
+    branches = [(b, c) for c in candidates if c and (b := branch_of_coord(c))]
+    if branches and (oldest := min(b for b, _ in branches)) < branch_of(target):
+        roles["oldest"] = _dedupe([c for b, c in branches if b == oldest] + [version_of_branch(oldest)])
+    return roles
+
+
+def platform_sources(state) -> dict:
+    """A state update with the sources per role, or {} when nothing changed. A role is resolved
+    once per branch, available or not (no download per attempt): a later verify that adds the exact
+    build doesn't fetch the branch again. A cache entry deleted meanwhile (a resumed run) is fetched
+    again."""
+    root = sources_root()
+    if root is None:
+        return {} if "platform_sources" in state else {
+            "platform_sources": {}, "history": ["Platform sources: off (FACTORY_PLATFORM_SOURCES=none)"]}
+    known, resolved, notes = state.get("sources_resolved") or {}, {}, []
+    for role, coords in source_roles(state).items():
+        branch, prev = branch_of_coord(coords[0]), known.get(role)
+        if prev and prev["branch"] == branch and (prev["path"] is None or is_complete(prev["path"])):
+            resolved[role] = prev
+            continue
+        try:
+            path, used = ensure_sources(coords, root)
+            resolved[role] = {"branch": branch, "label": f"{used}, {ROLE_TEXT[role]}", "path": str(path)}
+        except Exception as e:  # optional: never fail the fix or the review over it
+            resolved[role] = {"branch": branch, "label": "", "path": None}
+            notes.append(f"Platform sources for the {ROLE_TEXT[role]} build ({coords[0]}) unavailable: "
+                         f"{type(e).__name__}: {e}")
+    if resolved == known and "platform_sources" in state:
+        return {}
+    sources = {r["label"]: r["path"] for r in resolved.values() if r["path"]}
+    found = ", ".join(label.split(",")[0] for label in sources) or "none"
+    return {"sources_resolved": resolved, "platform_sources": sources,
+            "history": [f"Platform sources: {found}", *notes]}
+
+
 def fix(state):
     attempt = state.get("attempts", 0) + 1
     msg_file = new_commit_msg_file()
-    rc, out = run_coding_agent(state["worktree"], build_fix_prompt(state, msg_file))
+    sources = platform_sources(state)
+    state = {**state, **sources}
+    rc, out = run_coding_agent(state["worktree"], build_fix_prompt(state, msg_file),
+                               read_dirs=list((state.get("platform_sources") or {}).values()))
     # Before commit_all, and only when the prompt asked for the file: a plugin could track one.
     reasons = (read_leftovers(Path(state["worktree"]) / LEFTOVERS_FILE, goal_usages(state))
                if asks_for_cleanup(state) else {})
@@ -232,11 +300,12 @@ def fix(state):
     message = commit_message(Path(state["worktree"]) / msg_file, fallback, trailer)
     changed = commit_all(state["worktree"], message)
     outcome = f"committed: {message.splitlines()[0]}" if changed else "no changes"
-    history = [f"Agent attempt {attempt}: exit {rc}, {outcome}"]
+    history = [*sources.get("history", []), f"Agent attempt {attempt}: exit {rc}, {outcome}"]
     if out.strip():
         history.append(summarize_agent_output(out))
     update = {"attempts": attempt, "decision": {},  # the maintainer's note has been used
               "history": history}
+    update.update({k: v for k, v in sources.items() if k != "history"})
     if reasons:
         update["leftover_reasons"] = {**state.get("leftover_reasons", {}), **reasons}
     return update
@@ -245,10 +314,18 @@ def fix(state):
 # ---------------------------------------------------------------- 6. independent review
 
 def review(state):
-    _, diff = sh(["git", "diff", f"origin/{_base(state)}...HEAD"], cwd=state["worktree"])
-    result = review_diff(diff, state)
-    return {"review": result,
-            "history": [f"Review: {result['verdict']} ({len(result['concerns'])} concerns)"]}
+    # A bump-only change reaches review without a fix; guard checks alone need no sources.
+    sources = platform_sources(state) if os.environ.get("FACTORY_REVIEWER", "codex") != "none" else {}
+    state = {**state, **sources}
+    base = f"origin/{_base(state)}"
+    _, diff = sh(["git", "diff", f"{base}...HEAD"], cwd=state["worktree"])
+    # Newest first: a cut keeps the reasoning of the latest attempt, which answers the last review.
+    _, commits = sh(["git", "log", "--format=commit %h%n%B", f"{base}..HEAD"], cwd=state["worktree"])
+    result = review_diff(diff, state, commits.strip())
+    update = {"review": result, "history": [*sources.get("history", []),
+                                            f"Review: {result['verdict']} ({len(result['concerns'])} concerns)"]}
+    update.update({k: v for k, v in sources.items() if k != "history"})
+    return update
 
 
 # ---------------------------------------------------------------- 7. human gate
@@ -402,7 +479,10 @@ def address_codex_review(state):
     # hold the unverified fix.
     pr_head = sh_stdout(["git", "rev-parse", f"origin/{state['branch']}"], cwd=wt).strip()
     msg_file = new_commit_msg_file()
-    rc, out = run_coding_agent(wt, build_codex_review_prompt(state, findings, msg_file))
+    sources = platform_sources(state)  # this phase may run on a resumed checkpoint, hours later
+    state = {**state, **sources}
+    rc, out = run_coding_agent(wt, build_codex_review_prompt(state, findings, msg_file),
+                               read_dirs=list((state.get("platform_sources") or {}).values()))
     verdicts = read_verdicts(Path(wt) / VERDICTS_FILE, {f["id"] for f in findings})  # before commit_all
     message = commit_message(Path(wt) / msg_file, "Address Codex review comments", "Factory-Step: Codex review")
     committed = commit_all(wt, message)
@@ -410,7 +490,8 @@ def address_codex_review(state):
     fixed = sum(v["verdict"] == "fixed" for v in verdicts)
     outcome = (f"committed: {message.splitlines()[0]}" if committed else
                "changes committed" if changed else "no changes")
-    history = [f"Codex comments: agent exit {rc}, {fixed}/{len(findings)} judged real, {outcome}"]
+    history = [*sources.get("history", []),
+               f"Codex comments: agent exit {rc}, {fixed}/{len(findings)} judged real, {outcome}"]
     if changed and not fixed:
         # This phase only fixes confirmed comments; edits without one don't ride along.
         sh(["git", "reset", "--hard", pr_head], cwd=wt, check=True)
@@ -420,7 +501,8 @@ def address_codex_review(state):
         history.append(summarize_agent_output(out))
     # attempts restarts: the fix loop after this verify gets its own budget.
     return {"phase": "codex_review", "pr_head": pr_head, "attempts": 0,
-            "codex_verdicts": verdicts, "codex_changed": changed, "history": history}
+            "codex_verdicts": verdicts, "codex_changed": changed, "history": history,
+            **{k: v for k, v in sources.items() if k != "history"}}
 
 
 def reply_codex_review(state):

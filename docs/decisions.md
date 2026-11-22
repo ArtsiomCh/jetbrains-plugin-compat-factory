@@ -8,6 +8,7 @@
 | Agents are wrapped, not rebuilt | `fix` shells out to Claude Code (`claude -p`) or Codex (`codex exec`) in an isolated git worktree |
 | Subscriptions, not API keys | Both the coder and the reviewer are CLIs (`claude`, `codex`) running on their own login |
 | The generator doesn't grade itself | `review` runs a fresh read-only session (`codex exec`, or `claude -p` with only Read/Glob/Grep) with a JSON output schema, plus hard guards the agent can't argue with: no since-build change anywhere, no `failureLevel` change, no `.github/` or agent-config (`CLAUDE.md`, `AGENTS.md`, `.claude/`, `.codex/`) edits, no deleted, moved-out, disabled or removed tests. The guards are line heuristics over the diff (`guard_checks`): they catch the obvious cases and the reviewer covers the rest. CI uses Claude for both, so Codex's GitHub PR review is the cross-vendor check |
+| Fixes follow the platform's intent, not the verifier | Plugin Verifier only finds the problems. Both agents get the IntelliJ sources of the oldest supported build and the target ([platform_sources.py](../factory/platform_sources.py)). The coder traces each call site's thread and lock and writes its reasoning into the commit message. The reviewer sees the original notices and those messages, and rejects the deprecated behaviour renamed, unless the reason given covers that call site |
 | Second opinion is checked, not obeyed | Each Codex PR comment is judged by the agent against the code; only confirmed issues are fixed, the fixes must pass verify and review again or they are dropped, and every comment gets a reply saying which |
 | Bounded loops | `max_fix_attempts` (default 3) for both build failures and review concerns, then escalate as a draft PR. One Codex review round per PR |
 | Human in the loop | Locally, `human_gate` calls `interrupt()`; the run is checkpointed and can be resumed hours later. In CI (`--auto-gate`) merging the PR is the gate |
@@ -18,6 +19,21 @@
 | Auditable | Every node appends to `history`, which goes into the PR body and the run log |
 
 ## Log
+
+**2026-11-22: Agents read the platform sources and are judged on the platform's intent.**
+Why: on TerminaLinker PR 1 the coder replaced the deprecated `runReadAction` helper with `Application.runReadAction(Computable)`. That is the same blocking read, and 263's Javadoc tells plugins to avoid it. The verifier went clean, and the reviewer approved it as "behaviour unchanged" and recommended `ReadAction.compute`, which is deprecated on 263 too. Codex's PR review found nothing. The fix that merged (c2aa83e) took the 253 and 263 sources and a trace of each call site's thread and lock.
+What changed:
+- **Coder:** the prompt says a clean verifier is required but doesn't make a fix right. It asks for the docs on both builds and a search for every caller (thread, lock, cancellation), and says the deprecated behaviour under another name isn't a fix. The commit body (up to 40 lines) gives the reasoning per call site, and the old example subject is gone (it named `ReadAction.compute`).
+- **Reviewer:** it gets the problems from before the fix (target build first), the coder's reasons for usages it left, the commit messages newest first (later ones supersede earlier claims) and the sources. Its criteria cover renamed deprecated behaviour, replacements deprecated on the target, and claims the sources contradict; it finds callers itself.
+- **Sources:** `com.jetbrains.intellij.idea:idea:<build>:sources` (`ideaIU`/`ideaIC` before 253) from JetBrains' releases repository, for the target and for the oldest supported branch: the lowest of the oldest verified IDEA build, `platformVersion` and `pluginSinceBuild` (253 → `2025.3` for other IDEs or no reports). Downloaded only before an agent runs (~190 MB per build), unpacked to `.java`/`.kt` (~340 MB) and made read-only, because the coder's `acceptEdits` covers `--add-dir` directories. Cached in `FACTORY_PLATFORM_SOURCES`, with no `actions/cache`: most scheduled runs never reach an agent. A failure of any kind runs without sources.
+- **Turns:** 80 for the coder and 50 for the reviewer, up from 40 and 30.
+- **Replay of PR 1 (2026-11-22, before the full-review fixes):** both agents cited the 253 and 263 sources and the renamed blocking read was rejected. Three gaps it showed are fixed above: commit bodies were cut at 15 lines, the coder missed the click-time caller of `runReadActionSafely`, and the reviewer, not shown the coder's reason for keeping a blocking read on the EDT, got the click handler rewritten as async.
+
+Rejected:
+- **Agent web access to GitHub sources:** it widens the prompt-injection surface, and the jar has the same code.
+- **A clone of intellij-community:** larger and slower.
+- **A separate plan step reviewed before editing:** it adds a serial review, and the diff review checks the same reasoning.
+- **Rejecting every behaviour-preserving replacement:** the 263 notice allows a non-cancellable blocking read, and c2aa83e keeps one on the EDT.
 
 **2026-11-22: The coding agent writes the commit messages.**
 Why: "Remove deprecated API usages (agent attempt N)" told the maintainer nothing (TerminaLinker PR 1). The agent writes a subject and a why to a file named per call; the factory sanitises it, falls back to the old subject, and adds a `Factory-Attempt` or `Factory-Step` trailer. Each attempt stays its own commit, so a reviewer-driven reversal stays visible.
@@ -61,6 +77,8 @@ Why: as `.github/workflows/` in this repo it ran here on schedule and failed (no
 - **Rollout deferred:** ga_helper and github-pr-comments-plugin. Their tests have only run on Windows, so start with a `verify_only` run ([operations](operations.md#set-up-a-plugin-repo)).
 - **R:** locally, running out of fix attempts escalates straight to a pushed draft PR without asking at `human_gate`. Proposed: route local escalation through the gate.
 - **S (2026-11-21):** a second local run for the same build and branch removes the worktree of a run paused at `human_gate`; approving the paused one then pushes the second run's commits. Compat and cleanup runs alike. Proposed: run-specific worktrees, and push the reviewed commit recorded in the checkpoint.
+- **U (2026-11-22):** the coder's commit messages go into the reviewer's prompt and could argue for an approval. Not a new exposure: the diff (code comments) is coder text in the same prompt. Possible step: move the review rules to `--append-system-prompt` for the Claude reviewer.
+- **V (2026-11-22):** the IDEA sources jar has duplicate paths (37 in 2026.3, some with different content); the last one unpacked wins, so a declaration in the other copy is invisible to the agents.
 - **T (2026-11-21):** a cleanup run that escalates after a clean verify with progress opens a broken draft instead of the last clean commit. Proposed: record that commit in `goal_progress` and open it as the PR.
 - Deferred review findings (full review, 2026-11-20), each narrow:
   - L: `workflow_dispatch` inputs are interpolated into the shell step that holds the secrets (only repo writers can dispatch).

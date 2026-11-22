@@ -40,6 +40,9 @@ class FactoryState(TypedDict):
     goal_count: NotRequired[int]       # ... at the latest clean verify
     goal_at_pr: NotRequired[list[str]] # goal usages left when the PR opened; Codex fixes must not add any
     leftover_reasons: NotRequired[dict[str, str]]  # usage text -> why the agent left it
+    start_problems: NotRequired[list[Problem]]  # the first verify's problems, for the reviewer
+    platform_sources: NotRequired[dict[str, str]]  # label -> unpacked IntelliJ sources ({} = unavailable)
+    sources_resolved: NotRequired[dict[str, dict]]  # role (target, oldest) -> branch, label, path or None
     worktree: NotRequired[str]
     build_ok: NotRequired[bool]
     problems: NotRequired[list[Problem]]

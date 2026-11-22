@@ -187,10 +187,16 @@ def parse_verifier_reports(root: Path, max_lines: int = 40, uncapped: frozenset[
 _IDE_DIR = re.compile(r"^[A-Za-z]+-(\d+(?:\.\d+)+)$")  # IU-263.7307.200
 
 
-def verified_builds(root: Path) -> list[str]:
+def verified_ides(root: Path) -> list[tuple[str, str]]:
+    """(product code, build) per verifier report directory: [("IU", "263.7307.200"), ...]."""
     if not root.is_dir():
         return []
-    return sorted(m.group(1) for d in root.iterdir() if d.is_dir() and (m := _IDE_DIR.match(d.name)))
+    return sorted((d.name.split("-", 1)[0], m.group(1))
+                  for d in root.iterdir() if d.is_dir() and (m := _IDE_DIR.match(d.name)))
+
+
+def verified_builds(root: Path) -> list[str]:
+    return sorted(build for _, build in verified_ides(root))
 
 
 def target_verified(root: Path, target_build: str) -> bool:

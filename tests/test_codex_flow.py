@@ -48,7 +48,7 @@ def pr_worktree(tmp_path: Path, monkeypatch):
 
 
 def fake_agent(verdicts, edit=True):
-    def run(worktree, prompt):
+    def run(worktree, prompt, read_dirs=()):
         assert "P1: real bug" in prompt
         if edit:
             Path(worktree, "src", "A.kt").write_text("val a = 2\n")
@@ -137,7 +137,7 @@ def test_edits_without_a_confirmed_comment_are_dropped(pr_worktree, monkeypatch)
 def test_agent_own_commit_counts_as_change(pr_worktree, monkeypatch):
     state, wt, remote, replies = pr_worktree
 
-    def committing_agent(worktree, prompt):
+    def committing_agent(worktree, prompt, read_dirs=()):
         fake_agent(VERDICTS)(worktree, prompt)
         Path(worktree, VERDICTS_FILE).rename(Path(worktree).parent / "v.json")  # keep it out of the commit
         git(worktree, "commit", "-qam", "agent's own commit")
@@ -178,6 +178,31 @@ def test_cleanup_fix_adding_a_goal_usage_is_dropped_with_its_own_reason(pr_workt
     run_codex_phase(state)
     assert git(remote, "rev-parse", "compat/263").strip() == pushed
     assert "reports 1 deprecated usage(s) the PR didn't have" in replies[0][1]
+
+
+def test_review_is_given_the_branch_commit_messages(pr_worktree, monkeypatch):
+    state, wt, remote, replies = pr_worktree
+    seen = {}
+    monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits: seen.update(commits=commits, diff=diff)
+                        or {"verdict": "approve", "concerns": [], "summary": ""})
+    update = nodes.review(state)
+    head = git(wt, "rev-parse", "--short", "HEAD").strip()
+    assert seen["commits"] == f"commit {head}\nbump" and "gradle.properties" in seen["diff"]
+    assert "platform_sources" not in update  # FACTORY_REVIEWER=none: guard checks need no sources
+
+
+def test_a_failed_first_build_keeps_the_first_verifier_notices(pr_worktree):
+    state, wt, remote, replies = pr_worktree
+    build = {"kind": "build", "text": "compile error", "source": "gradle"}
+    state.update(start_problems=[build], verify_cmd=[sys.executable, "-c", "\n".join([
+        "import os",
+        "d = 'build/reports/pluginVerifier/IU-263.1/plugins/p/1'",
+        "os.makedirs(d, exist_ok=True)",
+        "open(d + '/deprecated-usages.txt', 'w').write('use A\\n')"])])
+    update = nodes.verify(state)
+    assert [p["text"] for p in update["start_problems"]] == ["compile error", "use A"]
+    assert "start_problems" not in nodes.verify({**state, **update})  # set once it has notices
+    assert "start_problems" not in nodes.verify({**state, "phase": "codex_review"})
 
 
 def test_no_code_change_goes_straight_to_replies(pr_worktree, monkeypatch):
