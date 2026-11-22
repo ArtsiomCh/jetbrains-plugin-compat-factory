@@ -1,6 +1,7 @@
 """--also-fix: a manual run that also removes deprecated (etc.) API usages. Real git with a local
 bare remote; the verifier is a script that reports the lines of usages.txt, the agent is faked."""
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -8,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from factory import nodes, routes
-from factory.agents import LEFTOVERS_FILE, asks_for_cleanup, build_fix_prompt, read_leftovers
+from factory.agents import COMMIT_MSG_FILE, LEFTOVERS_FILE, asks_for_cleanup, build_fix_prompt, read_leftovers
 from factory.repo_ops import CLEANUP_KINDS, parse_also_fix, parse_verifier_reports, remote_ref_exists, sh
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -129,26 +130,39 @@ def cleanup_run(tmp_path: Path, monkeypatch):
         git(wt, "add", "-A")
         git(wt, "commit", "-q", "-m", "bump")  # commits ahead of base must not count as progress
         monkeypatch.setattr(nodes, "run_coding_agent", agent)
-        nxt, calls = "verify", []
+        nxt, calls, log = "verify", [], []
+
+        def step(state, node):  # history is append-only in the graph
+            update = getattr(nodes, node)(state)
+            log.extend(update.get("history", []))
+            return {**state, **update}
+
         while nxt in ("verify", "fix", "review"):
             calls.append(nxt)
-            state = {**state, **getattr(nodes, nxt)(state)}
+            state = step(state, nxt)
             nxt = {"verify": routes.after_verify, "fix": lambda s: "verify", "review": routes.after_review}[nxt](state)
-        state = {**state, **getattr(nodes, nxt)(state)}
+        state = {**step(state, nxt), "history": log}
         return state, calls, pushed, remote
 
     return start
 
 
+def msg_file_in(prompt: str) -> str:
+    return re.search(re.escape(COMMIT_MSG_FILE) + r"-[0-9a-f]+", prompt).group(0)
+
+
 def agent_removing(*per_attempt: list[str], leftovers=None):
-    """Attempt i removes the usages in per_attempt[i]; later attempts change nothing."""
+    """Attempt i removes the usages in per_attempt[i]; later attempts change nothing. Each writes a
+    commit message, also when it changed nothing."""
     attempt = iter(per_attempt)
 
     def run(worktree, prompt):
         assert "Must address" in prompt
         remove = next(attempt, [])
         u = Path(worktree, "usages.txt")
-        u.write_text("".join(ln for ln in u.read_text().splitlines(keepends=True) if ln.strip() not in remove))
+        if remove:
+            u.write_text("".join(ln for ln in u.read_text().splitlines(keepends=True) if ln.strip() not in remove))
+        Path(worktree, msg_file_in(prompt)).write_text(f"Remove {', '.join(remove) or 'nothing'}\n\nDeprecated in 2026.3.\n")
         if leftovers is not None:
             Path(worktree, LEFTOVERS_FILE).write_text(json.dumps(leftovers), encoding="utf-8")
         return 0, "done"
@@ -164,13 +178,22 @@ def test_partial_progress_opens_a_pr_and_stops_when_stalled(cleanup_run):
     title, body = pushed[0]
     assert title == "Remove deprecated API usages (verified on 2026.3)"
     assert "**Usages removed:** 1 of 2" in body and "- `use B`: No replacement in 253." in body
-    assert LEFTOVERS_FILE not in git(Path(state["worktree"]), "log", "--name-only", "--format=")
+    wt = Path(state["worktree"])
+    assert LEFTOVERS_FILE not in git(wt, "log", "--name-only", "--format=")
+    assert COMMIT_MSG_FILE not in git(wt, "log", "--name-only", "--format=")
+    assert git(wt, "log", "-1", "--format=%B", "HEAD").strip() == \
+        "Remove use A\n\nDeprecated in 2026.3.\n\nFactory-Attempt: 1"
+    assert "Agent attempt 1: exit 0, committed: Remove use A" in state["history"]
+    assert "Agent attempt 2: exit 0, no changes" in state["history"]
 
 
 def test_no_progress_ends_without_pr_or_tag(cleanup_run):
-    state, calls, pushed, remote = cleanup_run("use A\n", agent_removing())
+    state, calls, pushed, remote = cleanup_run("use A\n", agent_removing())  # writes only a message
     assert calls == ["verify", "fix", "verify"] and state["status"] == "goal_not_met"
     assert not pushed and not git(remote, "tag")
+    wt = Path(state["worktree"])  # a message with no changes: no commit, and the file is gone
+    assert git(wt, "log", "-1", "--format=%s").strip() == "bump"
+    assert not list(wt.glob(COMMIT_MSG_FILE + "*"))
 
 
 def test_nothing_to_fix_skips_the_agent(cleanup_run):

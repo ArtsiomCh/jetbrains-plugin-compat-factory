@@ -1,13 +1,14 @@
 """The Codex PR-review steps on a real git repo with a local bare remote; only the agent and the
 GitHub API are faked."""
 import json
+import re
 import sys
 from pathlib import Path
 
 import pytest
 
 from factory import nodes, routes
-from factory.agents import VERDICTS_FILE
+from factory.agents import COMMIT_MSG_FILE, VERDICTS_FILE
 from factory.repo_ops import sh
 
 FINDINGS = [{"id": 11, "path": "src/A.kt", "line": 1, "body": "P1: real bug"},
@@ -52,6 +53,8 @@ def fake_agent(verdicts, edit=True):
         if edit:
             Path(worktree, "src", "A.kt").write_text("val a = 2\n")
         Path(worktree, VERDICTS_FILE).write_text(json.dumps(verdicts), encoding="utf-8")
+        msg_file = re.search(re.escape(COMMIT_MSG_FILE) + r"-[0-9a-f]+", prompt).group(0)
+        Path(worktree, msg_file).write_text("Bump a to 2\n\nCodex found the off-by-one.\n")
         return 0, "done"
     return run
 
@@ -84,6 +87,9 @@ def test_fix_passes_checks_is_pushed_and_replied(pr_worktree, monkeypatch):
     assert git(remote, "rev-parse", "--short", "compat/263").strip() == head
     assert not (wt / VERDICTS_FILE).exists()
     assert VERDICTS_FILE not in git(wt, "show", "--name-only", "HEAD")
+    assert git(wt, "log", "-1", "--format=%B").strip() == \
+        "Bump a to 2\n\nCodex found the off-by-one.\n\nFactory-Step: Codex review"
+    assert not list(wt.glob(COMMIT_MSG_FILE + "*"))
     assert replies == [(11, f"compat-factory: Fixed in {head}. Fixed it."),
                        (12, "compat-factory: Not changed: Guarded already.")]
 
@@ -122,6 +128,7 @@ def test_edits_without_a_confirmed_comment_are_dropped(pr_worktree, monkeypatch)
     state = {**state, **nodes.address_codex_review(state)}
     assert state["codex_changed"] is False
     assert git(wt, "rev-parse", "HEAD").strip() == pushed
+    assert not list(wt.glob(COMMIT_MSG_FILE + "*")) and not git(wt, "status", "--porcelain")
     nodes.reply_codex_review(state)
     assert [b for _, b in replies] == ["compat-factory: Not changed: No.",
                                        "compat-factory: No verdict on this comment. Left for a human."]

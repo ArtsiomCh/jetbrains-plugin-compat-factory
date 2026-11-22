@@ -183,6 +183,62 @@ def test_wait_does_not_ask_twice_and_reports_the_state_on_timeout(monkeypatch, f
     assert out["history"][0].startswith("No finished Codex review within 20 min")
 
 
+FB, TR = "Fallback (agent attempt 2)", "Factory-Attempt: 2"
+LONG = "Replace the deprecated runReadAction helper with Application.runReadAction everywhere"  # 85
+
+
+@pytest.mark.parametrize("data, expected", [
+    ("Replace deprecated runReadAction\n\nThe Kotlin helper is deprecated in 2026.3.\n",
+     f"Replace deprecated runReadAction\n\nThe Kotlin helper is deprecated in 2026.3.\n\n{TR}"),
+    ("Use a plain read action\n", f"Use a plain read action\n\n{TR}"),
+    (None, f"{FB}\n\n{TR}"),                                                       # no file
+    ("\n\n", f"{FB}\n\n{TR}"),                                                     # empty
+    (LONG + "\n\nwhy", f"Replace the deprecated runReadAction helper with\n\n"
+                       f"{LONG}\nwhy\n\n{TR}"),                                    # cut at a word
+    ("Fix it\n\nwhy\nCo-Authored-By: someone\nFactory-Attempt: 9", f"Fix it\n\nwhy\n\n{TR}"),
+    ("Signed-off-by: a\n\nFix it", f"Fix it\n\n{TR}"),                             # trailer first
+    ("```\nFix it\n\nwhy\n```", f"Fix it\n\nwhy\n\n{TR}"),                         # fenced
+    ("Subject: Fix it\n", f"Fix it\n\n{TR}"),
+    ("# Fix it\n", f"Fix it\n\n{TR}"),
+    ("Fix it [skip ci]\n", f"{FB}\n\n{TR}"),                                       # would skip PR checks
+    ("Fix it\n\n[CI SKIP] please", f"{FB}\n\n{TR}"),
+    ("Fix\x00 it\x1b[31m\n", f"Fix it[31m\n\n{TR}"),                               # control characters
+    ("Fix it\n\n" + "\n".join(f"line {i}" for i in range(20)),
+     "Fix it\n\n" + "\n".join(f"line {i}" for i in range(10)) + f"\n\n{TR}"),     # body capped
+    ("﻿Fix it\n".encode("utf-8"), f"Fix it\n\n{TR}"),                         # BOM
+    ("Fix it\n".encode("utf-16"), None),                                           # PowerShell `>`: no crash
+])
+def test_commit_message(tmp_path, data, expected):
+    f = tmp_path / agents.new_commit_msg_file()
+    if isinstance(data, bytes):
+        f.write_bytes(data)
+    elif data is not None:
+        f.write_text(data, encoding="utf-8")
+    message = agents.commit_message(f, FB, TR)
+    assert message == expected if expected else message.endswith(TR) and "\x00" not in message
+    assert not f.exists()
+
+
+def test_commit_message_ignores_a_symlink(tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("Leak me\n")
+    link = tmp_path / agents.new_commit_msg_file()
+    try:
+        link.symlink_to(secret)
+    except OSError:
+        pytest.skip("symlinks need privileges on this Windows account")
+    assert agents.commit_message(link, FB, TR) == f"{FB}\n\n{TR}"
+    assert not link.exists() and secret.exists()
+
+
+def test_prompts_ask_for_a_commit_message_in_a_fresh_file():
+    state = {"target_version": "2026.3", "target_build": "263.1"}
+    a, b = agents.new_commit_msg_file(), agents.new_commit_msg_file()
+    assert a != b and a.startswith(agents.COMMIT_MSG_FILE + "-")
+    assert a in agents.build_fix_prompt(state, a)
+    assert a in agents.build_codex_review_prompt(state, [], a)
+
+
 def test_pr_number():
     assert cpr.pr_number("https://github.com/ArtsiomCh/terminalinker/pull/42\n") == 42
 

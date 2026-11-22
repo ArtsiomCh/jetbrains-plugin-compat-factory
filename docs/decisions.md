@@ -19,6 +19,10 @@
 
 ## Log
 
+**2026-11-22: The coding agent writes the commit messages.**
+Why: "Remove deprecated API usages (agent attempt N)" told the maintainer nothing (TerminaLinker PR 1). The agent writes a subject and a why to a file named per call; the factory sanitises it, falls back to the old subject, and adds a `Factory-Attempt` or `Factory-Step` trailer. Each attempt stays its own commit, so a reviewer-driven reversal stays visible.
+Rejected: messages composed by the factory (it only knows file names and counts); squashing the attempts at PR open (squash-merge on GitHub does that when wanted).
+
 **2026-11-21: Manual runs can also remove non-blocking verifier findings (`--also-fix`, workflow input `also_fix`).**
 Why: a clean build with deprecated usages ended in `no_changes`, so nothing exercised the fixer, review and PR path, and the deprecations stayed. Scheduled runs never set it.
 How it differs from a compat run:

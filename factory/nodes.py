@@ -11,8 +11,8 @@ from pathlib import Path
 from langgraph.types import interrupt
 
 from .agents import (LEFTOVERS_FILE, VERDICTS_FILE, asks_for_cleanup, build_codex_review_prompt,
-                     build_fix_prompt, goal_usages, read_leftovers, review_diff, run_coding_agent,
-                     summarize_agent_output)
+                     build_fix_prompt, commit_message, goal_usages, new_commit_msg_file,
+                     read_leftovers, review_diff, run_coding_agent, summarize_agent_output)
 from .codex_pr_review import (REVIEW_REQUEST, codex_activity, codex_findings, has_any_activity,
                               post_reply, pr_number, read_verdicts, reply_text, review_outcome,
                               review_state)
@@ -217,14 +217,22 @@ def build_failure_excerpt(out: str, max_lines: int = 25) -> str:
 
 def fix(state):
     attempt = state.get("attempts", 0) + 1
-    rc, out = run_coding_agent(state["worktree"], build_fix_prompt(state))
+    msg_file = new_commit_msg_file()
+    rc, out = run_coding_agent(state["worktree"], build_fix_prompt(state, msg_file))
     # Before commit_all, and only when the prompt asked for the file: a plugin could track one.
     reasons = (read_leftovers(Path(state["worktree"]) / LEFTOVERS_FILE, goal_usages(state))
                if asks_for_cleanup(state) else {})
-    what = (f"Remove {', '.join(state['also_fix'])} API usages" if state.get("also_fix")
-            else f"Fix compatibility with {state['target_version']}")
-    changed = commit_all(state["worktree"], f"{what} (agent attempt {attempt})")
-    history = [f"Agent attempt {attempt}: exit {rc}, {'changes committed' if changed else 'no changes'}"]
+    if state.get("phase") == "codex_review":  # attempts restarted at 0 there; don't reuse the numbers
+        fallback = f"Fix the Codex review changes (agent attempt {attempt})"
+        trailer = f"Factory-Step: Codex review fix, attempt {attempt}"
+    else:
+        what = (f"Remove {', '.join(state['also_fix'])} API usages" if state.get("also_fix")
+                else f"Fix compatibility with {state['target_version']}")
+        fallback, trailer = f"{what} (agent attempt {attempt})", f"Factory-Attempt: {attempt}"
+    message = commit_message(Path(state["worktree"]) / msg_file, fallback, trailer)
+    changed = commit_all(state["worktree"], message)
+    outcome = f"committed: {message.splitlines()[0]}" if changed else "no changes"
+    history = [f"Agent attempt {attempt}: exit {rc}, {outcome}"]
     if out.strip():
         history.append(summarize_agent_output(out))
     update = {"attempts": attempt, "decision": {},  # the maintainer's note has been used
@@ -393,13 +401,16 @@ def address_codex_review(state):
     # The pushed PR head, not local HEAD: on a re-run after the agent committed, HEAD would already
     # hold the unverified fix.
     pr_head = sh_stdout(["git", "rev-parse", f"origin/{state['branch']}"], cwd=wt).strip()
-    rc, out = run_coding_agent(wt, build_codex_review_prompt(state, findings))
+    msg_file = new_commit_msg_file()
+    rc, out = run_coding_agent(wt, build_codex_review_prompt(state, findings, msg_file))
     verdicts = read_verdicts(Path(wt) / VERDICTS_FILE, {f["id"] for f in findings})  # before commit_all
-    commit_all(wt, f"Address Codex review of {state['target_version']} compatibility")
+    message = commit_message(Path(wt) / msg_file, "Address Codex review comments", "Factory-Step: Codex review")
+    committed = commit_all(wt, message)
     changed = head_sha(wt) != pr_head  # also counts commits the agent made itself
     fixed = sum(v["verdict"] == "fixed" for v in verdicts)
-    history = [f"Codex comments: agent exit {rc}, {fixed}/{len(findings)} judged real, "
-               f"{'changes committed' if changed else 'no changes'}"]
+    outcome = (f"committed: {message.splitlines()[0]}" if committed else
+               "changes committed" if changed else "no changes")
+    history = [f"Codex comments: agent exit {rc}, {fixed}/{len(findings)} judged real, {outcome}"]
     if changed and not fixed:
         # This phase only fixes confirmed comments; edits without one don't ride along.
         sh(["git", "reset", "--hard", pr_head], cwd=wt, check=True)
