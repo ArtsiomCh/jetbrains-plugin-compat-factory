@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from factory import agents, codex_pr_review as cpr, routes
+from factory import agents, codex_pr_review as cpr, nodes, routes
 
 CODEX = {"login": "chatgpt-codex-connector[bot]", "type": "Bot"}
 ME = {"login": "ArtsiomCh", "type": "User"}
@@ -69,9 +69,121 @@ def test_codex_findings_keep_top_level_codex_comments_only():
     assert not cpr.is_codex({"login": "codex-fan", "type": "User"})
 
 
-def test_review_finished_and_pr_number():
-    assert not cpr.review_finished({"reviews": [], "comments": [], "inline": []})
-    assert cpr.review_finished({"reviews": [], "comments": [{"id": 9}], "inline": []})
+HEAD = "5864fba43924b337f1cedac2b8ad7637a1a96b10"
+
+
+# Verbatim from TerminaLinker PR 1 (2026-11-22), trimmed after the state line: compact JSON.
+PR1_RUNNING = ('<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {"code_review":'
+               '{"commit_sha":"5864fba43924b337f1cedac2b8ad7637a1a96b10","has_any_findings":null,'
+               '"has_unresolved_findings":null,"status":"running"},"security_review":{"commit_sha":null,'
+               '"has_any_findings":null,"has_unresolved_findings":null,"status":null}} -->\n\n<details>')
+PR1_COMPLETED = PR1_RUNNING.replace('"has_any_findings":null,"has_unresolved_findings":null,"status":"running"',
+                                    '"has_any_findings":false,"has_unresolved_findings":false,"status":"completed"')
+PR1_RECEIPT = ("<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues. What shall we "
+               "delve into next?\n\n**Reviewed commit:** `5864fba439`\n\n<details>")
+
+
+def comment(body):
+    return {"user": CODEX, "body": body}
+
+
+def summary(status, findings=None, sha=HEAD):
+    """A summary comment in PR 1's format, for states not seen yet."""
+    state = {"code_review": {"commit_sha": sha, "has_any_findings": findings, "status": status}}
+    return comment(f"<!-- codex-review-state:v1 {json.dumps(state, separators=(',', ':'))} -->")
+
+
+def activity(comments=(), inline=(), reviews=(), requested=False, reacted=False):
+    return {"comments": list(comments), "inline": list(inline), "reviews": list(reviews),
+            "requested": requested, "reacted": reacted}
+
+
+REVIEW = {"id": 70, "commit_id": HEAD, "html_url": "https://github.com/o/r/pull/1#pullrequestreview-70"}
+FINDING = {"id": 5, "user": CODEX, "pull_request_review_id": 70, "path": "src/A.kt", "line": 1, "body": "P1"}
+OLD_FINDING = {**FINDING, "id": 4, "pull_request_review_id": 60}  # from a review of an older commit
+
+
+@pytest.mark.parametrize("act, finished, findings, note", [
+    (activity(), False, [], ""),
+    (activity([comment(PR1_RUNNING)]), False, [], ""),                # posted as soon as the review starts
+    (activity([comment(PR1_COMPLETED)]), True, [], ""),
+    (activity([comment(PR1_RECEIPT)]), True, [], ""),                 # the receipt alone is enough
+    (activity([summary("completed", False, sha="0ld")]), False, [], ""),  # a review of an older commit
+    (activity([summary("completed", None)]), False, [], ""),          # no explicit "no findings"
+    (activity([summary("reviewing")]), False, [], ""),                # unknown status: keep waiting
+    (activity([summary("failed")]), True, [], "status 'failed'"),
+    (activity([summary("completed", True)]), False, [], ""),          # findings, review not posted yet
+    (activity([summary("completed", True)], [OLD_FINDING, FINDING], [REVIEW]), True, [5], ""),
+    (activity([summary("completed", True)], [], [REVIEW]), True, [], "no inline comments"),
+    (activity(reviews=[REVIEW], inline=[FINDING]), True, [5], ""),     # no summary: the review counts
+    (activity([comment('<!-- codex-review-state:v1 {"code_review":"x"} -->'), comment(PR1_COMPLETED)]),
+     True, [], ""),                                                  # a malformed state is skipped
+    (activity([comment(PR1_COMPLETED.replace("} -->", "}-->"))]), True, [], ""),
+])
+def test_review_outcome(act, finished, findings, note):
+    done, inline, why = cpr.review_outcome(act, HEAD)
+    assert (done, [c["id"] for c in inline]) == (finished, findings) and note in why
+
+
+@pytest.fixture
+def fake_clock(monkeypatch):
+    clock = {"t": 0.0}
+    monkeypatch.setattr(nodes.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(nodes.time, "sleep", lambda s: clock.update(t=clock["t"] + s))
+    monkeypatch.setattr(nodes, "head_sha", lambda wt: HEAD)
+    posted = []
+    monkeypatch.setattr(nodes, "sh_stdout", lambda cmd, **kw: posted.append(cmd) or "")
+    return clock, posted
+
+
+WAIT = {"codex_review_wait": 20, "pr_url": "https://github.com/o/r/pull/1", "worktree": "."}
+
+
+def test_wait_asks_codex_once_when_the_automatic_review_does_not_start(monkeypatch, fake_clock):
+    clock, posted = fake_clock
+
+    def fake_activity(pr, wt):
+        if clock["t"] < 400:  # the posted request not listed yet, Codex silent: still asked only once
+            return activity()
+        return activity([summary("completed", True)], [FINDING], [REVIEW], requested=True)
+
+    monkeypatch.setattr(nodes, "codex_activity", fake_activity)
+    out = nodes.wait_codex_review(WAIT)
+    assert posted == [["gh", "pr", "comment", "1", "--body", "@codex review"]]
+    assert [f["id"] for f in out["codex_findings"]] == [5] and "after the factory posted" in out["history"][0]
+
+
+def test_wait_retries_a_failed_request_and_asks_early_in_a_short_wait(monkeypatch, fake_clock):
+    clock, posted = fake_clock
+    calls = []
+
+    def flaky_post(cmd, **kw):
+        calls.append(clock["t"])
+        if len(calls) == 1:
+            raise RuntimeError("gh: 502")
+        posted.append(cmd)
+        return ""
+
+    monkeypatch.setattr(nodes, "sh_stdout", flaky_post)
+    monkeypatch.setattr(nodes, "codex_activity", lambda pr, wt: activity(requested=bool(posted)))
+    nodes.wait_codex_review({**WAIT, "codex_review_wait": 4})
+    assert calls[0] == 60 and len(posted) == 1  # a quarter of 4 min, then once more after the 502
+
+
+@pytest.mark.parametrize("act", [
+    activity([summary("running")]),   # the automatic review started
+    activity(reacted=True),           # ... showing only its eyes reaction so far
+    activity(requested=True),         # someone (or an earlier attempt of this node) already asked
+])
+def test_wait_does_not_ask_twice_and_reports_the_state_on_timeout(monkeypatch, fake_clock, act):
+    clock, posted = fake_clock
+    monkeypatch.setattr(nodes, "codex_activity", lambda pr, wt: act)
+    out = nodes.wait_codex_review(WAIT)
+    assert posted == [] and out["codex_findings"] == []
+    assert out["history"][0].startswith("No finished Codex review within 20 min")
+
+
+def test_pr_number():
     assert cpr.pr_number("https://github.com/ArtsiomCh/terminalinker/pull/42\n") == 42
 
 

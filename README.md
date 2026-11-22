@@ -5,8 +5,8 @@ When a new build ships, it widens `pluginUntilBuild`, builds, runs tests and the
 has a coding agent fix whatever broke, reviews the change independently, and opens a PR that you merge.
 
 **Status (2026-11-20):** live in TerminaLinker's CI (daily). Its first full run found TerminaLinker
-compatible with 2026.3 (263.7307.200) and tagged it. Not yet exercised on a real PR: the fixer, review,
-PR and Codex review loop; a manual `also_fix=deprecated` run (2026-11-21) is the way to exercise them.
+compatible with 2026.3 (263.7307.200) and tagged it. A manual `also_fix=deprecated` run (2026-11-22)
+exercised the fixer, review and PR (TerminaLinker PR 1). Not yet exercised: Codex comments with findings.
 Open items: [docs/decisions.md](docs/decisions.md#open-items-2026-11-20).
 
 ```mermaid

@@ -13,8 +13,9 @@ from langgraph.types import interrupt
 from .agents import (LEFTOVERS_FILE, VERDICTS_FILE, asks_for_cleanup, build_codex_review_prompt,
                      build_fix_prompt, goal_usages, read_leftovers, review_diff, run_coding_agent,
                      summarize_agent_output)
-from .codex_pr_review import (codex_activity, codex_findings, post_reply, pr_number, read_verdicts,
-                              reply_text, review_finished)
+from .codex_pr_review import (REVIEW_REQUEST, codex_activity, codex_findings, has_any_activity,
+                              post_reply, pr_number, read_verdicts, reply_text, review_outcome,
+                              review_state)
 from .jetbrains import latest_release
 from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, SetupError, bump_gradle_properties, branch_of, commit_all,
                        commits_ahead, goal_texts, has_blocking, head_sha, open_prs, parse_pr_url,
@@ -346,27 +347,45 @@ def escalate(state):
 # ---------------------------------------------------------------- 9. Codex review on the PR
 
 CODEX_POLL_SECONDS = 60
+# Codex's automatic review didn't start on a PR the factory opened (TerminaLinker PR 1,
+# 2026-11-22), though a "@codex review" comment did within seconds. Wait this long for the
+# automatic one first, so a working trigger doesn't get a second, duplicate review.
+CODEX_REQUEST_AFTER_SECONDS = 180
 
 
 def wait_codex_review(state):
     minutes = state.get("codex_review_wait", 0)
     pr, wt = pr_number(state["pr_url"]), state["worktree"]
-    deadline = time.monotonic() + minutes * 60
-    last_error = ""
+    head = head_sha(wt)  # open_pr pushed it; the review must be of this commit
+    start = time.monotonic()
+    deadline = start + minutes * 60
+    # A quarter of a short wait, so the requested review still has time to finish.
+    request_after = min(CODEX_REQUEST_AFTER_SECONDS, minutes * 60 / 4)
+    last_error, requested_here, activity = "", False, None
     while True:
         try:  # a GitHub hiccup must not end the wait: the PR is open and won't be revisited
             activity = codex_activity(pr, wt)
-            if review_finished(activity):
+            finished, inline, note = review_outcome(activity, head)
+            if finished:
                 break
+            # `requested` also covers a request from an earlier attempt of this node (retry, resume).
+            if (not requested_here and not activity["requested"] and not has_any_activity(activity)
+                    and time.monotonic() - start >= request_after):
+                sh_stdout(["gh", "pr", "comment", str(pr), "--body", REVIEW_REQUEST], cwd=wt, timeout=300)
+                requested_here = True
         except RuntimeError as e:
             last_error = str(e).splitlines()[0]
         if time.monotonic() >= deadline:
-            note = f"; last GitHub error: {last_error}" if last_error else ""
-            return {"codex_findings": [], "history": [
-                f"No Codex review within {minutes} min; check Code review is on for the repo{note}"]}
+            seen = review_state(activity["comments"], head) if activity else None
+            why = (f"; review state {seen}" if seen is not None else
+                   "; check Code review is on for the repo")
+            why += f"; last GitHub error: {last_error}" if last_error else ""
+            return {"codex_findings": [], "history": [f"No finished Codex review within {minutes} min{why}"]}
         time.sleep(CODEX_POLL_SECONDS)
-    findings = codex_findings(activity["inline"])
-    return {"codex_findings": findings, "history": [f"Codex review: {len(findings)} inline comment(s)"]}
+    findings = codex_findings(inline)
+    asked = f" (after the factory posted {REVIEW_REQUEST})" if requested_here else ""
+    history = [f"Codex review: {len(findings)} inline comment(s){asked}"] + ([note] if note else [])
+    return {"codex_findings": findings, "history": history}
 
 
 def address_codex_review(state):
