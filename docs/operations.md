@@ -45,7 +45,7 @@ pytest
    gh workflow run compat-factory.yml -R ArtsiomCh/<repo> -f also_fix=deprecated
    ```
 
-Live: terminalinker (since 2026-11-20). The schedule is 04:17 UTC daily; scheduled runs use only the default branch's copy.
+Live: terminalinker (since 2026-11-20). The schedule is 22:17 UTC daily (night for the maintainer, so runs don't use the maintainer's Claude limits during the day), but GitHub has started it up to 8 hours late; scheduled runs use only the default branch's copy.
 
 ## Deploy options
 
