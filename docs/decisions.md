@@ -77,6 +77,10 @@ Why: as `.github/workflows/` in this repo it ran here on schedule and failed (no
 - **Rollout deferred:** ga_helper and github-pr-comments-plugin. Their tests have only run on Windows, so start with a `verify_only` run ([operations](operations.md#set-up-a-plugin-repo)).
 - **R:** locally, running out of fix attempts escalates straight to a pushed draft PR without asking at `human_gate`. Proposed: route local escalation through the gate.
 - **S (2026-11-21):** a second local run for the same build and branch removes the worktree of a run paused at `human_gate`; approving the paused one then pushes the second run's commits. Compat and cleanup runs alike. Proposed: run-specific worktrees, and push the reviewed commit recorded in the checkpoint.
+- **W (2026-11-24):** the second PR 1 replay (with the 05885d4 fixes) matched c2aa83e on the filter path, including the 253 `failJob` quirk, and left the click handler synchronous. Two misses remain, which neither the coder nor the reviewer caught:
+  - the click-time call of `runReadActionSafely` through the `OpenFileLink` `currentLine` lambda;
+  - `nonBlocking().executeSynchronously()` on the EDT, claimed to have "no EDT assertion", although its fallback asserts off-EDT (`ProgressIndicatorUtils`, 263:143, 253:130) when the EDT holds no write-intent.
+  Caller tracing through lambdas and claims about what a platform call asserts are where both agents are weakest; Codex's PR review is the remaining cross-check.
 - **U (2026-11-22):** the coder's commit messages go into the reviewer's prompt and could argue for an approval. Not a new exposure: the diff (code comments) is coder text in the same prompt. Possible step: move the review rules to `--append-system-prompt` for the Claude reviewer.
 - **V (2026-11-22):** the IDEA sources jar has duplicate paths (37 in 2026.3, some with different content); the last one unpacked wins, so a declaration in the other copy is invisible to the agents.
 - **T (2026-11-21):** a cleanup run that escalates after a clean verify with progress opens a broken draft instead of the last clean commit. Proposed: record that commit in `goal_progress` and open it as the PR.
