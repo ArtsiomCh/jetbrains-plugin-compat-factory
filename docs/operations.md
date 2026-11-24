@@ -26,6 +26,22 @@ pytest
 - Worktrees go to `<plugin repo>/../.compat-worktrees/<repo>-<build>` (cleanup runs: `<repo>-cleanup-<build>`), recreated on every new run. `start --thread` takes only a new thread ID; continue an existing one with `resume`.
 - `langgraph dev` opens the same graph in LangGraph Studio, where you can step through nodes and resume the interrupt.
 
+## Replay a past PR locally
+
+To see what the factory makes of a change a human already fixed (used for TerminaLinker PR 1, 2026-11-22 and 24), without touching GitHub:
+
+1. A bare clone of the plugin with its default branch set to the PR's base, and a working clone of that:
+   ```bash
+   git clone --bare ../terminalinker origin.git
+   git -C origin.git update-ref refs/heads/master <PR base commit>
+   git clone origin.git terminalinker
+   ```
+2. A wrapper next to them that stubs GitHub and calls the runner: `nodes.open_prs` returns `[]`, `nodes.pr_exists` returns `False`, `nodes._push_and_pr` raises, then `sys.exit(run.main())` (put the factory repo on `sys.path` first).
+3. Run it like CI, from Git Bash: `JAVA_HOME` set, `FACTORY_AGENT=claude:opus:high`, `FACTORY_REVIEWER=claude:opus:high`, then `python replay.py --db replay.sqlite start --repo terminalinker --base master --target-build <build> --target-version <version> --also-fix deprecated --no-wait`.
+4. It stops at `human_gate` with nothing pushed; compare `git diff origin/master...HEAD` in the worktree (`.compat-worktrees/` next to the clone) and the commit messages with the human fix.
+
+A replay costs ~40 min of Opus usage. The local coder also loads your user-level CLAUDE.md, which CI doesn't ([gotchas](gotchas.md)).
+
 ## Set up a plugin repo
 
 1. Copy [templates/compat-factory.yml](../templates/compat-factory.yml) to `.github/workflows/` in the plugin repo. Copies don't update themselves: when the template changes, update each copy.

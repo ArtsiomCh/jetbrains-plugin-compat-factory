@@ -20,6 +20,10 @@
 
 ## Log
 
+**2026-11-24: CI detects before the slow setup.**
+Why: most scheduled runs end in `detect_target` within ~2 s, after ~2 min of setup (freeing disk alone took 1m34s). `run.py detect` runs first, with the graph's retries; freeing disk, Java and the factory run only when there is work, and the factory checks the build detect found.
+Rejected: skipping the claude install and login check on days without work. It saves ~6 s, but a blank `CLAUDE_CODE_OAUTH_TOKEN` would then show up only on the day a new build needs the agent.
+
 **2026-11-22: Agents read the platform sources and are judged on the platform's intent.**
 Why: on TerminaLinker PR 1 the coder replaced the deprecated `runReadAction` helper with `Application.runReadAction(Computable)`. That is the same blocking read, and 263's Javadoc tells plugins to avoid it. The verifier went clean, and the reviewer approved it as "behaviour unchanged" and recommended `ReadAction.compute`, which is deprecated on 263 too. Codex's PR review found nothing. The fix that merged (c2aa83e) took the 253 and 263 sources and a trace of each call site's thread and lock.
 What changed:
@@ -73,7 +77,7 @@ Why: as `.github/workflows/` in this repo it ran here on schedule and failed (no
 
 ## Open items (2026-11-20)
 
-- **Tested on a real PR (2026-11-22, TerminaLinker PR 1, an `also_fix=deprecated` run):** fixer, reviewer and `open_pr`; Codex's login is `chatgpt-codex-connector[bot]`. Untested: a Codex review with findings (inferred: inline comments in a PR review, `has_any_findings` true) and the address/reply loop.
+- **Tested on a real PR (2026-11-22, TerminaLinker PR 1, an `also_fix=deprecated` run):** fixer, reviewer and `open_pr`; Codex's login is `chatgpt-codex-connector[bot]`. The merged PR carries a human fix on top (c2aa83e), so the factory's own result wasn't what shipped; see the 2026-11-22 intent entry and item W. Untested: a Codex review with findings (inferred: inline comments in a PR review, `has_any_findings` true) and the address/reply loop.
 - **Rollout deferred:** ga_helper and github-pr-comments-plugin. Their tests have only run on Windows, so start with a `verify_only` run ([operations](operations.md#set-up-a-plugin-repo)).
 - **R:** locally, running out of fix attempts escalates straight to a pushed draft PR without asking at `human_gate`. Proposed: route local escalation through the gate.
 - **S (2026-11-21):** a second local run for the same build and branch removes the worktree of a run paused at `human_gate`; approving the paused one then pushes the second run's commits. Compat and cleanup runs alike. Proposed: run-specific worktrees, and push the reviewed commit recorded in the checkpoint.
