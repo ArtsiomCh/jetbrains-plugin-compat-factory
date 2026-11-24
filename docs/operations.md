@@ -50,7 +50,7 @@ Live: terminalinker (since 2026-11-20). The schedule is 22:17 UTC daily (night f
 
 ## Deploy options
 
-- **GitHub Actions** (in use). `--auto-gate`: no interactive pause, the PR is opened ready for review, and merging it is the human gate (escalations are drafts). Fixer and reviewer are `claude:opus:high`; then it waits up to 20 minutes for Codex's automatic GitHub review and addresses it. Pushes and PRs use the PAT, because events made with `GITHUB_TOKEN` don't trigger other workflows.
+- **GitHub Actions** (in use). A `run.py detect` step decides first whether there is a build to check, and the factory run checks the build it found; freeing disk, Java and the factory run only then, so a day with nothing new takes ~30 s instead of ~2 min. The Claude login check still runs daily, so a blank secret shows up the next day. `--auto-gate`: no interactive pause, the PR is opened ready for review, and merging it is the human gate (escalations are drafts). Fixer and reviewer are `claude:opus:high`; then it waits up to 20 minutes for Codex's automatic GitHub review and addresses it. Pushes and PRs use the PAT, because events made with `GITHUB_TOKEN` don't trigger other workflows.
 - **LangSmith Deployment.** `langgraph deploy`; start runs with `repo_url` instead of `repo_path`, and resume the interrupt in Studio or through `langgraph-sdk`. The image needs a JDK, `gh` and the agent CLIs (`dockerfile_lines` in `langgraph.json`), logged in; Gradle builds are heavy for a shared runtime.
 - **AWS Bedrock AgentCore Runtime.** Each session gets its own isolated environment. Wrap `graph` in a `BedrockAgentCoreApp` entrypoint and pass a Postgres or DynamoDB checkpointer for the gate.
 

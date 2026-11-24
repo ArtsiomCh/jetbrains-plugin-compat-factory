@@ -81,7 +81,6 @@ Why: as `.github/workflows/` in this repo it ran here on schedule and failed (no
 - **V (2026-11-22):** the IDEA sources jar has duplicate paths (37 in 2026.3, some with different content); the last one unpacked wins, so a declaration in the other copy is invisible to the agents.
 - **T (2026-11-21):** a cleanup run that escalates after a clean verify with progress opens a broken draft instead of the last clean commit. Proposed: record that commit in `goal_progress` and open it as the PR.
 - Deferred review findings (full review, 2026-11-20), each narrow:
-  - L: `workflow_dispatch` inputs are interpolated into the shell step that holds the secrets (only repo writers can dispatch).
   - M: only the first 100 comments are read (the review is tied to the PR head since 2026-11-22).
   - N: Codex replies can be duplicated on resume or partly posted on failure; verdicts aren't rechecked after a second fix loop.
   - O: `pr_exists` also matches fork PRs with the same branch name.

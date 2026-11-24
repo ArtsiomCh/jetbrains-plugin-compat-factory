@@ -7,6 +7,7 @@
   python run.py start  --repo ../terminalinker --base master --no-wait   # pause at the gate and exit
   python run.py start  --repo ../terminalinker --base master --also-fix deprecated   # manual cleanup run
   python run.py resume --thread <id> --action approve|revise|reject [--note "..."]
+  python run.py detect --repo . --base master   # CI: is there a build to check? Prints work=true|false
 
 Exit codes: 0 done (including a PR or a draft escalation), 1 goal_not_met (--also-fix removed
 nothing), 2 setup_error.
@@ -18,12 +19,14 @@ import json
 import os
 import shlex
 import sys
+import time
 import uuid
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
-from factory.graph import build_graph
+from factory.graph import build_graph, transient
+from factory.nodes import detect_target
 from factory.repo_ops import CLEANUP_KINDS, SetupError, parse_also_fix
 
 FAILED_STATUSES = {"goal_not_met"}
@@ -76,18 +79,63 @@ def drive(graph, inp, config, interactive: bool) -> str | None:
         inp = Command(resume={"action": action, "note": note})
 
 
+def detect(inp: dict, attempts: int = 3, wait: float = 5.0) -> bool:
+    """The graph's first node alone, without Gradle, agents or a checkpoint: CI runs it before the
+    slow setup (freeing disk, installing claude), which most scheduled runs don't need. Appends
+    work and the build it found to $GITHUB_OUTPUT when set, so `start` checks that same build even
+    if a newer one ships during the setup."""
+    for attempt in range(1, attempts + 1):  # the graph's NET_RETRY, which this call bypasses
+        try:
+            update = detect_target(inp)
+            break
+        except Exception as e:
+            if attempt == attempts or not transient(e):
+                raise
+            print(f"[detect_target] attempt {attempt} failed ({type(e).__name__}: {e}); retrying")
+            time.sleep(wait * attempt)
+    for line in update.get("history", []):
+        print(f"[detect_target] {line}")
+    work = update.get("status") == "running"
+    outputs = {"work": str(work).lower(), "target_build": update.get("target_build", ""),
+               "target_version": update.get("target_version", "")}
+    print(" ".join(f"{k}={v}" for k, v in outputs.items()))
+    if out := os.environ.get("GITHUB_OUTPUT"):
+        with open(out, "a", encoding="utf-8") as f:
+            f.writelines(f"{k}={v}\n" for k, v in outputs.items())
+    return work
+
+
+def add_target_args(p: argparse.ArgumentParser) -> None:
+    """What decides the target: shared by start and detect, so both decide the same way."""
+    p.add_argument("--repo", required=True)
+    p.add_argument("--base", default="main")
+    p.add_argument("--product", default="IIU")
+    p.add_argument("--channel", default="release", choices=["release", "eap"])
+    p.add_argument("--target-build")
+    p.add_argument("--target-version")
+    p.add_argument("--also-fix", type=also_fix_arg, default=[], metavar="KINDS",
+                   help=f"manual cleanup: also remove these verifier kinds ({', '.join(CLEANUP_KINDS)}, "
+                        "comma-separated, or all) on branch compat-cleanup/<build>")
+
+
+def target_input(args) -> dict:
+    inp = {"repo_path": args.repo, "base_branch": args.base, "product_code": args.product,
+           "channel": args.channel}
+    for key in ("target_build", "target_version"):
+        if getattr(args, key):
+            inp[key] = getattr(args, key)
+    if args.also_fix:
+        inp["also_fix"] = args.also_fix
+    return inp
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="factory.sqlite")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("start")
-    s.add_argument("--repo", required=True)
-    s.add_argument("--base", default="main")
-    s.add_argument("--product", default="IIU")
-    s.add_argument("--channel", default="release", choices=["release", "eap"])
-    s.add_argument("--target-build")
-    s.add_argument("--target-version")
+    add_target_args(s)
     s.add_argument("--platform-version")
     s.add_argument("--max-fix-attempts", type=int, default=3)
     s.add_argument("--auto-gate", action="store_true")
@@ -98,9 +146,6 @@ def main() -> int:
                         "runs in the worktree, and a relative program path is resolved there")
     s.add_argument("--verify-only", action="store_true",
                    help="stop after verify and print the problems: no agent, no review, no push or PR")
-    s.add_argument("--also-fix", type=also_fix_arg, default=[], metavar="KINDS",
-                   help=f"manual cleanup: also remove these verifier kinds ({', '.join(CLEANUP_KINDS)}, "
-                        "comma-separated, or all) on branch compat-cleanup/<build>")
     s.add_argument("--no-wait", action="store_true")
     s.add_argument("--thread")
 
@@ -109,24 +154,25 @@ def main() -> int:
     r.add_argument("--action", required=True, choices=["approve", "revise", "reject"])
     r.add_argument("--note", default="")
 
+    add_target_args(sub.add_parser("detect"))
+
     args = ap.parse_args()
+    if args.cmd == "detect":
+        detect(target_input(args))
+        return 0
     with SqliteSaver.from_conn_string(args.db) as saver:
         verify_only = args.cmd == "start" and args.verify_only
         graph = build_graph().compile(checkpointer=saver,
                                       interrupt_after=["verify"] if verify_only else None)
 
         if args.cmd == "start":
-            inp = {"repo_path": args.repo, "base_branch": args.base, "product_code": args.product,
-                   "channel": args.channel, "max_fix_attempts": args.max_fix_attempts,
+            inp = {**target_input(args), "max_fix_attempts": args.max_fix_attempts,
                    "auto_gate": args.auto_gate, "codex_review_wait": args.codex_review_wait,
                    "history": []}
-            for key in ("target_build", "target_version", "platform_version"):
-                if getattr(args, key):
-                    inp[key] = getattr(args, key)
+            if args.platform_version:
+                inp["platform_version"] = args.platform_version
             if args.verify_cmd:
                 inp["verify_cmd"] = shlex.split(args.verify_cmd, posix=os.name != "nt")
-            if args.also_fix:
-                inp["also_fix"] = args.also_fix
             config = {"configurable": {"thread_id": args.thread or f"compat-{uuid.uuid4().hex[:8]}"}}
             if thread_exists(saver, config):
                 ap.error(f"thread {args.thread} already has a run; use `resume`, or start without --thread")
