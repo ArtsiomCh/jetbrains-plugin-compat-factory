@@ -38,14 +38,14 @@ flowchart LR
 
 - [factory/graph.py](factory/graph.py) wires the nodes; [factory/routes.py](factory/routes.py) holds the routing as pure functions.
 - [factory/nodes.py](factory/nodes.py): the steps above. [factory/repo_ops.py](factory/repo_ops.py): deterministic parts (version bump, verifier parsing, guards, git, processes).
-- [factory/agents.py](factory/agents.py): the coding agent and reviewer CLIs (`claude -p`, `codex exec`). [factory/platform_sources.py](factory/platform_sources.py): the IntelliJ sources both read. [factory/codex_pr_review.py](factory/codex_pr_review.py): Codex's GitHub review of the PR.
+- [factory/agents.py](factory/agents.py): the coding agent and reviewer CLIs (`claude -p`, `codex exec`). [factory/platform_sources.py](factory/platform_sources.py): the IntelliJ sources both read. [factory/codex_pr_review.py](factory/codex_pr_review.py): Codex's GitHub review of the PR. [factory/codex_login.py](factory/codex_login.py): CI's Codex login.
 - [run.py](run.py): local runner with SQLite checkpoints. [templates/compat-factory.yml](templates/compat-factory.yml): the daily workflow each plugin repo copies.
 
 ## Key decisions
 
 Deterministic work stays in plain Python; agents are wrapped CLIs on subscriptions; the reviewer and hard
-guards are independent of the coder; every new build is checked and recorded per build; Codex reviews in CI
-through its GitHub integration, not a shared login. Details and the why: [docs/decisions.md](docs/decisions.md).
+guards are independent of the coder; every new build is checked and recorded per build; in CI Claude codes
+and Codex reviews, on a login of its own that the workflow refreshes and saves back. Details and the why: [docs/decisions.md](docs/decisions.md).
 
 ## Docs
 

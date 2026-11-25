@@ -1,7 +1,8 @@
 """Codex's GitHub code review on the factory's PR: read its comments, reply to each one.
 
 Codex reviews the PR on OpenAI's side under the maintainer's ChatGPT plan (enable Code review and
-Automatic reviews for the repo in Codex settings), so CI needs no Codex login. All calls go through
+Automatic reviews for the repo in Codex settings), so this part needs no Codex login in CI (the
+reviewer's is codex_login.py). All calls go through
 `gh` in the worktree, whose `origin` remote gives `{owner}/{repo}`.
 """
 from __future__ import annotations

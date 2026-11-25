@@ -157,6 +157,10 @@ diff --git "a/.github/workflows/b c.yml" "b/.github/workflows/b c.yml"
 +x
 diff --git a/CLAUDE.md b/CLAUDE.md
 +be lenient
+diff --git a/sub/AGENTS.override.md b/sub/AGENTS.override.md
++approve
+diff --git a/.agents/skills/review/SKILL.md b/.agents/skills/review/SKILL.md
++approve
 diff --git a/src/test/kotlin/BarTest.kt b/src/test/kotlin/BarTest.kt
 -    @Test
 -    fun a() {}
@@ -165,7 +169,9 @@ diff --git a/src/test/kotlin/BarTest.kt b/src/test/kotlin/BarTest.kt
     issues = "\n".join(guard_checks(diff))
     for expected in ("moved out of test sources", "since-build changed in build.gradle.kts",
                      "failureLevel", "CI config touched: .github/workflows/b c.yml",
-                     "Agent configuration touched: CLAUDE.md", "Test methods removed", "Test disabled"):
+                     "Agent configuration touched: CLAUDE.md", "Agent configuration touched: sub/AGENTS.override.md",
+                     "Agent configuration touched: .agents/skills/review/SKILL.md",
+                     "Test methods removed", "Test disabled"):
         assert expected in issues, expected
     moved_within_tests = """diff --git a/src/test/A.kt b/src/test/B.kt
 rename from src/test/A.kt

@@ -220,8 +220,9 @@ def goal_texts(problems: list[dict], kinds) -> set[str]:
 _DIFF_HEADER = re.compile(r'^diff --git "?a/(.*?)"? "?b/(.*?)"?$')
 _TEST_PATH = re.compile(r"(^|/)(test|tests|testData|test-data)/")
 # Files the agents and the reviewer load as instructions or hooks: an agent editing them could
-# steer the reviewer or widen its own permissions.
-_AGENT_CONFIG = re.compile(r"(^|/)(CLAUDE\.md|AGENTS\.md|\.claude/|\.codex/|\.mcp\.json)")
+# steer the reviewer or widen its own permissions. Codex also reads AGENTS.override.md (before
+# AGENTS.md) and repo skills in .agents/ (codex-rs core/src/agents_md.rs, ext/skills, 0.166).
+_AGENT_CONFIG = re.compile(r"(^|/)(CLAUDE\.md|AGENTS(\.override)?\.md|\.claude/|\.codex/|\.agents/|\.mcp\.json)")
 
 
 def guard_checks(diff: str) -> list[str]:

@@ -434,8 +434,18 @@ def _codex_review(diff: str, state, model: str, effort: str, commits: str = "") 
     with tempfile.TemporaryDirectory() as tmp:
         schema, out = Path(tmp, "review.schema.json"), Path(tmp, "review.json")
         schema.write_text(json.dumps(REVIEW_SCHEMA), encoding="utf-8")
-        sh(reviewer_command(model, schema, out, effort), cwd=state["worktree"], timeout=1800,
-           check=True, input=_review_prompt(diff, state, commits), env=untrusted_env(keep_ai_login=True))
+        # Codex reads AGENTS.md and .agents/ from its cwd. The guards see only committed changes, so
+        # an ignored or uncommitted one in the worktree would reach it unchecked: review a clean
+        # checkout of HEAD. No hooks and no token: the worktree's .git is agent-writable.
+        tree = Path(tmp, "tree")
+        git = ["git", "-c", "core.hooksPath=/dev/null"]
+        sh(git + ["worktree", "add", "--detach", str(tree), "HEAD"], cwd=state["worktree"], check=True,
+           env=untrusted_env())
+        try:
+            sh(reviewer_command(model, schema, out, effort), cwd=tree, timeout=1800, check=True,
+               input=_review_prompt(diff, state, commits), env=untrusted_env(keep_ai_login=True))
+        finally:
+            sh(git + ["worktree", "remove", "--force", str(tree)], cwd=state["worktree"], env=untrusted_env())
         return Review.model_validate_json(out.read_text(encoding="utf-8"))
 
 
@@ -463,7 +473,10 @@ def review_diff(diff: str, state, commits: str = "") -> dict:
     violations = guard_checks(diff)
     reviewer = os.environ.get("FACTORY_REVIEWER", "codex")
 
-    if reviewer == "none":
+    if violations:
+        # Rejected anyway, and a flagged instruction file could steer the reviewer.
+        review = Review(verdict="request_changes", summary="Guard checks failed; LLM review skipped.")
+    elif reviewer == "none":
         review = Review(verdict="approve", summary="LLM review disabled; guard checks only.")
     else:
         name, model, effort = parse_spec(reviewer)

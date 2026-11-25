@@ -37,36 +37,70 @@ To see what the factory makes of a change a human already fixed (used for Termin
    git clone origin.git terminalinker
    ```
 2. A wrapper next to them that stubs GitHub and calls the runner: `nodes.open_prs` returns `[]`, `nodes.pr_exists` returns `False`, `nodes._push_and_pr` raises, then `sys.exit(run.main())` (put the factory repo on `sys.path` first).
-3. Run it like CI, from Git Bash: `JAVA_HOME` set, `FACTORY_AGENT=claude:opus:high`, `FACTORY_REVIEWER=claude:opus:high`, then `python replay.py --db replay.sqlite start --repo terminalinker --base master --target-build <build> --target-version <version> --also-fix deprecated --no-wait`.
+3. Run it like CI, from Git Bash: `JAVA_HOME` set, `FACTORY_AGENT=claude:opus:high`, `FACTORY_REVIEWER=codex:gpt-6.2-astra:high`, then `python replay.py --db replay.sqlite start --repo terminalinker --base master --target-build <build> --target-version <version> --also-fix deprecated --no-wait`.
 4. It stops at `human_gate` with nothing pushed; compare `git diff origin/master...HEAD` in the worktree (`.compat-worktrees/` next to the clone) and the commit messages with the human fix.
 
 A replay costs ~40 min of Opus usage. The local coder also loads your user-level CLAUDE.md, which CI doesn't ([gotchas](gotchas.md)).
 
 ## Set up a plugin repo
 
-1. Copy [templates/compat-factory.yml](../templates/compat-factory.yml) to `.github/workflows/` in the plugin repo. Copies don't update themselves: when the template changes, update each copy.
-2. Add the secrets (`gh secret set NAME -R ArtsiomCh/<repo>` asks for the value):
+1. Copy [templates/compat-factory.yml](../templates/compat-factory.yml) to `.github/workflows/` in the plugin repo. Copies don't update themselves: when the template changes, update each copy. If your factory isn't `ArtsiomCh/jetbrains-plugin-compat-factory`, edit the `repository:` line of the factory checkout in your copy (not a variable: see the comment there).
+2. Create the environment: repo Settings > Environments > New environment `compat-factory`. Under Deployment branches and tags, pick "Selected branches and tags" and add only the default branch. The job uses `deployment: false`, so runs don't show up under Deployments.
+3. Add the secrets to that environment, not to the repo (`gh secret set NAME --env compat-factory -R <owner>/<repo>` asks for the value):
    - `CLAUDE_CODE_OAUTH_TOKEN`: from `claude setup-token`. Each run of it makes a new, independent token.
-   - `FACTORY_GH_TOKEN`: a fine-grained PAT with Contents and Pull requests read/write on the plugin repo and Contents read on plugin-compat-factory. To reuse an existing PAT, add the repo under its Repository access; editing access keeps the token's value.
-   - Personal accounts have no account-wide Actions secrets, so each repo needs its own copies.
-3. In Codex settings for the repo: Code review on, Automatic review on, trigger "On PR open".
-4. First run in verify-only mode, then a full run:
+   - `FACTORY_GH_TOKEN`: a fine-grained PAT with Contents and Pull requests read/write on this plugin repo only. A fine-grained PAT has one set of permissions for all the repos it covers, so one that also covers the factory or another plugin lets a run push there.
+   - `FACTORY_READ_TOKEN`: a fine-grained PAT with only Contents read on plugin-compat-factory, while the factory is private; one token can serve every plugin repo. A public factory needs none.
+   - `CODEX_AUTH_JSON`: CI's own Codex login ([below](#log-codex-in-for-ci)).
+   - `CODEX_SECRET_WRITER_TOKEN`: a fine-grained PAT with only Environments read/write on the plugin repo. The workflow writes the refreshed Codex login back with it; before that, it writes a `CODEX_SAVE_PROBE` secret to check the PAT still works.
+   - Personal accounts have no account-wide Actions secrets, so each repo needs its own copies. Delete any repository secrets with these names after the move.
+4. In Codex settings for the repo: Code review on, Automatic review on, trigger "On PR open".
+5. First run in verify-only mode, then a full run:
    ```bash
-   gh workflow run compat-factory.yml -R ArtsiomCh/<repo> -f verify_only=true
-   gh workflow run compat-factory.yml -R ArtsiomCh/<repo>
-   gh run view <id> -R ArtsiomCh/<repo> --log-failed
+   gh workflow run compat-factory.yml -R <owner>/<repo> -f verify_only=true
+   gh workflow run compat-factory.yml -R <owner>/<repo>
+   gh run view <id> -R <owner>/<repo> --log-failed
    ```
    A clean full run ends with `status=already_compatible` and pushes tag `compat-checked/<build>`.
-5. Optional: remove deprecated (or other) API usages with a manual cleanup run. It needs no new IDE build, opens a PR from `compat-cleanup/<build>`, and exits 1 (`goal_not_met`) if the agent removed nothing:
+6. Optional: remove deprecated (or other) API usages with a manual cleanup run. It needs no new IDE build, opens a PR from `compat-cleanup/<build>`, and exits 1 (`goal_not_met`) if the agent removed nothing:
    ```bash
-   gh workflow run compat-factory.yml -R ArtsiomCh/<repo> -f also_fix=deprecated
+   gh workflow run compat-factory.yml -R <owner>/<repo> -f also_fix=deprecated
    ```
 
 Live: terminalinker (since 2026-11-20). The schedule is 22:17 UTC daily (night for the maintainer, so runs don't use the maintainer's Claude limits during the day), but GitHub has started it up to 8 hours late; scheduled runs use only the default branch's copy.
 
+### Log Codex in for CI
+
+Each plugin repo gets its own login. Never copy your own `~/.codex/auth.json`: every refresh spends the refresh token, so two copies log each other out. Needed at setup, and again when a run fails with "Codex didn't refresh its login" or "Couldn't save the refreshed Codex login".
+
+Linux or macOS (bash):
+
+```bash
+export CODEX_HOME="$HOME/codex-ci-<repo>"
+mkdir -p "$CODEX_HOME" && chmod 700 "$CODEX_HOME"
+echo 'cli_auth_credentials_store = "file"' > "$CODEX_HOME/config.toml"
+codex login &&
+  gh secret set CODEX_AUTH_JSON --env compat-factory -R <owner>/<repo> < "$CODEX_HOME/auth.json" &&
+  rm -rf "$CODEX_HOME" || echo "Failed; the login, if any, is still in $CODEX_HOME"
+unset CODEX_HOME
+```
+
+Windows (PowerShell):
+
+```powershell
+$env:CODEX_HOME = "$HOME\codex-ci-<repo>"
+New-Item -ItemType Directory -Force $env:CODEX_HOME
+Set-Content "$env:CODEX_HOME\config.toml" 'cli_auth_credentials_store = "file"'
+codex login
+Get-Content -Raw "$env:CODEX_HOME\auth.json" | gh secret set CODEX_AUTH_JSON --env compat-factory -R <owner>/<repo>
+if ($LASTEXITCODE -eq 0) { Remove-Item -Recurse $env:CODEX_HOME } else { Write-Error "Upload failed; the login is still in $env:CODEX_HOME" }
+Remove-Item Env:\CODEX_HOME
+```
+
+If `codex login` fails, stop there. Delete the folder only after a successful upload, as the `if` line does: the login now belongs to CI, and a local `codex` run on it would spend CI's refresh token. Don't `codex logout` it either, because logout revokes the token on OpenAI's side. Repo private only (OpenAI's rule).
+
 ## Deploy options
 
-- **GitHub Actions** (in use). A `run.py detect` step decides first whether there is a build to check, and the factory run checks the build it found; freeing disk, Java and the factory run only then, so a day with nothing new takes ~30 s instead of ~2 min. The Claude login check still runs daily, so a blank secret shows up the next day. `--auto-gate`: no interactive pause, the PR is opened ready for review, and merging it is the human gate (escalations are drafts). Fixer and reviewer are `claude:opus:high`; then it waits up to 20 minutes for Codex's automatic GitHub review and addresses it. Pushes and PRs use the PAT, because events made with `GITHUB_TOKEN` don't trigger other workflows.
+- **GitHub Actions** (in use). A `run.py detect` step decides first whether there is a build to check, and the factory run checks the build it found; freeing disk, Java and the factory run only then, so a day with nothing new takes ~30 s instead of ~2 min. The Claude login check still runs daily, so a blank secret shows up the next day. `--auto-gate`: no interactive pause, the PR is opened ready for review, and merging it is the human gate (escalations are drafts). The fixer is `claude:opus:high` and the reviewer `codex:gpt-6.2-astra:high`, on CI's own Codex login, which a separate `codex-login` job restores daily, refreshes when due and saves back before the factory job starts ([decisions](decisions.md#log)). Then it waits up to 20 minutes for Codex's automatic GitHub review and addresses it. Pushes and PRs use the PAT, because events made with `GITHUB_TOKEN` don't trigger other workflows.
 - **LangSmith Deployment.** `langgraph deploy`; start runs with `repo_url` instead of `repo_path`, and resume the interrupt in Studio or through `langgraph-sdk`. The image needs a JDK, `gh` and the agent CLIs (`dockerfile_lines` in `langgraph.json`), logged in; Gradle builds are heavy for a shared runtime.
 - **AWS Bedrock AgentCore Runtime.** Each session gets its own isolated environment. Wrap `graph` in a `BedrockAgentCoreApp` entrypoint and pass a Postgres or DynamoDB checkpointer for the gate.
 

@@ -45,10 +45,86 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # CI's Codex login (factory/codex_login.py). Each refresh spends the stored refresh token, so a
+  # refreshed login is saved at once. A job of its own: the only one with the writer PAT, and no
+  # plugin code, agent or Gradle runs in it. Daily, also without work: the access token lasts 10
+  # days, and the refresh is forced 2 days before it ends, so the review never refreshes mid-run and
+  # the login doesn't lapse between builds. verify_only runs use no agents.
+  codex-login:
+    if: ${{ !inputs.verify_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    # See the compat job.
+    environment:
+      name: compat-factory
+      deployment: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Same checkout as in the compat job; keep the two in sync.
+          repository: ArtsiomCh/jetbrains-plugin-compat-factory
+          token: ${{ secrets.FACTORY_READ_TOKEN || github.token }}
+          persist-credentials: false
+          path: .factory
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - run: pip install ./.factory
+
+      - name: Restore Codex login
+        id: codex_login
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          export CODEX_HOME="$RUNNER_TEMP/codex-home"
+          echo "CODEX_HOME=$CODEX_HOME" >> "$GITHUB_ENV"
+          python -I -m factory.codex_login restore
+
+      # Pinned: codex_login.refresh relies on 0.166's refresh trigger.
+      - name: Install Codex
+        if: steps.codex_login.outputs.due == 'true'
+        run: npm install -g @openai/codex@0.166.0
+
+      # Before the refresh spends the stored login, prove it can be saved, by writing the
+      # CODEX_SAVE_PROBE secret: an expired or under-permitted writer PAT fails here, with the stored
+      # login still good.
+      - name: Check the Codex login can be saved
+        if: steps.codex_login.outputs.due == 'true'
+        env:
+          # Fine-grained PAT that can only write this repo's environment secrets and variables.
+          GH_TOKEN: ${{ secrets.CODEX_SECRET_WRITER_TOKEN }}
+        run: python -I -m factory.codex_login probe
+
+      - name: Refresh Codex login
+        if: steps.codex_login.outputs.due == 'true'
+        run: python -I -m factory.codex_login refresh
+
+      - name: Save Codex login
+        if: always() && steps.codex_login.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.CODEX_SECRET_WRITER_TOKEN }}
+        run: python -I -m factory.codex_login save
+
   compat:
+    # After codex-login has saved any refresh. Environment secrets are read when each job starts
+    # (repository secrets once per run; tested, docs/decisions.md), so this job restores the login
+    # codex-login saved. A failed codex-login stops the run; verify_only skips it.
+    needs: codex-login
+    if: ${{ !cancelled() && (needs.codex-login.result == 'success' || needs.codex-login.result == 'skipped') }}
     runs-on: ubuntu-latest
     # Fix loop (up to 4 verifies) + Codex review wait (20 min) + a second fix loop; GitHub's cap is 360.
     timeout-minutes: 300
+    # All secrets live in this environment, which only the default branch may use, so a workflow
+    # run from any other branch (a compat PR's) can't read them. A run waiting in the concurrency
+    # group also gets the Codex login the run before it saved. deployment: false keeps runs out of
+    # Deployments; the branch rule still holds (tested, docs/decisions.md).
+    environment:
+      name: compat-factory
+      deployment: false
     steps:
       # persist-credentials: false on both checkouts: no token is written into .git/config, where
       # the agent and the build code it edits could read it. Pushes authenticate through
@@ -61,10 +137,13 @@ jobs:
 
       - uses: actions/checkout@v7
         with:
+          # Using your own factory: edit this line. Not a variable: the writer PAT can set environment
+          # variables, which override repository ones, and would point every later run elsewhere.
           repository: ArtsiomCh/jetbrains-plugin-compat-factory
-          # The factory repo is private; this repo's GITHUB_TOKEN can't read another repo.
-          # The PAT needs Contents: read on plugin-compat-factory, besides its access to this repo.
-          token: ${{ secrets.FACTORY_GH_TOKEN }}
+          # A private factory needs a token that can read it; this repo's GITHUB_TOKEN can't. Its own
+          # read-only PAT: a fine-grained PAT has one set of permissions for all its repos, so
+          # FACTORY_GH_TOKEN covering the factory would let a run push to it. A public factory needs none.
+          token: ${{ secrets.FACTORY_READ_TOKEN || github.token }}
           persist-credentials: false
           path: .factory
 
@@ -121,11 +200,8 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      # Codex is not installed here: its ChatGPT login can't be shared with CI (single-use refresh
-      # tokens). Codex reviews the PR through its GitHub integration instead; turn on Code review
-      # and Automatic reviews for this repo in Codex settings. verify_only runs never call claude.
-      # Also on days without work (~6 s): the login check below then flags a blank secret the next
-      # day, not on the day a new build needs the agent.
+      # verify_only runs never call the agents. Also on days without work (~6 s): the login check
+      # below then flags a blank secret the next day, not on the day a new build needs the agent.
       - if: ${{ !inputs.verify_only }}
         run: npm install -g @anthropic-ai/claude-code
 
@@ -142,6 +218,34 @@ jobs:
             exit 1
           fi
 
+      # The reviewer's copy of CI's Codex login, as the codex-login job left it. Never saved from
+      # here: plugin and Gradle code run in this job, so it gets no writer PAT, and a refresh after a
+      # 401 mid-run is lost (docs/decisions.md, 2026-11-24 accepted risks).
+      - name: Restore Codex login
+        if: ${{ !inputs.verify_only && steps.detect.outputs.work == 'true' }}
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          export CODEX_HOME="$RUNNER_TEMP/codex-home"
+          echo "CODEX_HOME=$CODEX_HOME" >> "$GITHUB_ENV"
+          # -I: plain -m would import a factory/ package from the working directory, the plugin checkout.
+          python -I -m factory.codex_login restore
+
+      # Pinned: reviewer_command relies on 0.166's flags (and codex-login's refresh on its refresh
+      # trigger). The reviewer's read-only sandbox is bubblewrap, which needs unprivileged user
+      # namespaces; Ubuntu 24.04 blocks them through AppArmor. Same sysctls as openai/codex-action
+      # (its issue #75).
+      - name: Install Codex
+        if: ${{ !inputs.verify_only && steps.detect.outputs.work == 'true' }}
+        run: |
+          npm install -g @openai/codex@0.166.0
+          if [ "$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || echo 1)" != 1 ]; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
       - name: Run factory (auto gate - merging the PR is the human gate)
         if: steps.detect.outputs.work == 'true'
         env:
@@ -151,7 +255,9 @@ jobs:
           # strips it from the agents' and Gradle's environment (repo_ops.untrusted_env).
           GH_TOKEN: ${{ secrets.FACTORY_GH_TOKEN }}
           FACTORY_AGENT: claude:opus:high
-          FACTORY_REVIEWER: claude:opus:high
+          # Another vendor than the coder; Codex's GitHub PR review (Code review and Automatic reviews
+          # on for this repo in Codex settings) is a second check after the PR opens.
+          FACTORY_REVIEWER: codex:gpt-6.2-astra:high
           VERIFY_ONLY: ${{ inputs.verify_only && '--verify-only' || '' }}
           # The build detect found: a release shipped during the setup mustn't replace it unchecked.
           DETECTED_BUILD: ${{ steps.detect.outputs.target_build }}

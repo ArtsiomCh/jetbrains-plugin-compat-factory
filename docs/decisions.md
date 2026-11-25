@@ -7,7 +7,7 @@
 | Deterministic work stays deterministic | Version bump, verifier parsing and guards are plain Python (`repo_ops.py`), with no LLM involved |
 | Agents are wrapped, not rebuilt | `fix` shells out to Claude Code (`claude -p`) or Codex (`codex exec`) in an isolated git worktree |
 | Subscriptions, not API keys | Both the coder and the reviewer are CLIs (`claude`, `codex`) running on their own login |
-| The generator doesn't grade itself | `review` runs a fresh read-only session (`codex exec`, or `claude -p` with only Read/Glob/Grep) with a JSON output schema, plus hard guards the agent can't argue with: no since-build change anywhere, no `failureLevel` change, no `.github/` or agent-config (`CLAUDE.md`, `AGENTS.md`, `.claude/`, `.codex/`) edits, no deleted, moved-out, disabled or removed tests. The guards are line heuristics over the diff (`guard_checks`): they catch the obvious cases and the reviewer covers the rest. CI uses Claude for both, so Codex's GitHub PR review is the cross-vendor check |
+| The generator doesn't grade itself | `review` runs a fresh read-only session (`codex exec`, or `claude -p` with only Read/Glob/Grep) with a JSON output schema, plus hard guards the agent can't argue with: no since-build change anywhere, no `failureLevel` change, no `.github/` or agent-config (`CLAUDE.md`, `AGENTS.md`, `AGENTS.override.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`) edits, no deleted, moved-out, disabled or removed tests. The guards are line heuristics over the diff (`guard_checks`): they catch the obvious cases and the reviewer covers the rest. CI codes with Claude and reviews with Codex; Codex's GitHub PR review checks again after the PR opens |
 | Fixes follow the platform's intent, not the verifier | Plugin Verifier only finds the problems. Both agents get the IntelliJ sources of the oldest supported build and the target ([platform_sources.py](../factory/platform_sources.py)). The coder traces each call site's thread and lock and writes its reasoning into the commit message. The reviewer sees the original notices and those messages, and rejects the deprecated behaviour renamed, unless the reason given covers that call site |
 | Second opinion is checked, not obeyed | Each Codex PR comment is judged by the agent against the code; only confirmed issues are fixed, the fixes must pass verify and review again or they are dropped, and every comment gets a reply saying which |
 | Bounded loops | `max_fix_attempts` (default 3) for both build failures and review concerns, then escalate as a draft PR. One Codex review round per PR |
@@ -15,10 +15,32 @@
 | Every new build is checked | Targets are exact builds (`compat/263.7307.200`), not IDE versions. A build is skipped if tag `compat-checked/<build>` exists, or a PR from its branch exists in any state, so a daily cron is safe after a merge deletes the branch. While any compat PR for the same IDE version is open, newer builds wait |
 | Verification must cover the target | A clean verify counts only if the verifier wrote a report for the target build or a newer one of the same version. Otherwise the run escalates instead of shipping or tagging an unchecked build |
 | Machine failures stop the run | Gradle not starting (no JDK, a program that can't be launched) or a full disk raise `SetupError` (`status=setup_error`, exit 2) instead of going to the fixer, which can't fix them and would escalate a pointless PR |
-| Agent code runs without publish rights | The agents and Gradle get an environment without the GitHub token (`untrusted_env`); CI checkouts don't persist credentials, and pushes go through `gh auth setup-git`. The Claude reviewer runs with `--safe-mode`, so hooks or CLAUDE.md written by the coder don't load |
+| Agent code runs without publish rights | The agents and Gradle get an environment without the GitHub token (`untrusted_env`); CI checkouts don't persist credentials, and pushes go through `gh auth setup-git`. The Claude reviewer runs with `--safe-mode`, so hooks or CLAUDE.md written by the coder don't load; the Codex reviewer works in a clean checkout of HEAD, so it reads only committed instruction files, which the guards reject (and then no LLM review runs). This keeps tokens out of reach of the environment, not of code that looks for them: see the 2026-11-24 accepted risks |
 | Auditable | Every node appends to `history`, which goes into the PR body and the run log |
 
 ## Log
+
+**2026-11-24: CI reviews with Codex on its own ChatGPT login; all CI secrets move to a branch-restricted environment.**
+Replaces the 2026-11-20 entries "Codex doesn't run in CI" and "CI runs `claude:opus:high` as both fixer and reviewer".
+Why: OpenAI's [CI/CD auth page](https://learn.chatgpt.com/docs/auth/ci-cd-auth) documents a ChatGPT login on ephemeral runners: restore `auth.json`, run Codex, write the refreshed file back, one copy per serialized job stream. The 2026-11-20 attempt failed because it shared the maintainer's own `auth.json` and never wrote it back. Tested on codex-cli 0.166: two separate logins of one account, refreshed alternately twice each, all kept working. That didn't reproduce openai/codex#17340, where a newer login on another machine broke older ones. A Codex reviewer before the PR reads the platform sources and is from another vendor than the coder. Codex's PR review missed PR 1's problem (2026-11-22 entry).
+How ([codex_login.py](../factory/codex_login.py), [template](../templates/compat-factory.yml)):
+- One login per plugin repo, in the `CODEX_AUTH_JSON` secret of the `compat-factory` environment. A separate PAT, `CODEX_SECRET_WRITER_TOKEN` (Environments read/write, which covers the environment's secrets and variables but not its branch rule), writes the secret back.
+- Two jobs. `codex-login` restores the secret daily and, when the access token has 2 days or less left, forces a refresh and saves the result at once. It is the only job with the writer PAT, and no plugin code, agent or Gradle runs in it. `compat` then restores the saved login for the reviewer, which never refreshes mid-run, and saves nothing.
+- Before the refresh can spend the stored login, the PAT writes a `CODEX_SAVE_PROBE` secret. Not the login itself: a job whose restored copy is older than the stored one would put back a spent login. An expired or under-permitted writer PAT then fails the run while the stored login is still good, instead of after it's spent.
+- All CI secrets are in that environment, and only the default branch may use it, so workflows on other branches (compat PRs) can't read them. Environment secrets are read when each job starts, repository secrets once for the whole run; a queued run would otherwise start with a refresh token already spent. GitHub doesn't document either; tested 2026-11-25 in a scratch repo, where a second job saw an environment secret changed during the first job but not the changed repository secret, and a dispatch from a non-default branch was refused with `deployment: false`.
+- Reviewer `codex:gpt-6.2-astra:high`: item W's misses (tracing callers through lambdas, what a platform call asserts) are the reviewer's job, and runs are rare and at night.
+
+Accepted risks:
+- Code that runs in the `compat` job gets every secret of that job. Gradle code the coder edited runs as the same user, with passwordless sudo, and processes it leaves behind outlive the factory step (a line it adds to `$GITHUB_PATH` or `$GITHUB_ENV` even runs its own program in later steps). It can read `auth.json`, the Claude token and `FACTORY_GH_TOKEN`, and replace the `codex` or `claude` program or the reviewer's `CODEX_HOME`, steering the review. A stolen refresh token also spends CI's login. The writer PAT stays out of reach in `codex-login`; with it, code could rewrite the environment's secrets and variables (not its branch rule), which is also why the factory repo is written into the workflow rather than read from a variable. The defences are the guards (no `.github/` or agent-config edits), the reviewer, and the human merge; this holds for the Claude reviewer too. Isolating the reviewer's login too would need the reviewer in another job, outside the fix loop.
+- A refreshed login lost before it's saved spends the stored one, and CI then needs a new login ([operations](operations.md#log-codex-in-for-ci)). In `codex-login` that takes a lost runner between the refresh and the save. In `compat` a refresh after a 401 is never saved, which the 2-day margin makes unlikely.
+- OpenAI excludes public and open-source repos from this setup, so a plugin repo has to stay private while it uses it. A public one goes back to Claude as the reviewer.
+
+Rejected:
+- An API key: pay per use; the maintainer declined it.
+- Codex access tokens: ChatGPT Business and Enterprise only.
+- A self-hosted runner on the maintainer's PC: it isn't on at night.
+- An encrypted actions cache: entries can't be updated and are evicted after 7 days unused.
+- Isolating the reviewer: it runs inside the fix loop, in the same job.
 
 **2026-11-24: CI detects before the slow setup.**
 Why: most scheduled runs end in `detect_target` within ~2 s, after ~2 min of setup (freeing disk alone took 1m34s). `run.py detect` runs first, with the graph's retries; freeing disk, Java and the factory run only when there is work, and the factory checks the build detect found.
@@ -56,11 +78,11 @@ How it differs from a compat run:
 
 Rejected: an ordered level like "deprecations and up", because the verifier kinds have no severity order. Also rejected: reusing `compat/<build>`, because a closed cleanup PR would mark the build rejected for daily runs.
 
-**2026-11-20: Codex doesn't run in CI; its GitHub PR review is the cross-vendor check.**
+**2026-11-20: Codex doesn't run in CI; its GitHub PR review is the cross-vendor check.** Replaced on 2026-11-24.
 Why: Codex's ChatGPT login uses single-use, rotating refresh tokens, so a copy of `~/.codex/auth.json` in CI and on the maintainer's machine log each other out ([CI/CD auth docs](https://developers.openai.com/codex/auth/ci-cd-auth); openai/codex issues #9634, #17340).
 Rejected: copying `auth.json` into a secret (tried first, see above); a Codex API key (pay per use, the maintainer declined); `CODEX_ACCESS_TOKEN` (ChatGPT Business/Enterprise workspaces only).
 
-**2026-11-20: CI runs `claude:opus:high` as both fixer and reviewer.**
+**2026-11-20: CI runs `claude:opus:high` as both fixer and reviewer.** Replaced on 2026-11-24: Codex reviews.
 The maintainer's choice. Same vendor writes and grades, so the reviewer starts fresh, read-only, in `--safe-mode`, and Codex's PR review adds the second vendor.
 
 **2026-11-20: CI opens normal PRs, not drafts.**
@@ -84,7 +106,7 @@ Why: as `.github/workflows/` in this repo it ran here on schedule and failed (no
 - **W (2026-11-24):** the second PR 1 replay (with the 05885d4 fixes) matched c2aa83e on the filter path, including the 253 `failJob` quirk, and left the click handler synchronous. Two misses remain, which neither the coder nor the reviewer caught:
   - the click-time call of `runReadActionSafely` through the `OpenFileLink` `currentLine` lambda;
   - `nonBlocking().executeSynchronously()` on the EDT, claimed to have "no EDT assertion", although its fallback asserts off-EDT (`ProgressIndicatorUtils`, 263:143, 253:130) when the EDT holds no write-intent.
-  Caller tracing through lambdas and claims about what a platform call asserts are where both agents are weakest; Codex's PR review is the remaining cross-check.
+  Caller tracing through lambdas and claims about what a platform call asserts are where both agents are weakest. Both replays had Claude review; CI now uses a Codex reviewer (2026-11-24 entry), not yet tried on PR 1.
 - **U (2026-11-22):** the coder's commit messages go into the reviewer's prompt and could argue for an approval. Not a new exposure: the diff (code comments) is coder text in the same prompt. Possible step: move the review rules to `--append-system-prompt` for the Claude reviewer.
 - **V (2026-11-22):** the IDEA sources jar has duplicate paths (37 in 2026.3, some with different content); the last one unpacked wins, so a declaration in the other copy is invisible to the agents.
 - **T (2026-11-21):** a cleanup run that escalates after a clean verify with progress opens a broken draft instead of the last clean commit. Proposed: record that commit in `goal_progress` and open it as the PR.
