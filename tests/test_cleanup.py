@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from factory import nodes, routes
+from factory import agents, nodes, routes
 from factory.agents import COMMIT_MSG_FILE, LEFTOVERS_FILE, asks_for_cleanup, build_fix_prompt, read_leftovers
 from factory.repo_ops import CLEANUP_KINDS, parse_also_fix, parse_verifier_reports, remote_ref_exists, sh
 
@@ -60,6 +60,31 @@ CLEAN = {"build_ok": True, "problems": [], "also_fix": ["deprecated"], "max_fix_
 ])
 def test_cleanup_routing(goal, attempts, expected):
     assert routes.after_verify({**CLEAN, **goal, "attempts": attempts}) == expected
+
+
+@pytest.mark.parametrize("reasons, expected", [
+    ({"usage b": "runReadActionBlocking is missing on 253"}, "review"),  # every leftover explained
+    ({"usage b": ""}, "fix"),                                            # an empty reason isn't one
+    ({}, "fix"),
+    ({"usage b": "missing on 253", "usage c": "missing on 253"}, "review"),
+])
+def test_cleanup_reviews_instead_of_refixing_explained_leftovers(reasons, expected):
+    state = {**CLEAN, "goal_baseline": 3, "goal_count": 1, "goal_prev": 3, "attempts": 1,
+             "problems": [{"kind": "deprecated", "text": "usage b"}], "leftover_reasons": reasons}
+    assert routes.after_verify(state) == expected
+
+
+def test_cleanup_refixes_while_one_leftover_is_unexplained():
+    state = {**CLEAN, "goal_baseline": 3, "goal_count": 2, "goal_prev": 3, "attempts": 1,
+             "problems": [{"kind": "deprecated", "text": "usage b"}, {"kind": "deprecated", "text": "usage c"}],
+             "leftover_reasons": {"usage b": "missing on 253"}}
+    assert routes.after_verify(state) == "fix"
+
+
+def test_a_blank_leftover_reason_is_none(tmp_path):
+    f = tmp_path / "left.json"
+    f.write_text(json.dumps([{"usage": 1, "reason": "  "}]), encoding="utf-8")
+    assert agents.read_leftovers(f, ["use A"]) == {"use A": ""}
 
 
 def test_blocking_problems_and_codex_phase_keep_their_routes():
@@ -167,6 +192,13 @@ def agent_removing(*per_attempt: list[str], leftovers=None):
             Path(worktree, LEFTOVERS_FILE).write_text(json.dumps(leftovers), encoding="utf-8")
         return 0, "done"
     return run
+
+
+def test_an_explained_leftover_goes_to_review_without_another_attempt(cleanup_run):
+    leftovers = [{"usage": 2, "reason": "No replacement in 253."}]  # 2 = use B, the one it keeps
+    state, calls, pushed, _ = cleanup_run("use A\nuse B\n", agent_removing(["use A"], leftovers=leftovers))
+    assert calls == ["verify", "fix", "verify", "review"]
+    assert state["status"] == "pr_opened" and "- `use B`: No replacement in 253." in pushed[0][1]
 
 
 def test_partial_progress_opens_a_pr_and_stops_when_stalled(cleanup_run):

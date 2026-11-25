@@ -1,7 +1,7 @@
 """Edge routing. Pure functions of state, so the control flow is testable without LangGraph."""
 from __future__ import annotations
 
-from .repo_ops import has_blocking
+from .repo_ops import goal_texts, has_blocking
 
 DEFAULT_MAX_FIX_ATTEMPTS = 3
 
@@ -20,10 +20,16 @@ def after_detect(state) -> str:
 
 
 def _after_clean_cleanup_verify(state) -> str:
-    """--also-fix: keep fixing only while each attempt removes usages; ship only real progress.
-    Zero left isn't required: a replacement may be missing in the oldest supported build."""
+    """--also-fix: keep fixing only while each attempt removes usages and some left have no reason
+    from the coder; ship only real progress. Zero left isn't required: a replacement may be missing
+    in the oldest supported build."""
     baseline, count, prev = state.get("goal_baseline", 0), state.get("goal_count", 0), state.get("goal_prev")
-    if count and _attempts_left(state) and (prev is None or count < prev):
+    # Usages the coder explained leaving stay as they are in another attempt, which then only uses
+    # up one the review could need (TerminaLinker PR 1 CI replay, 2026-11-25: attempt 2 changed nothing).
+    reasons = state.get("leftover_reasons") or {}
+    left = goal_texts(state.get("problems", []), state.get("also_fix", []))
+    explained = bool(left) and all(reasons.get(t) for t in left)
+    if count and not explained and _attempts_left(state) and (prev is None or count < prev):
         return "fix"
     return "review" if count < baseline else "cleanup_done"
 

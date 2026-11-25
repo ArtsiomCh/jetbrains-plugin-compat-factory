@@ -20,7 +20,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from .repo_ops import (BLOCKING_KINDS, LAUNCH_FAILED_RC, SetupError, goal_texts, guard_checks,
-                       has_blocking, run, sh, tail, untrusted_env)
+                       has_blocking, run, sh, tail, untrusted_env, verified_ides)
 
 
 def parse_spec(spec: str) -> tuple[str, str, str]:
@@ -277,7 +277,7 @@ def read_leftovers(path: Path, usages: list[str]) -> dict[str, str]:
         except (TypeError, KeyError, ValueError):
             continue
         if 1 <= n <= len(usages):
-            reasons[usages[n - 1]] = str(item.get("reason") or "")
+            reasons[usages[n - 1]] = str(item.get("reason") or "").strip()  # blank isn't a reason (routes)
     return reasons
 
 
@@ -413,6 +413,20 @@ def _leftovers(state) -> str:
             + "\n".join(f"- `{u}`: {r or '(no reason given)'}" for u, r in sorted(reasons.items())))
 
 
+def _verified_note(state) -> str:
+    """Unsaid, the Codex reviewer asked for a verifier run on the exact target build (TerminaLinker
+    PR 1 CI replay, 2026-11-25), though target_verified accepts a newer build of its branch."""
+    wt = state.get("worktree")
+    ides = verified_ides(Path(wt) / "build" / "reports" / "pluginVerifier") if wt else []
+    if not ides:
+        return ""
+    # Tests: the replay's reviewer caught a test that breaks only on 263 that way.
+    return (f"Plugin Verifier checked {', '.join(f'{p}-{b}' for p, b in ides)}. A newer build of the "
+            "target's branch counts as verifying the target; don't ask for a Plugin Verifier run on the "
+            "exact target build. Tests run only against the build the plugin compiles with, so check test "
+            "code against the target's platform sources yourself.")
+
+
 def _review_prompt(diff: str, state, commits: str = "") -> str:
     cleanup = (f"\n{REVIEW_CLEANUP.format(kinds=', '.join(state['also_fix']))}"
                if state.get("also_fix") else "")
@@ -421,6 +435,7 @@ def _review_prompt(diff: str, state, commits: str = "") -> str:
     return "\n\n".join(part for part in [
         f"{REVIEW_SYSTEM}{cleanup}",
         f"Target: {state.get('target_version')} ({state.get('target_build')})",
+        _verified_note(state),
         sources_note(state.get("platform_sources") or {}, reviewer=True),
         f"Problems before the change (Plugin Verifier, and the build when it failed first):\n{_notices(state)}",
         _leftovers(state),

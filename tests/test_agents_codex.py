@@ -87,6 +87,14 @@ def test_codex_reviews_a_clean_checkout_of_head(tmp_path, monkeypatch):
     assert "tree" not in subprocess.run(["git", "worktree", "list"], cwd=repo, capture_output=True, text=True).stdout
 
 
+def test_review_prompt_names_the_verified_builds(tmp_path):
+    for ide in ("IU-253.28294.334", "IU-263.8311.30"):
+        (tmp_path / "build/reports/pluginVerifier" / ide).mkdir(parents=True)
+    prompt = agents._review_prompt("diff", {"worktree": str(tmp_path), "target_build": "263.7307.200"})
+    assert "checked IU-253.28294.334, IU-263.8311.30" in prompt and "newer build" in prompt
+    assert "Plugin Verifier checked" not in agents._review_prompt("diff", {"worktree": str(tmp_path / "none")})
+
+
 def test_codex_findings_keep_top_level_codex_comments_only():
     inline = [
         {"id": 1, "user": CODEX, "path": "src/A.kt", "line": 10, "body": "P1: null check"},
