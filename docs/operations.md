@@ -42,6 +42,18 @@ To see what the factory makes of a change a human already fixed (used for Termin
 
 A replay costs ~40 min of Opus usage. The local coder also loads your user-level CLAUDE.md, which CI doesn't ([gotchas](gotchas.md)).
 
+## Replay a past PR on CI
+
+The real workflow on the plugin repo, with its own secrets, Codex login and Codex review (TerminaLinker PR 1, 2026-11-25). Don't rewind the default branch instead: that's two force-pushes of published history.
+
+1. A branch at the PR's base with the current workflow, pushed: `git worktree add ../<repo>-replay-base <PR base> -b replay-base`, then in it `git checkout <default branch> -- .github/workflows/compat-factory.yml`, commit and push.
+2. Add `replay-base` to the `compat-factory` environment's deployment branches (Settings > Environments), then `gh repo edit <owner>/<repo> --default-branch replay-base`: detect takes the base from the default branch.
+3. `gh workflow run compat-factory.yml -R <owner>/<repo> --ref replay-base -f also_fix=deprecated -f target_build=<build>`.
+4. Once the compat job's "Anything to do?" step has finished, set the default branch back. The base is in `FACTORY_ARGS` by then and the factory passes it explicitly; the nightly schedule then stays on the real default branch.
+5. After the run: remove the environment rule, close the PR (it targets `replay-base`), delete the `compat-cleanup/<build>` and `replay-base` branches, and remove the local worktree.
+
+The PR 1 replay took 47 min (3 attempts, 3 Codex reviews) of the maintainer's Claude and ChatGPT usage; run it at night when you can.
+
 ## Set up a plugin repo
 
 1. Copy [templates/compat-factory.yml](../templates/compat-factory.yml) to `.github/workflows/` in the plugin repo. Copies don't update themselves: when the template changes, update each copy. If your factory isn't `ArtsiomCh/jetbrains-plugin-compat-factory`, edit the `repository:` line of the factory checkout in your copy (not a variable: see the comment there).
@@ -66,7 +78,7 @@ A replay costs ~40 min of Opus usage. The local coder also loads your user-level
    gh workflow run compat-factory.yml -R <owner>/<repo> -f also_fix=deprecated
    ```
 
-Live: terminalinker (since 2026-11-20). The schedule is 22:17 UTC daily (night for the maintainer, so runs don't use the maintainer's Claude limits during the day), but GitHub has started it up to 8 hours late; scheduled runs use only the default branch's copy.
+Live: terminalinker (since 2026-11-20; Codex reviewer on CI's own login, secrets in the `compat-factory` environment, since 2026-11-25). The schedule is 22:17 UTC daily (night for the maintainer, so runs don't use the maintainer's Claude limits during the day), but GitHub has started it up to 8 hours late; scheduled runs use only the default branch's copy.
 
 ### Log Codex in for CI
 
