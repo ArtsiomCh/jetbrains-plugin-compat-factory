@@ -150,7 +150,12 @@ def fake_gh(monkeypatch, results):
     return calls
 
 
-@pytest.mark.parametrize("secret", [auth_json(), auth_json().replace(", ", ",\r\n") + "\r\n"])
+@pytest.mark.parametrize("secret", [
+    auth_json(),
+    auth_json().replace(", ", ",\r\n") + "\r\n",
+    json.dumps(json.loads(auth_json()), separators=(",", ":")),  # as save and upload store it
+    codex_login.BOM + auth_json(),
+])
 def test_save_skips_an_unchanged_login(tmp_path, monkeypatch, secret):
     restore(secret, tmp_path, NOW)
     calls = fake_gh(monkeypatch, [])
@@ -174,14 +179,59 @@ def test_probe_failure_says_the_login_is_still_good(monkeypatch):
 
 def test_save_writes_a_changed_login_to_the_environment_secret_once(tmp_path, monkeypatch):
     restore(auth_json(), tmp_path, NOW)
-    new = auth_json(refresh_token="rt-2")
+    new = json.dumps(json.loads(auth_json(refresh_token="rt-2")), indent=2)  # codex writes it indented
     (tmp_path / "auth.json").write_text(new, encoding="utf-8")
     calls = fake_gh(monkeypatch, [(1, "", "HTTP 502"), (0, "", "")])
     save(tmp_path, "o/r")
-    assert calls[-1] == (["gh", "secret", "set", "CODEX_AUTH_JSON", "--env", "compat-factory", "-R", "o/r"], new)
+    cmd, uploaded = calls[-1]
+    assert cmd == ["gh", "secret", "set", "CODEX_AUTH_JSON", "--env", "compat-factory", "-R", "o/r"]
+    assert "\n" not in uploaded and json.loads(uploaded) == json.loads(new)
     assert len(calls) == 2
     save(tmp_path, "o/r")  # the second save step of the same job has nothing left to write
     assert len(calls) == 2
+
+
+def test_upload_writes_a_new_login_as_one_line(tmp_path, monkeypatch):
+    auth = tmp_path / "auth.json"
+    auth.write_text(json.dumps(json.loads(auth_json()), indent=2), encoding="utf-8")
+    calls = fake_gh(monkeypatch, [(0, "", "")])
+    assert codex_login.main(["upload", str(auth), "o/r"]) == 0
+    (cmd, uploaded), = calls
+    assert cmd[3] == "CODEX_AUTH_JSON" and cmd[-1] == "o/r"
+    assert "\n" not in uploaded and json.loads(uploaded) == json.loads(auth_json())
+
+
+def test_upload_refuses_a_broken_login(tmp_path, monkeypatch):
+    auth = tmp_path / "auth.json"
+    auth.write_text(auth_json(mode="apikey"), encoding="utf-8")
+    calls = fake_gh(monkeypatch, [])
+    assert codex_login.main(["upload", str(auth), "o/r"]) == 1
+    assert calls == []
+
+
+def test_restore_drops_a_byte_order_mark(tmp_path):
+    restore(codex_login.BOM + auth_json(), tmp_path, NOW)
+    assert (tmp_path / "auth.json").read_bytes() == auth_json().encode()
+
+
+def test_upload_failure_names_no_path_or_content(tmp_path, monkeypatch, capsys):
+    auth = tmp_path / "auth.json"
+    auth.write_text(auth_json(), encoding="utf-8")
+    fake_gh(monkeypatch, [(1, "", "HTTP 403")] * 3)
+    assert codex_login.main(["upload", str(auth), "o/r"]) == 1
+    out = capsys.readouterr()
+    assert "HTTP 403" in out.err and "rt-1" not in out.out + out.err
+
+
+@pytest.mark.parametrize("args", [
+    [auth_json(), "o/r"],  # the login pasted in place of its path
+    ["auth.json", ""],     # an unset shell variable for the repo
+])
+def test_upload_rejects_bad_operands_without_echoing_them(monkeypatch, capsys, args):
+    calls = fake_gh(monkeypatch, [])
+    assert codex_login.main(["upload", *args]) == 1
+    out = capsys.readouterr()
+    assert calls == [] and "rt-1" not in out.out + out.err
 
 
 def test_save_fails_loudly_when_every_attempt_fails(tmp_path, monkeypatch):

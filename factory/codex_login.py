@@ -8,11 +8,14 @@ back into the secret before the next run restores it; a lost write-back means a 
     python -I -m factory.codex_login probe     # prove GH_TOKEN can write the environment's secrets
     python -I -m factory.codex_login refresh   # force a refresh now (run when due)
     python -I -m factory.codex_login save      # changed auth.json -> the secret
+    python -m factory.codex_login upload <auth.json> <owner/repo>   # locally, a new login -> the secret
 """
 import base64
+import codecs
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -28,6 +31,8 @@ PROBE = "CODEX_SAVE_PROBE"
 # margin keeps every run, including a 5-hour one, clear of an expiry mid-run.
 REFRESH_MARGIN = timedelta(days=2)
 SAVED_SHA = "saved.sha256"
+BOM = codecs.BOM_UTF8.decode("utf-8")  # not a literal: an invisible character a tool could strip
+REPO = re.compile(r"[\w.-]+/[\w.-]+")
 RESEED = (f"Log Codex in again for CI and replace the {SECRET} secret of the {ENVIRONMENT} "
           "environment (docs/operations.md).")
 
@@ -112,7 +117,8 @@ def restore(secret: str, home: Path, now: datetime) -> bool:
     """Writes the login and a file-store config; returns whether a refresh is due."""
     if not secret.strip():
         raise LoginError(f"The {SECRET} secret is empty. {RESEED}")
-    data = secret.encode("utf-8")
+    # Python's JSON parser accepts a byte order mark (one piped from PowerShell), codex's may not.
+    data = secret.removeprefix(BOM).encode("utf-8")
     expires = check(data)
     _mask(data)
     home.mkdir(parents=True, exist_ok=True)
@@ -193,12 +199,35 @@ def save(home: Path, repo: str, attempts: int = 3) -> None:
     if _sha(data) == (home / SAVED_SHA).read_text(encoding="utf-8"):
         print("Codex login unchanged; nothing to save")
         return
-    check(data)  # never overwrite the secret with a logged-out or broken file
-    rc, out = _set_secret(SECRET, repo, data.decode("utf-8"), attempts)
+    rc, out = _upload(data, repo, attempts)
     if rc != 0:
         raise LoginError(f"Couldn't save the refreshed Codex login; the stored one is now spent. {RESEED}\n{out}")
     (home / SAVED_SHA).write_text(_sha(data), encoding="utf-8")
     print(f"Saved the Codex login to {SECRET} ({ENVIRONMENT})")
+
+
+def _upload(data: bytes, repo: str, attempts: int) -> tuple[int, str]:
+    check(data)  # never overwrite the secret with a logged-out or broken file
+    # One line: GitHub masks a multi-line secret line by line, so codex's indented file turned every
+    # "{" and "}" in the job's log into *** (TerminaLinker, 2026-11-25).
+    return _set_secret(SECRET, repo, json.dumps(json.loads(data), separators=(",", ":")), attempts)
+
+
+def upload(auth: Path, repo: str, attempts: int = 3) -> None:
+    """The first upload of a login made with `codex login` (docs/operations.md). Here, not a shell
+    pipe: Windows PowerShell 5.1 puts a byte order mark in front of what it pipes to gh."""
+    # gh -R "" (an unset shell variable) would fall back to GH_REPO or the current checkout's repo.
+    if not REPO.fullmatch(repo):
+        raise LoginError("The repository must be given as owner/name")
+    try:
+        data = auth.read_bytes()
+    except OSError as e:
+        # Never the operand itself: the login's content pasted in place of its path would be printed.
+        raise LoginError(f"Can't read the login file ({type(e).__name__})") from None
+    rc, out = _upload(data, repo, attempts)
+    if rc != 0:
+        raise LoginError(f"Couldn't write the {SECRET} secret; the login file is unchanged.\n{out}")
+    print(f"Uploaded the Codex login to {SECRET} ({ENVIRONMENT}) of {repo}")
 
 
 def main(argv: list[str]) -> int:
@@ -211,6 +240,8 @@ def main(argv: list[str]) -> int:
                     f.write(f"due={str(due).lower()}\n")
         elif cmd == "refresh":
             refresh(_home())
+        elif cmd == "upload" and len(argv) == 3:
+            upload(Path(argv[1]), argv[2])
         elif cmd == "probe":
             probe(os.environ["GITHUB_REPOSITORY"])
         elif cmd == "save":

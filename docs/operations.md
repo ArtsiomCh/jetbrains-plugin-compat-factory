@@ -79,7 +79,7 @@ export CODEX_HOME="$HOME/codex-ci-<repo>"
 mkdir -p "$CODEX_HOME" && chmod 700 "$CODEX_HOME"
 echo 'cli_auth_credentials_store = "file"' > "$CODEX_HOME/config.toml"
 codex login &&
-  gh secret set CODEX_AUTH_JSON --env compat-factory -R <owner>/<repo> < "$CODEX_HOME/auth.json" &&
+  python -m factory.codex_login upload "$CODEX_HOME/auth.json" <owner>/<repo> &&
   rm -rf "$CODEX_HOME" || echo "Failed; the login, if any, is still in $CODEX_HOME"
 unset CODEX_HOME
 ```
@@ -91,12 +91,15 @@ $env:CODEX_HOME = "$HOME\codex-ci-<repo>"
 New-Item -ItemType Directory -Force $env:CODEX_HOME
 Set-Content "$env:CODEX_HOME\config.toml" 'cli_auth_credentials_store = "file"'
 codex login
-Get-Content -Raw "$env:CODEX_HOME\auth.json" | gh secret set CODEX_AUTH_JSON --env compat-factory -R <owner>/<repo>
-if ($LASTEXITCODE -eq 0) { Remove-Item -Recurse $env:CODEX_HOME } else { Write-Error "Upload failed; the login is still in $env:CODEX_HOME" }
+if ($LASTEXITCODE -eq 0) {
+  python -m factory.codex_login upload "$env:CODEX_HOME\auth.json" <owner>/<repo>
+  # $?, not $LASTEXITCODE: a python that isn't found leaves codex login's 0 there.
+  if ($?) { Remove-Item -Recurse $env:CODEX_HOME } else { Write-Error "Upload failed; the login is still in $env:CODEX_HOME" }
+}
 Remove-Item Env:\CODEX_HOME
 ```
 
-If `codex login` fails, stop there. Delete the folder only after a successful upload, as the `if` line does: the login now belongs to CI, and a local `codex` run on it would spend CI's refresh token. Don't `codex logout` it either, because logout revokes the token on OpenAI's side. Repo private only (OpenAI's rule).
+Run them in the factory checkout, with its venv active. `upload` checks the login and writes it as one line of JSON: GitHub masks a multi-line secret line by line, so codex's indented file would turn every `{` and `}` in the job's log into `***`. Don't pipe the file to `gh secret set` from Windows PowerShell 5.1, which puts a byte order mark in front of it. If `codex login` fails, stop there. Delete the folder only after a successful upload, as the `if` line does: the login now belongs to CI, and a local `codex` run on it would spend CI's refresh token. Don't `codex logout` it either, because logout revokes the token on OpenAI's side. Repo private only (OpenAI's rule).
 
 ## Deploy options
 
