@@ -4,13 +4,14 @@ A LangGraph "software factory" that keeps a JetBrains plugin compatible with eac
 When a new build ships, it widens `pluginUntilBuild`, builds, runs tests and the Plugin Verifier,
 has a coding agent fix whatever broke, reviews the change independently, and opens a PR that you merge.
 
-**Status (2026-11-25):** live in TerminaLinker's CI, daily at 22:17 UTC; a day with no new build ends
+**Status (2026-11-26):** live in TerminaLinker's and ga_helper's CI, daily at 22:17 UTC; a day with no new build ends
 after a ~30 s detect step. Claude codes and Codex reviews, on a ChatGPT login of CI's own. A manual
 `also_fix=deprecated` run opened TerminaLinker PR 1, merged only after a human rework (c2aa83e): the
 agent had swapped a deprecated API for the same behaviour under another name. Since then both agents read
 the IntelliJ sources and are judged on the platform's intent; a CI replay of PR 1 with the Codex reviewer
 matched the rework where earlier replays fell short, but escalated (item W). Not yet exercised: CI's
-first login refresh. Open items: [docs/decisions.md](docs/decisions.md#open-items-2026-11-20).
+first login refresh, and ga_helper's first full run, which should fix a compatibility problem on its oldest
+supported IDE (2023.3). Open items: [docs/decisions.md](docs/decisions.md#open-items-2026-11-20).
 
 ```mermaid
 flowchart LR
