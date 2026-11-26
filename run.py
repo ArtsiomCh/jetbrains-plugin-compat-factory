@@ -10,7 +10,8 @@
   python run.py detect --repo . --base master   # CI: is there a build to check? Prints work=true|false
 
 Exit codes: 0 done (including a PR or a draft escalation), 1 goal_not_met (--also-fix removed
-nothing), 2 setup_error.
+nothing) or verify_problems (--verify-only found a failed build, blocking problems or no report for
+the target), 2 setup_error.
 """
 from __future__ import annotations
 
@@ -27,9 +28,9 @@ from langgraph.types import Command
 
 from factory.graph import build_graph, transient
 from factory.nodes import detect_target
-from factory.repo_ops import CLEANUP_KINDS, SetupError, parse_also_fix
+from factory.repo_ops import CLEANUP_KINDS, SetupError, has_blocking, parse_also_fix
 
-FAILED_STATUSES = {"goal_not_met"}
+FAILED_STATUSES = {"goal_not_met", "verify_problems"}
 
 
 def also_fix_arg(spec: str) -> list[str]:
@@ -46,7 +47,7 @@ def thread_exists(saver, config) -> bool:
 
 
 def drive(graph, inp, config, interactive: bool) -> str | None:
-    """Returns the final status; None while paused at the gate or the verify-only breakpoint."""
+    """Returns the final status, the verify-only verdict, or None while paused at the gate."""
     thread = config["configurable"]["thread_id"]
     while True:
         paused = None
@@ -65,8 +66,10 @@ def drive(graph, inp, config, interactive: bool) -> str | None:
                 print("\n=== Verify only: stopped before", ", ".join(snap.next), "===")
                 for p in final.get("problems", []):
                     print(f"\n[{p['kind']}] {p['source']}\n{p['text']}")
-                print(f"\nstatus=verified build_ok={final.get('build_ok')} thread={thread}")
-                return None
+                ok = final.get("build_ok") and not has_blocking(final.get("problems", []))  # as routes.after_verify
+                status = "verified" if ok else "verify_problems"
+                print(f"\nstatus={status} build_ok={final.get('build_ok')} thread={thread}")
+                return status
             print(f"\nstatus={final.get('status')} pr={final.get('pr_url', '-')} thread={thread}")
             return final.get("status")
 

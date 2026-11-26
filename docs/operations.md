@@ -72,7 +72,8 @@ The PR 1 replay took 47 min (3 attempts, 3 Codex reviews) of the maintainer's Cl
    gh workflow run compat-factory.yml -R <owner>/<repo>
    gh run view <id> -R <owner>/<repo> --log-failed
    ```
-   A clean full run ends with `status=already_compatible` and pushes tag `compat-checked/<build>`.
+   A verify-only run exits 1 (`status=verify_problems`) on a failed build, a blocking verifier problem or no report for the target. A clean full run ends with `status=already_compatible` and pushes tag `compat-checked/<build>`.
+   Once per plugin, also run `./gradlew verifyPluginProjectConfiguration`: it warns about setup the factory doesn't check, such as a since-build below the platform the plugin compiles against.
 6. Optional: remove deprecated (or other) API usages with a manual cleanup run. It needs no new IDE build, opens a PR from `compat-cleanup/<build>`, and exits 1 (`goal_not_met`) if the agent removed nothing:
    ```bash
    gh workflow run compat-factory.yml -R <owner>/<repo> -f also_fix=deprecated
@@ -124,7 +125,7 @@ Run them in the factory checkout, with its venv active. `upload` checks the logi
 These parts are deliberately thin:
 
 1. **Verifier report layout:** `build/reports/pluginVerifier/<ide>/plugins/<id>/<version>/<category>.txt`, checked against verifier-cli 1.411. A new category goes into `REPORT_KINDS`.
-2. **Which IDEs `verifyPlugin` checks:** the target build (or a newer one of its version) must be in `pluginVerification { ides { ... } }`, or the run escalates as unverified. For EAP builds, add an explicit `ide(...)` or pass `--verify-cmd`.
+2. **Which IDEs `verifyPlugin` checks:** the target build (or a newer one of its version) must be in `pluginVerification { ides { ... } }`, or the run escalates as unverified; when it resolves no IDE at all, the run stops with `status=setup_error`. Include the since-build's branch too, so problems on the oldest supported IDE show up. IntelliJ Platform Gradle Plugin 2.4.0, which has no unified IDEA type, verifies 2026.3 as `IntellijIdeaUltimate`. A fixed version pin falls behind new builds; for EAP builds, add an explicit `ide(...)` or pass `--verify-cmd`.
 3. **Product code:** default `IIU`; e.g. `CL` for CLion.
 4. **gradle.properties keys:** IntelliJ Platform Plugin Template names (`pluginSinceBuild`, `pluginUntilBuild`, `platformVersion`). An empty `pluginUntilBuild` is open-ended and left alone.
 5. **Agent CLI flags:** override the coder with `FACTORY_AGENT_CMD`; the reviewers' flags are in `reviewer_command` (codex-cli 0.166) and `claude_reviewer_command` (claude 2.1.329).

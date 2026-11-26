@@ -287,6 +287,40 @@ def test_verify_stops_when_gradle_did_not_start(repo, monkeypatch, output, rc, o
         assert [p["kind"] for p in nodes.verify(custom_state)["problems"]] == ["build"]
 
 
+@pytest.mark.parametrize("edited, custom, setup", [
+    (None, False, True),
+    ("Fix.kt", False, True),                # e.g. a compile fix, after which verifyPlugin first runs
+    ("gradle.properties", False, True),     # the factory's own bump
+    ("build.gradle.kts", False, False),     # the agent may have broken the block: its problem to fix
+    ("buildSrc/Ides.kt", False, False),
+    ("gradle/libs.versions.toml", False, False),
+    (None, True, False),                    # a custom command may print it from a step that isn't the verdict
+])
+def test_verify_resolving_no_verifier_ide_is_a_setup_error_unless_build_scripts_changed(
+        repo, monkeypatch, edited, custom, setup):
+    checkout, _ = repo
+    state = _state(checkout)
+    state.update(nodes.prepare_worktree(state))
+    wt = Path(state["worktree"])
+    if edited:
+        (wt / edited).parent.mkdir(parents=True, exist_ok=True)
+        (wt / edited).write_text("changed\n")
+        git(wt, "add", "-A")
+        git(wt, "commit", "-q", "-m", "agent fix")
+    output = ("> Task :verifyPlugin FAILED\nFAILURE: Build failed with an exception.\n* What went wrong:\n"
+              "Execution failed for task ':verifyPlugin'.\n"
+              "> No IDE resolved for verification with the IntelliJ Plugin Verifier.\nBUILD FAILED in 4m")
+    cmd = [sys.executable, "-c", f"import sys; print({output!r}); sys.exit(1)"]
+    monkeypatch.setattr(nodes, "verify_command", lambda wt: cmd)
+    if custom:
+        state["verify_cmd"] = cmd
+    if setup:
+        with pytest.raises(SetupError, match="pluginVerification"):
+            nodes.verify(state)
+    else:
+        assert [p["kind"] for p in nodes.verify(state)["problems"]] == ["build"]
+
+
 def test_build_failure_excerpt():
     out = "\n".join(["> Task :test", "LinkerTest > windowsPath() FAILED",
                      "    AssertionError at LinkerTest.kt:42", "noise"] + ["x"] * 50 +

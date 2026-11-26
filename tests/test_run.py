@@ -50,6 +50,29 @@ def test_detect_retries_a_transient_failure(monkeypatch):
     assert run.detect({}, wait=0) is True and len(calls) == 2
 
 
+@pytest.mark.parametrize("problems, build_ok, status, rc", [
+    ([], True, "verified", 0),
+    ([{"kind": "deprecated", "text": "d", "source": "s"}], True, "verified", 0),
+    ([], False, "verify_problems", 1),
+    ([{"kind": "build", "text": "b", "source": "gradle"}], False, "verify_problems", 1),
+    # the verifier exits 0 and still writes a blocking report
+    ([{"kind": "compatibility", "text": "c", "source": "s"}], True, "verify_problems", 1),
+    ([{"kind": "unverified", "text": "u", "source": "verifier"}], True, "verify_problems", 1),
+])
+def test_verify_only_fails_on_blocking_problems(monkeypatch, tmp_path, capsys, problems, build_ok, status, rc):
+    class Graph:  # paused at the verify-only breakpoint
+        def stream(self, inp, config, stream_mode):
+            return iter([{"verify": {"history": []}}])
+
+        def get_state(self, config):
+            return type("Snap", (), {"next": ("fix",), "values": {"problems": problems, "build_ok": build_ok}})()
+
+    monkeypatch.setattr(run, "build_graph", lambda: type("B", (), {"compile": lambda self, **kw: Graph()})())
+    monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", *ARGS, "--verify-only"])
+    assert run.main() == rc
+    assert f"status={status} " in capsys.readouterr().out
+
+
 def test_detect_doesnt_retry_a_setup_error(monkeypatch):
     calls = []
     monkeypatch.setattr(run, "detect_target", lambda inp: calls.append(1) or (_ for _ in ()).throw(SetupError("no gh")))

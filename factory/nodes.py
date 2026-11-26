@@ -18,8 +18,8 @@ from .codex_pr_review import (REVIEW_REQUEST, codex_activity, codex_findings, ha
                               review_state)
 from .jetbrains import latest_release
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
-from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, SetupError, bump_gradle_properties, branch_of, build_tuple,
-                       commit_all, commits_ahead, get_prop, goal_texts, has_blocking, head_sha, open_prs,
+from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, SetupError, build_scripts_changed,
+                       bump_gradle_properties, branch_of, build_tuple, commit_all, commits_ahead, get_prop, goal_texts, has_blocking, head_sha, open_prs,
                        parse_pr_url, parse_verifier_reports, pr_exists, remote_ref_exists, sh, sh_stdout,
                        tail, target_verified, untrusted_env, verified_builds, verified_ides)
 
@@ -169,6 +169,14 @@ def verify(state):
     if rc != 0 and (m := MACHINE_FAILURE.search(out)):
         raise SetupError(f"The build machine failed, not the plugin ({m.group(0)}). Fix it and "
                          f"start a new run:\n{build_failure_excerpt(out)}")
+    # Not per attempt: Gradle stops at the first failed task, so this shows up only once compile and
+    # tests pass, often after a fix. A block the agent may have broken goes back to it as a build
+    # problem. A custom command may print the phrase from a step that isn't the verdict.
+    if (rc != 0 and not state.get("verify_cmd") and NO_VERIFIER_IDE.search(out)
+            and not build_scripts_changed(wt, f"origin/{_base(state)}")):
+        raise SetupError("verifyPlugin has no IDE to check. Add or fix the pluginVerification { ides { ... } } "
+                         "block so it covers the target build and the since-build's branch (docs/operations.md, "
+                         f"\"Verify against your setup\"), then start a new run:\n{build_failure_excerpt(out)}")
     goal_kinds = frozenset(state.get("also_fix", []))
     problems = parse_verifier_reports(reports, uncapped=goal_kinds)
     if rc != 0 and not has_blocking(problems):

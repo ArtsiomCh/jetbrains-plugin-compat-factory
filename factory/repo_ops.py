@@ -57,6 +57,9 @@ class SetupError(RuntimeError):
 GRADLE_RAN = re.compile(r"^(> Task |FAILURE: |BUILD (FAILED|SUCCESSFUL))", re.M)
 # Failures of the machine, not the plugin, even though Gradle ran: the agent can't fix them.
 MACHINE_FAILURE = re.compile(r"No space left on device")
+# IPGP 2.x verifyPlugin when pluginVerification ides resolve nothing (ga_helper, 2026-11-26): build
+# setup the maintainer owns, so it mustn't reach the fixer as a 'build' problem.
+NO_VERIFIER_IDE = re.compile(r"No IDE resolved for verification with the IntelliJ Plugin Verifier")
 
 # ---------------------------------------------------------------- processes
 
@@ -299,6 +302,15 @@ def head_sha(worktree: str | Path, short: bool = False) -> str:
 
 def commits_ahead(worktree: str | Path, base_ref: str) -> int:
     return int(sh_stdout(["git", "rev-list", "--count", f"{base_ref}..HEAD"], cwd=worktree).split()[0])
+
+
+# gradle.properties is left out: bump_versions edits it, and it holds no verifier IDEs.
+_BUILD_SCRIPT = re.compile(r"(^|/)[^/]*\.gradle(\.kts)?$|(^|/)buildSrc/|^gradle/")
+
+
+def build_scripts_changed(worktree: str | Path, base_ref: str) -> bool:
+    names = sh_stdout(["git", "diff", "--name-only", base_ref], cwd=worktree).splitlines()
+    return any(_BUILD_SCRIPT.search(n) for n in names)
 
 
 def remote_ref_exists(remote: str, ref: str, cwd: str | Path | None) -> bool:

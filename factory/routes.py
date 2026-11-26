@@ -42,8 +42,8 @@ def after_verify(state) -> str:
         if state.get("also_fix"):
             return _after_clean_cleanup_verify(state)
         return "review" if state.get("has_changes", True) else "no_changes"
-    # The verifier config doesn't cover the target: the agent can't fix that (guards keep it out of
-    # verifier settings), so don't spend fix attempts on it.
+    # The verifier config doesn't cover the target: that's the maintainer's setup, not the agent's to
+    # change, so don't spend fix attempts on it.
     unverified = any(p["kind"] == "unverified" for p in problems)
     if not unverified and _attempts_left(state):
         return "fix"
