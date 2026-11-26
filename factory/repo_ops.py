@@ -307,8 +307,8 @@ def commit_all(worktree: str | Path, message: str) -> bool:
     return True
 
 
-def head_sha(worktree: str | Path, short: bool = False) -> str:
-    return sh_stdout(["git", "rev-parse", *(["--short"] if short else []), "HEAD"], cwd=worktree).strip()
+def head_sha(worktree: str | Path) -> str:
+    return sh_stdout(["git", "rev-parse", "HEAD"], cwd=worktree).strip()
 
 
 def commits_ahead(worktree: str | Path, base_ref: str) -> int:

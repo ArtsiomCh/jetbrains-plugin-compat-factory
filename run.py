@@ -3,7 +3,7 @@
 
   python run.py start  --repo ../terminalinker --base master   # detect latest IDE, run, ask at the gate
   python run.py start  --repo ../terminalinker --base master --target-build 253.28294.334 --target-version 2025.3
-  python run.py start  --repo . --auto-gate --codex-review-wait 20   # CI: no prompt; then handle Codex's PR review
+  python run.py start  --repo . --auto-gate   # CI: no prompt; merging the PR is the gate
   python run.py start  --repo ../terminalinker --base master --no-wait   # pause at the gate and exit
   python run.py start  --repo ../terminalinker --base master --also-fix deprecated   # manual cleanup run
   python run.py resume --thread <id> --action approve|revise|reject [--note "..."]
@@ -42,7 +42,7 @@ def also_fix_arg(spec: str) -> list[str]:
 
 def thread_exists(saver, config) -> bool:
     """A start on a used thread would merge into its old values: input fields left out (also_fix,
-    the goal counts, phase) keep their previous values, so a plain start could run as a cleanup."""
+    the goal counts) keep their previous values, so a plain start could run as a cleanup."""
     return saver.get_tuple(config) is not None
 
 
@@ -142,8 +142,6 @@ def main() -> int:
     s.add_argument("--platform-version")
     s.add_argument("--max-fix-attempts", type=int, default=3)
     s.add_argument("--auto-gate", action="store_true")
-    s.add_argument("--codex-review-wait", type=int, default=0,
-                   help="minutes to wait for Codex's GitHub review of the PR, then address it; 0 = skip")
     s.add_argument("--verify-cmd",
                    help="replaces `gradlew --no-daemon --console=plain buildPlugin test verifyPlugin`; "
                         "runs in the worktree, and a relative program path is resolved there")
@@ -170,8 +168,7 @@ def main() -> int:
 
         if args.cmd == "start":
             inp = {**target_input(args), "max_fix_attempts": args.max_fix_attempts,
-                   "auto_gate": args.auto_gate, "codex_review_wait": args.codex_review_wait,
-                   "history": []}
+                   "auto_gate": args.auto_gate, "history": []}
             if args.platform_version:
                 inp["platform_version"] = args.platform_version
             if args.verify_cmd:

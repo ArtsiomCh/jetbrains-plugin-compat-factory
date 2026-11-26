@@ -65,8 +65,7 @@ The PR 1 replay took 47 min (3 attempts, 3 Codex reviews) of the maintainer's Cl
    - `CODEX_AUTH_JSON`: CI's own Codex login ([below](#log-codex-in-for-ci)).
    - `CODEX_SECRET_WRITER_TOKEN`: a fine-grained PAT with only Environments read/write on the plugin repo. The workflow writes the refreshed Codex login back with it; before that, it writes a `CODEX_SAVE_PROBE` secret to check the PAT still works.
    - Personal accounts have no account-wide Actions secrets, so each repo needs its own copies. Delete any repository secrets with these names after the move.
-4. In Codex settings for the repo: Code review on, Automatic review on, trigger "On PR open".
-5. First run in verify-only mode, then a full run:
+4. First run in verify-only mode, then a full run:
    ```bash
    gh workflow run compat-factory.yml -R <owner>/<repo> -f verify_only=true
    gh workflow run compat-factory.yml -R <owner>/<repo>
@@ -74,7 +73,7 @@ The PR 1 replay took 47 min (3 attempts, 3 Codex reviews) of the maintainer's Cl
    ```
    A verify-only run exits 1 (`status=verify_problems`) on a failed build, a blocking verifier problem or no report for the target. A clean full run ends with `status=already_compatible` and pushes tag `compat-checked/<build>`.
    Once per plugin, also run `./gradlew verifyPluginProjectConfiguration`: it warns about setup the factory doesn't check, such as a since-build below the platform the plugin compiles against.
-6. Optional: remove deprecated (or other) API usages with a manual cleanup run. It needs no new IDE build, opens a PR from `compat-cleanup/<build>`, and exits 1 (`goal_not_met`) if the agent removed nothing:
+5. Optional: remove deprecated (or other) API usages with a manual cleanup run. It needs no new IDE build, opens a PR from `compat-cleanup/<build>`, and exits 1 (`goal_not_met`) if the agent removed nothing:
    ```bash
    gh workflow run compat-factory.yml -R <owner>/<repo> -f also_fix=deprecated
    ```
@@ -116,7 +115,7 @@ Run them in the factory checkout, with its venv active. `upload` checks the logi
 
 ## Deploy options
 
-- **GitHub Actions** (in use). A `run.py detect` step decides first whether there is a build to check, and the factory run checks the build it found; freeing disk, Java and the factory run only then, so a day with nothing new takes ~30 s instead of ~2 min. The Claude login check still runs daily, so a blank secret shows up the next day. `--auto-gate`: no interactive pause, the PR is opened ready for review, and merging it is the human gate (escalations are drafts). The fixer is `claude:opus:high` and the reviewer `codex:gpt-6.2-astra:high`, on CI's own Codex login, which a separate `codex-login` job restores daily, refreshes when due and saves back before the factory job starts ([decisions](decisions.md#log)). Then it waits up to 20 minutes for Codex's automatic GitHub review and addresses it. Pushes and PRs use the PAT, because events made with `GITHUB_TOKEN` don't trigger other workflows.
+- **GitHub Actions** (in use). A `run.py detect` step decides first whether there is a build to check, and the factory run checks the build it found; freeing disk, Java and the factory run only then, so a day with nothing new takes ~30 s instead of ~2 min. The Claude login check still runs daily, so a blank secret shows up the next day. `--auto-gate`: no interactive pause, the PR is opened ready for review, and merging it is the human gate (escalations are drafts). The fixer is `claude:opus:high` and the reviewer `codex:gpt-6.2-astra:high`, on CI's own Codex login, which a separate `codex-login` job restores daily, refreshes when due and saves back before the factory job starts ([decisions](decisions.md#log)). Pushes and PRs use the PAT, because events made with `GITHUB_TOKEN` don't trigger other workflows.
 - **LangSmith Deployment.** `langgraph deploy`; start runs with `repo_url` instead of `repo_path`, and resume the interrupt in Studio or through `langgraph-sdk`. The image needs a JDK, `gh` and the agent CLIs (`dockerfile_lines` in `langgraph.json`), logged in; Gradle builds are heavy for a shared runtime.
 - **AWS Bedrock AgentCore Runtime.** Each session gets its own isolated environment. Wrap `graph` in a `BedrockAgentCoreApp` entrypoint and pass a Postgres or DynamoDB checkpointer for the gate.
 

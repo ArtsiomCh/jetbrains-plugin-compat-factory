@@ -87,11 +87,9 @@ def test_a_blank_leftover_reason_is_none(tmp_path):
     assert agents.read_leftovers(f, ["use A"]) == {"use A": ""}
 
 
-def test_blocking_problems_and_codex_phase_keep_their_routes():
+def test_blocking_problems_keep_their_route():
     broken = {**CLEAN, "build_ok": False, "problems": [{"kind": "build", "text": "x"}], "attempts": 0}
     assert routes.after_verify(broken) == "fix"
-    codex = {**CLEAN, "goal_baseline": 2, "goal_count": 2, "phase": "codex_review", "attempts": 0}
-    assert routes.after_verify(codex) == "review"  # leftovers aren't fixed in the Codex phase
 
 
 def test_goal_progress_counts_clean_verifies_only():
@@ -205,7 +203,7 @@ def test_partial_progress_opens_a_pr_and_stops_when_stalled(cleanup_run):
     leftovers = [{"usage": 1, "reason": "No replacement in 253."}]
     state, calls, pushed, _ = cleanup_run("use A\nuse B\n", agent_removing(["use A"], leftovers=leftovers))
     assert calls == ["verify", "fix", "verify", "fix", "verify", "review"]  # attempt 2 removed nothing
-    assert state["status"] == "pr_opened" and state["goal_at_pr"] == ["use B"]
+    assert state["status"] == "pr_opened"
     assert Path(state["worktree"]).name == "plugin-cleanup-263.1"  # compat runs keep plugin-263.1
     title, body = pushed[0]
     assert title == "Remove deprecated API usages (verified on 2026.3)"
@@ -236,7 +234,7 @@ def test_nothing_to_fix_skips_the_agent(cleanup_run):
     assert not pushed and not git(remote, "tag")
 
 
-# ---------------------------------------------------------------- agent files and the Codex phase
+# ---------------------------------------------------------------- agent files and prompts
 
 def test_read_leftovers(tmp_path):
     f = tmp_path / LEFTOVERS_FILE
@@ -258,11 +256,10 @@ def test_fix_prompt_numbers_goal_usages_once():
 
 @pytest.mark.parametrize("extra, asks", [
     ({}, True),
-    ({"phase": "codex_review"}, False),  # only confirmed Codex comments are fixed there
     ({"problems_extra": [{"kind": "compatibility", "text": "gone API", "source": "s"}]}, False),
     ({"also_fix": []}, False),
 ])
-def test_cleanup_is_asked_only_on_a_clean_build_outside_the_codex_phase(extra, asks):
+def test_cleanup_is_asked_only_on_a_clean_build(extra, asks):
     state = {"also_fix": ["deprecated"], "problems": [{"kind": "deprecated", "text": "use A", "source": "s"}]}
     state["problems"] += extra.pop("problems_extra", [])
     state.update(extra)
@@ -309,11 +306,3 @@ def test_start_refuses_a_used_thread(tmp_path):
         used, new = ({"configurable": {"thread_id": t}} for t in ("used", "new"))
         g.compile(checkpointer=saver).invoke({"x": 1}, used)
         assert thread_exists(saver, used) and not thread_exists(saver, new)
-
-
-def test_codex_fix_adding_a_goal_usage_is_rejected():
-    state = {"also_fix": ["deprecated"], "goal_at_pr": ["use B"],
-             "problems": [{"kind": "deprecated", "text": "use C", "source": "s"}]}  # same count, new usage
-    assert nodes.new_goal_usages(state) == {"use C"}
-    assert nodes.new_goal_usages({**state, "problems": []}) == set()
-    assert nodes.new_goal_usages({"problems": state["problems"]}) == set()  # not a cleanup run

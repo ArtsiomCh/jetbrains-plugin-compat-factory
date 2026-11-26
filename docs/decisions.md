@@ -7,10 +7,9 @@
 | Deterministic work stays deterministic | Version bump, verifier parsing and guards are plain Python (`repo_ops.py`), with no LLM involved |
 | Agents are wrapped, not rebuilt | `fix` shells out to Claude Code (`claude -p`) or Codex (`codex exec`) in an isolated git worktree |
 | Subscriptions, not API keys | Both the coder and the reviewer are CLIs (`claude`, `codex`) running on their own login |
-| The generator doesn't grade itself | `review` runs a fresh read-only session (`codex exec`, or `claude -p` with only Read/Glob/Grep) with a JSON output schema, plus hard guards the agent can't argue with: no since-build change anywhere, no `failureLevel` change, no `.github/` or agent-config (`CLAUDE.md`, `AGENTS.md`, `AGENTS.override.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`) edits, no deleted, moved-out, disabled or removed tests. The guards are line heuristics over the diff (`guard_checks`): they catch the obvious cases and the reviewer covers the rest. CI codes with Claude and reviews with Codex; Codex's GitHub PR review checks again after the PR opens |
+| The generator doesn't grade itself | `review` runs a fresh read-only session (`codex exec`, or `claude -p` with only Read/Glob/Grep) with a JSON output schema, plus hard guards the agent can't argue with: no since-build change anywhere, no `failureLevel` change, no `.github/` or agent-config (`CLAUDE.md`, `AGENTS.md`, `AGENTS.override.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`) edits, no deleted, moved-out, disabled or removed tests. The guards are line heuristics over the diff (`guard_checks`): they catch the obvious cases and the reviewer covers the rest. CI codes with Claude and reviews with Codex |
 | Fixes follow the platform's intent, not the verifier | Plugin Verifier only finds the problems. Both agents get the IntelliJ sources of the oldest supported build and the target ([platform_sources.py](../factory/platform_sources.py)). The coder traces each call site's thread and lock and writes its reasoning into the commit message. The reviewer sees the original notices and those messages, and rejects the deprecated behaviour renamed, unless the reason given covers that call site |
-| Second opinion is checked, not obeyed | Each Codex PR comment is judged by the agent against the code; only confirmed issues are fixed, the fixes must pass verify and review again or they are dropped, and every comment gets a reply saying which |
-| Bounded loops | `max_fix_attempts` (default 3) for both build failures and review concerns, then escalate as a draft PR. One Codex review round per PR |
+| Bounded loops | `max_fix_attempts` (default 3) for both build failures and review concerns, then escalate as a draft PR |
 | Human in the loop | Locally, `human_gate` calls `interrupt()`; the run is checkpointed and can be resumed hours later. In CI (`--auto-gate`) merging the PR is the gate |
 | Every new build is checked | Targets are exact builds (`compat/263.7307.200`), not IDE versions. A build is skipped if tag `compat-checked/<build>` exists, or a PR from its branch exists in any state, so a daily cron is safe after a merge deletes the branch. While any compat PR for the same IDE version is open, newer builds wait |
 | Verification must cover the target | A clean verify counts only if the verifier wrote a report for the target build or a newer one of the same version. Otherwise the run escalates instead of shipping or tagging an unchecked build. The factory names the target to Gradle (`compatFactoryTargetIde`), so a plugin's verifier block can check exactly that build |
@@ -19,6 +18,11 @@
 | Auditable | Every node appends to `history`, which goes into the PR body and the run log |
 
 ## Log
+
+**2026-11-26: No Codex GitHub review of the factory's PR.**
+Removed `--codex-review-wait` and the steps that waited for Codex's automatic PR review, judged its comments, fixed and replied (`codex_pr_review.py`, `wait_codex_review`, `address_codex_review`, `reply_codex_review`).
+Why: it was added on 2026-11-20 as the second vendor while Codex couldn't run in CI; since 2026-11-24 the Codex reviewer before the PR is that check, with the platform sources and verifier evidence the GitHub review doesn't get. It missed PR 1's problem (2026-11-22 entry), its findings path never ran on a real PR, and each PR cost up to 20 billed runner minutes of waiting plus Codex quota.
+Cost: the in-process reviewer sees only the first 60,000 characters of the diff (`MAX_DIFF_CHARS`), so a larger PR has no full-diff review before the maintainer's. A plugin repo may still turn on Codex's automatic review in Codex settings; its comments are then for the maintainer, and the factory ignores them.
 
 **2026-11-25: Keep a deprecated call whose replacement is missing on the oldest supported build, with a reason.**
 Why: in the CI replay of TerminaLinker PR 1 (item W) the coder kept the deprecated `runReadAction` helper in `SmartLineHyperlinkInfo.documentOf`, where the merged code has `Application.runReadAction(Computable)`. On 263 both are the same blocking read: the helper is `runReadActionBlocking(runnable)` (actions.kt:27). The deprecated call keeps Plugin Verifier pointing at the successor its notice names (`runReadActionBlocking`, missing on 253), so a cleanup run after the since-build passes 253 can make the real fix. The sibling silences that, and 263's Javadoc says to avoid it in plugin code (Application.java:134). Neither is scheduled for removal on 263. The coder leaves the usage with a reason (`LEFTOVERS_FILE`, shown in the PR body), and the review rule against same-behaviour siblings stays without exceptions.
@@ -79,7 +83,6 @@ How it differs from a compat run:
 - **Blocked builds:** while compatibility problems block the build, the fixer isn't asked to remove usages. Otherwise removals made together with a compatibility fix would come before the baseline: undercounted, or the run would end `nothing_to_fix` and drop the compatibility fix.
 - **Concurrency:** the workflow runs one factory job per repo at a time, and the push re-checks for an open cleanup PR at another commit, so two cleanup runs can't overwrite each other's PR.
 - **No PR:** `nothing_to_fix` (exit 0) or `goal_not_met` (exit 1). Neither pushes anything.
-- **Codex fixes:** in the Codex phase they may not add a goal usage, compared by text, not count.
 
 Rejected: an ordered level like "deprecations and up", because the verifier kinds have no severity order. Also rejected: reusing `compat/<build>`, because a closed cleanup PR would mark the build rejected for daily runs.
 
@@ -91,7 +94,7 @@ Rejected: copying `auth.json` into a secret (tried first, see above); a Codex AP
 The maintainer's choice. Same vendor writes and grades, so the reviewer starts fresh, read-only, in `--safe-mode`, and Codex's PR review adds the second vendor.
 
 **2026-11-20: CI opens normal PRs, not drafts.**
-Why: Codex's automatic review is triggered when a PR is opened for review. Escalations stay drafts.
+Why: Codex's automatic review is triggered when a PR is opened for review. Escalations stay drafts. That review is gone since 2026-11-26; the PRs stay ready for review because merging is the gate.
 
 **2026-11-20: Check every new build, recorded per build.**
 Why: the maintainer wants each new version checked; bugfix and EAP builds can break APIs. A clean check is marked with a tag, not a branch, so the branch list stays clean (one tag per checked build, ~10 a year on the release channel). A newer build of the same IDE version waits while that version's compat PR is open, rather than opening a second PR.
@@ -104,7 +107,7 @@ Why: as `.github/workflows/` in this repo it ran here on schedule and failed (no
 
 ## Open items (2026-11-20)
 
-- **Tested on a real PR (2026-11-22, TerminaLinker PR 1, an `also_fix=deprecated` run):** fixer, reviewer and `open_pr`; Codex's login is `chatgpt-codex-connector[bot]`. The merged PR carries a human fix on top (c2aa83e), so the factory's own result wasn't what shipped; see the 2026-11-22 intent entry and item W. Untested: a Codex review with findings (inferred: inline comments in a PR review, `has_any_findings` true) and the address/reply loop; the 2026-11-25 CI replay ended as a draft escalation, so no PR review ran.
+- **Tested on a real PR (2026-11-22, TerminaLinker PR 1, an `also_fix=deprecated` run):** fixer, reviewer and `open_pr`. The merged PR carries a human fix on top (c2aa83e), so the factory's own result wasn't what shipped; see the 2026-11-22 intent entry and item W.
 - **X (2026-11-25):** verify runs the plugin's tests only against the build it compiles with. A test valid on 253 broke on 263 (`TestOnlyThreading`'s helper, item W's CI replay), and only the reviewer noticed. Possible step: a second test run with `platformVersion` set to the target.
 - **Y (2026-11-25):** `codex-login`'s probe, refresh and save haven't run on CI yet; the first is due around 2026-12-02 on terminalinker. Check that run's `codex-login` log: the probe write, "Codex login refreshed", and the save (stored as one line of JSON from then on). If it failed, [log Codex in again](operations.md#log-codex-in-for-ci).
 - **Z (2026-11-25):** `max_fix_attempts` stays 3 until a real run with the 2026-11-25 routing fix (explained leftovers go to review). If runs still escalate for lack of attempts, try 4 through `--max-fix-attempts` in the workflow.

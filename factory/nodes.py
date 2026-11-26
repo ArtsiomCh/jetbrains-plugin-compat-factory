@@ -5,17 +5,13 @@ import itertools
 import os
 import re
 import shutil
-import time
 from pathlib import Path
 
 from langgraph.types import interrupt
 
-from .agents import (LEFTOVERS_FILE, VERDICTS_FILE, asks_for_cleanup, build_codex_review_prompt,
-                     build_fix_prompt, commit_message, goal_usages, new_commit_msg_file,
-                     read_leftovers, review_diff, run_coding_agent, summarize_agent_output)
-from .codex_pr_review import (REVIEW_REQUEST, codex_activity, codex_findings, has_any_activity,
-                              post_reply, pr_number, read_verdicts, reply_text, review_outcome,
-                              review_state)
+from .agents import (LEFTOVERS_FILE, asks_for_cleanup, build_fix_prompt, commit_message, goal_usages,
+                     new_commit_msg_file, read_leftovers, review_diff, run_coding_agent,
+                     summarize_agent_output)
 from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
 from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, SetupError, build_scripts_changed,
@@ -224,7 +220,7 @@ def verify(state):
     start = state.get("start_problems")
     if start is None:
         update["start_problems"] = problems
-    elif (state.get("phase") != "codex_review" and all(p["kind"] == "build" for p in start)
+    elif (all(p["kind"] == "build" for p in start)
           and (notices := [p for p in problems if p["kind"] != "build"])):
         update["start_problems"] = start + notices
     if goal_kinds and rc == 0 and not has_blocking(problems):
@@ -322,14 +318,10 @@ def fix(state):
     # Before commit_all, and only when the prompt asked for the file: a plugin could track one.
     reasons = (read_leftovers(Path(state["worktree"]) / LEFTOVERS_FILE, goal_usages(state))
                if asks_for_cleanup(state) else {})
-    if state.get("phase") == "codex_review":  # attempts restarted at 0 there; don't reuse the numbers
-        fallback = f"Fix the Codex review changes (agent attempt {attempt})"
-        trailer = f"Factory-Step: Codex review fix, attempt {attempt}"
-    else:
-        what = (f"Remove {', '.join(state['also_fix'])} API usages" if state.get("also_fix")
-                else f"Fix compatibility with {state['target_version']}")
-        fallback, trailer = f"{what} (agent attempt {attempt})", f"Factory-Attempt: {attempt}"
-    message = commit_message(Path(state["worktree"]) / msg_file, fallback, trailer)
+    what = (f"Remove {', '.join(state['also_fix'])} API usages" if state.get("also_fix")
+            else f"Fix compatibility with {state['target_version']}")
+    message = commit_message(Path(state["worktree"]) / msg_file, f"{what} (agent attempt {attempt})",
+                             f"Factory-Attempt: {attempt}")
     changed = commit_all(state["worktree"], message)
     outcome = f"committed: {message.splitlines()[0]}" if changed else "no changes"
     history = [*sources.get("history", []), f"Agent attempt {attempt}: exit {rc}, {outcome}"]
@@ -440,13 +432,9 @@ def open_pr(state):
                   f"({state['target_build']}). Started manually with --also-fix.")
     else:
         title, header = f"Compatibility with {v}", f"Widens compatibility to {v} ({state['target_build']})."
-    # Not a draft even under auto_gate: Codex's automatic review runs when a PR is opened for review,
-    # and merging is the maintainer's gate.
+    # Not a draft even under auto_gate: merging is the maintainer's gate.
     url = _push_and_pr(state, title, _pr_body(state, header), draft=False)
-    update = {"pr_url": url, "status": "pr_opened", "history": [f"PR opened: {url}"]}
-    if kinds:
-        update["goal_at_pr"] = sorted(goal_texts(state.get("problems", []), kinds))
-    return update
+    return {"pr_url": url, "status": "pr_opened", "history": [f"PR opened: {url}"]}
 
 
 def escalate(state):
@@ -459,130 +447,6 @@ def escalate(state):
              else f"[needs human] Compatibility with {v}")
     url = _push_and_pr(state, title, _pr_body(state, header), draft=True)
     return {"pr_url": url, "status": "escalated", "history": [f"Escalated as draft PR: {url}"]}
-
-
-# ---------------------------------------------------------------- 9. Codex review on the PR
-
-CODEX_POLL_SECONDS = 60
-# Codex's automatic review didn't start on a PR the factory opened (TerminaLinker PR 1,
-# 2026-11-22), though a "@codex review" comment did within seconds. Wait this long for the
-# automatic one first, so a working trigger doesn't get a second, duplicate review.
-CODEX_REQUEST_AFTER_SECONDS = 180
-
-
-def wait_codex_review(state):
-    minutes = state.get("codex_review_wait", 0)
-    pr, wt = pr_number(state["pr_url"]), state["worktree"]
-    head = head_sha(wt)  # open_pr pushed it; the review must be of this commit
-    start = time.monotonic()
-    deadline = start + minutes * 60
-    # A quarter of a short wait, so the requested review still has time to finish.
-    request_after = min(CODEX_REQUEST_AFTER_SECONDS, minutes * 60 / 4)
-    last_error, requested_here, activity = "", False, None
-    while True:
-        try:  # a GitHub hiccup must not end the wait: the PR is open and won't be revisited
-            activity = codex_activity(pr, wt)
-            finished, inline, note = review_outcome(activity, head)
-            if finished:
-                break
-            # `requested` also covers a request from an earlier attempt of this node (retry, resume).
-            if (not requested_here and not activity["requested"] and not has_any_activity(activity)
-                    and time.monotonic() - start >= request_after):
-                sh_stdout(["gh", "pr", "comment", str(pr), "--body", REVIEW_REQUEST], cwd=wt, timeout=300)
-                requested_here = True
-        except RuntimeError as e:
-            last_error = str(e).splitlines()[0]
-        if time.monotonic() >= deadline:
-            seen = review_state(activity["comments"], head) if activity else None
-            why = (f"; review state {seen}" if seen is not None else
-                   "; check Code review is on for the repo")
-            why += f"; last GitHub error: {last_error}" if last_error else ""
-            return {"codex_findings": [], "history": [f"No finished Codex review within {minutes} min{why}"]}
-        time.sleep(CODEX_POLL_SECONDS)
-    findings = codex_findings(inline)
-    asked = f" (after the factory posted {REVIEW_REQUEST})" if requested_here else ""
-    history = [f"Codex review: {len(findings)} inline comment(s){asked}"] + ([note] if note else [])
-    return {"codex_findings": findings, "history": history}
-
-
-def address_codex_review(state):
-    wt, findings = state["worktree"], state["codex_findings"]
-    # The pushed PR head, not local HEAD: on a re-run after the agent committed, HEAD would already
-    # hold the unverified fix.
-    pr_head = sh_stdout(["git", "rev-parse", f"origin/{state['branch']}"], cwd=wt).strip()
-    msg_file = new_commit_msg_file()
-    sources = platform_sources(state)  # this phase may run on a resumed checkpoint, hours later
-    state = {**state, **sources}
-    rc, out = run_coding_agent(wt, build_codex_review_prompt(state, findings, msg_file),
-                               read_dirs=list((state.get("platform_sources") or {}).values()),
-                               target_ide=target_ide(state))
-    verdicts = read_verdicts(Path(wt) / VERDICTS_FILE, {f["id"] for f in findings})  # before commit_all
-    message = commit_message(Path(wt) / msg_file, "Address Codex review comments", "Factory-Step: Codex review")
-    committed = commit_all(wt, message)
-    changed = head_sha(wt) != pr_head  # also counts commits the agent made itself
-    fixed = sum(v["verdict"] == "fixed" for v in verdicts)
-    outcome = (f"committed: {message.splitlines()[0]}" if committed else
-               "changes committed" if changed else "no changes")
-    history = [*sources.get("history", []),
-               f"Codex comments: agent exit {rc}, {fixed}/{len(findings)} judged real, {outcome}"]
-    if changed and not fixed:
-        # This phase only fixes confirmed comments; edits without one don't ride along.
-        sh(["git", "reset", "--hard", pr_head], cwd=wt, check=True)
-        changed = False
-        history.append("Dropped the agent's edits: no comment was judged real")
-    if out.strip():
-        history.append(summarize_agent_output(out))
-    # attempts restarts: the fix loop after this verify gets its own budget.
-    return {"phase": "codex_review", "pr_head": pr_head, "attempts": 0,
-            "codex_verdicts": verdicts, "codex_changed": changed, "history": history,
-            **{k: v for k, v in sources.items() if k != "history"}}
-
-
-def reply_codex_review(state):
-    """Push the Codex fixes only if they passed verify and review; otherwise drop them. Then answer
-    every Codex comment in its thread."""
-    wt, pr = state["worktree"], pr_number(state["pr_url"])
-    changed = bool(state.get("codex_changed"))
-    checks_ok = (changed and state.get("build_ok") and not has_blocking(state.get("problems", []))
-                 and (state.get("review") or {}).get("verdict") == "approve")
-    added = new_goal_usages(state) if checks_ok else set()
-    sha, dropped = None, None
-    if added:
-        # Own reason: compared by text, so a rename that changes an unchanged usage's location
-        # text also lands here, and "didn't pass the build" would mislead.
-        dropped = (f"with it Plugin Verifier reports {len(added)} {', '.join(state['also_fix'])} "
-                   "usage(s) the PR didn't have")
-    elif checks_ok:
-        try:
-            # Plain push: if someone pushed to the PR meanwhile, the fix was built on a stale head.
-            sh(["git", "push", "origin", state["branch"]], cwd=wt, check=True)
-            sha = head_sha(wt, short=True)
-        except RuntimeError:
-            dropped = "the PR branch changed while the fix was being made"
-    elif changed:
-        dropped = "the fix didn't pass the build, Plugin Verifier or review checks"
-    if dropped:
-        sh(["git", "reset", "--hard", state["pr_head"]], cwd=wt, check=True)
-
-    verdicts = {v["id"]: v for v in state.get("codex_verdicts", [])}
-    failed = 0
-    for f in state.get("codex_findings", []):
-        try:  # one failed reply must not stop the others
-            post_reply(pr, f["id"], reply_text(verdicts.get(f["id"]), sha, dropped), wt)
-        except RuntimeError:
-            failed += 1
-    outcome = f"pushed {sha}" if sha else (f"fixes dropped ({dropped})" if dropped else "no code changes")
-    replied = len(state.get("codex_findings", [])) - failed
-    return {"history": [f"Codex review handled: {outcome}, replied to {replied} comment(s)"
-                        + (f", {failed} replies failed" if failed else "")]}
-
-
-def new_goal_usages(state) -> set[str]:
-    """Usages the cleanup PR removes or left, added back by the Codex fixes. Compared by text, not
-    count: removing one usage and adding another keeps the count."""
-    if not state.get("also_fix"):
-        return set()
-    return goal_texts(state.get("problems", []), state["also_fix"]) - set(state.get("goal_at_pr", []))
 
 
 def cleanup_done(state):

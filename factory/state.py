@@ -27,9 +27,8 @@ class FactoryState(TypedDict):
     target_version: NotRequired[str]   # e.g. "2025.3"
     platform_version: NotRequired[str] # also compile against this platform (optional)
     max_fix_attempts: NotRequired[int] # default 3
-    auto_gate: NotRequired[bool]       # skip the interrupt; the draft PR review is the gate
+    auto_gate: NotRequired[bool]       # skip the interrupt; merging the PR is the gate
     verify_cmd: NotRequired[list[str]] # override the Gradle verification command
-    codex_review_wait: NotRequired[int] # minutes to wait for Codex's PR review; 0 = skip
     also_fix: NotRequired[list[str]]   # manual cleanup run: verifier kinds to remove too (CLEANUP_KINDS)
 
     # ---- working state -----------------------------------------------------
@@ -38,7 +37,6 @@ class FactoryState(TypedDict):
     goal_baseline: NotRequired[int]    # distinct goal usages at the first clean verify
     goal_prev: NotRequired[int]        # ... at the clean verify before the latest one
     goal_count: NotRequired[int]       # ... at the latest clean verify
-    goal_at_pr: NotRequired[list[str]] # goal usages left when the PR opened; Codex fixes must not add any
     leftover_reasons: NotRequired[dict[str, str]]  # usage text -> why the agent left it
     start_problems: NotRequired[list[Problem]]  # the first verify's problems, for the reviewer
     platform_sources: NotRequired[dict[str, str]]  # label -> unpacked IntelliJ sources ({} = unavailable)
@@ -51,11 +49,6 @@ class FactoryState(TypedDict):
     review: NotRequired[dict]
     decision: NotRequired[Decision]
     pr_url: NotRequired[str]
-    phase: NotRequired[str]            # "codex_review" once Codex's PR comments are being addressed
-    pr_head: NotRequired[str]          # PR head before the Codex fixes; restored if they fail checks
-    codex_findings: NotRequired[list[dict]]  # Codex inline comments: id, path, line, body
-    codex_verdicts: NotRequired[list[dict]]  # agent's verdicts: id, verdict (fixed | not_an_issue), reason
-    codex_changed: NotRequired[bool]   # the agent committed changes for the Codex comments
     # running | already_handled | already_compatible | pr_opened | escalated | rejected
     # | nothing_to_fix | goal_not_met (also_fix runs)
     status: NotRequired[str]

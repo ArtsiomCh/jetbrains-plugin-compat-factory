@@ -6,10 +6,6 @@ verify  -> review | no_changes (clean, nothing committed) | fix (problems, attem
 fix     -> verify
 review  -> human_gate | fix (reviewer/guard concerns) | open_pr / escalate (auto_gate)
 human_gate (interrupt) -> open_pr | fix (revise + note) | done (reject)
-open_pr -> wait_codex_review (codex_review_wait > 0) | done
-wait_codex_review -> address_codex_review (inline comments) | done
-address_codex_review -> verify (changes) | reply_codex_review
-In the codex_review phase, verify and review end in reply_codex_review instead of open_pr/escalate.
 """
 from __future__ import annotations
 
@@ -50,10 +46,6 @@ def build_graph() -> StateGraph:
     g.add_node("escalate", nodes.escalate, retry_policy=NET_RETRY)
     g.add_node("no_changes", nodes.no_changes, retry_policy=NET_RETRY)
     g.add_node("cleanup_done", nodes.cleanup_done)
-    g.add_node("wait_codex_review", nodes.wait_codex_review, retry_policy=NET_RETRY)
-    g.add_node("address_codex_review", nodes.address_codex_review)
-    # No retry: a retry after some replies were posted would post them twice.
-    g.add_node("reply_codex_review", nodes.reply_codex_review)
     g.add_node("done", nodes.finish)
 
     g.add_edge(START, "detect_target")
@@ -61,16 +53,11 @@ def build_graph() -> StateGraph:
     g.add_edge("prepare_worktree", "bump_versions")
     g.add_edge("bump_versions", "verify")
     g.add_conditional_edges("verify", routes.after_verify,
-                            ["review", "no_changes", "fix", "escalate", "reply_codex_review", "cleanup_done"])
+                            ["review", "no_changes", "fix", "escalate", "cleanup_done"])
     g.add_edge("fix", "verify")
-    g.add_conditional_edges("review", routes.after_review,
-                            ["fix", "human_gate", "open_pr", "escalate", "reply_codex_review"])
+    g.add_conditional_edges("review", routes.after_review, ["fix", "human_gate", "open_pr", "escalate"])
     g.add_conditional_edges("human_gate", routes.after_gate, ["open_pr", "fix", "done"])
-    g.add_conditional_edges("open_pr", routes.after_open_pr, ["wait_codex_review", "done"])
-    g.add_conditional_edges("wait_codex_review", routes.after_wait_codex, ["address_codex_review", "done"])
-    g.add_conditional_edges("address_codex_review", routes.after_address_codex,
-                            ["verify", "reply_codex_review"])
-    g.add_edge("reply_codex_review", END)
+    g.add_edge("open_pr", END)
     g.add_edge("escalate", END)
     g.add_edge("no_changes", END)
     g.add_edge("cleanup_done", END)

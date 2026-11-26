@@ -116,7 +116,7 @@ jobs:
     needs: codex-login
     if: ${{ !cancelled() && (needs.codex-login.result == 'success' || needs.codex-login.result == 'skipped') }}
     runs-on: ubuntu-latest
-    # Fix loop (up to 4 verifies) + Codex review wait (20 min) + a second fix loop; GitHub's cap is 360.
+    # Fix loop: up to 4 verifies, 3 agent attempts and their reviews; GitHub's cap is 360.
     timeout-minutes: 300
     # All secrets live in this environment, which only the default branch may use, so a workflow
     # run from any other branch (a compat PR's) can't read them. A run waiting in the concurrency
@@ -255,8 +255,7 @@ jobs:
           # strips it from the agents' and Gradle's environment (repo_ops.untrusted_env).
           GH_TOKEN: ${{ secrets.FACTORY_GH_TOKEN }}
           FACTORY_AGENT: claude:opus:high
-          # Another vendor than the coder; Codex's GitHub PR review (Code review and Automatic reviews
-          # on for this repo in Codex settings) is a second check after the PR opens.
+          # Another vendor than the coder.
           FACTORY_REVIEWER: codex:gpt-6.2-astra:high
           VERIFY_ONLY: ${{ inputs.verify_only && '--verify-only' || '' }}
           # The build detect found: a release shipped during the setup mustn't replace it unchecked.
@@ -268,4 +267,4 @@ jobs:
           # last, so it wins over a --target-build in FACTORY_ARGS (the same value).
           python .factory/run.py --db "$RUNNER_TEMP/factory.sqlite" start $FACTORY_ARGS \
             --target-build "$DETECTED_BUILD" --target-version "$DETECTED_VERSION" \
-            --auto-gate --codex-review-wait 20 $VERIFY_ONLY
+            --auto-gate $VERIFY_ONLY

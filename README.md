@@ -9,8 +9,8 @@ after a ~30 s detect step. Claude codes and Codex reviews, on a ChatGPT login of
 `also_fix=deprecated` run opened TerminaLinker PR 1, merged only after a human rework (c2aa83e): the
 agent had swapped a deprecated API for the same behaviour under another name. Since then both agents read
 the IntelliJ sources and are judged on the platform's intent; a CI replay of PR 1 with the Codex reviewer
-matched the rework where earlier replays fell short, but escalated (item W). Not yet exercised: Codex PR
-comments with findings, and CI's first login refresh. Open items: [docs/decisions.md](docs/decisions.md#open-items-2026-11-20).
+matched the rework where earlier replays fell short, but escalated (item W). Not yet exercised: CI's
+first login refresh. Open items: [docs/decisions.md](docs/decisions.md#open-items-2026-11-20).
 
 ```mermaid
 flowchart LR
@@ -29,17 +29,13 @@ flowchart LR
     H -->|approve| P[open_pr]
     H -->|revise + note| F
     H -->|reject| X
-    P -->|--codex-review-wait| C[wait_codex_review<br/>Codex GitHub review]
-    C -->|inline comments| A[address_codex_review<br/>agent judges + fixes]
-    A -->|changes| V
-    A --> Y[reply_codex_review<br/>push or drop, reply per comment]
 ```
 
 ## Architecture
 
 - [factory/graph.py](factory/graph.py) wires the nodes; [factory/routes.py](factory/routes.py) holds the routing as pure functions.
 - [factory/nodes.py](factory/nodes.py): the steps above. [factory/repo_ops.py](factory/repo_ops.py): deterministic parts (version bump, verifier parsing, guards, git, processes).
-- [factory/agents.py](factory/agents.py): the coding agent and reviewer CLIs (`claude -p`, `codex exec`). [factory/platform_sources.py](factory/platform_sources.py): the IntelliJ sources both read. [factory/codex_pr_review.py](factory/codex_pr_review.py): Codex's GitHub review of the PR. [factory/codex_login.py](factory/codex_login.py): CI's Codex login.
+- [factory/agents.py](factory/agents.py): the coding agent and reviewer CLIs (`claude -p`, `codex exec`). [factory/platform_sources.py](factory/platform_sources.py): the IntelliJ sources both read. [factory/codex_login.py](factory/codex_login.py): CI's Codex login.
 - [run.py](run.py): local runner with SQLite checkpoints. [templates/compat-factory.yml](templates/compat-factory.yml): the daily workflow each plugin repo copies.
 
 ## Key decisions

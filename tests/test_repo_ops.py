@@ -105,6 +105,8 @@ def test_routes():
     broken = {"build_ok": False, "problems": [], "attempts": 1}
     assert routes.after_verify(broken) == "fix"
     assert routes.after_verify({**broken, "attempts": 3}) == "escalate"
+    unverified = {"build_ok": True, "problems": [{"kind": "unverified", "text": "", "source": ""}]}
+    assert routes.after_verify(unverified) == "escalate"  # attempts left, but none spent on it
 
     assert routes.after_review({"review": {"verdict": "request_changes"}, "attempts": 1}) == "fix"
     assert routes.after_review({"review": {"verdict": "request_changes"}, "attempts": 3}) == "human_gate"
