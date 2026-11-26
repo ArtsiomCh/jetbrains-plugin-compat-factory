@@ -48,8 +48,9 @@ def pr_worktree(tmp_path: Path, monkeypatch):
 
 
 def fake_agent(verdicts, edit=True):
-    def run(worktree, prompt, read_dirs=()):
+    def run(worktree, prompt, read_dirs=(), target_ide=None):
         assert "P1: real bug" in prompt
+        assert target_ide == "2026.3"  # the agent's own Gradle runs verify the factory's target
         if edit:
             Path(worktree, "src", "A.kt").write_text("val a = 2\n")
         Path(worktree, VERDICTS_FILE).write_text(json.dumps(verdicts), encoding="utf-8")
@@ -137,8 +138,8 @@ def test_edits_without_a_confirmed_comment_are_dropped(pr_worktree, monkeypatch)
 def test_agent_own_commit_counts_as_change(pr_worktree, monkeypatch):
     state, wt, remote, replies = pr_worktree
 
-    def committing_agent(worktree, prompt, read_dirs=()):
-        fake_agent(VERDICTS)(worktree, prompt)
+    def committing_agent(worktree, prompt, read_dirs=(), target_ide=None):
+        fake_agent(VERDICTS)(worktree, prompt, read_dirs, target_ide)
         Path(worktree, VERDICTS_FILE).rename(Path(worktree).parent / "v.json")  # keep it out of the commit
         git(worktree, "commit", "-qam", "agent's own commit")
         Path(worktree).parent.joinpath("v.json").rename(Path(worktree, VERDICTS_FILE))

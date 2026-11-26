@@ -181,7 +181,7 @@ def agent_removing(*per_attempt: list[str], leftovers=None):
     commit message, also when it changed nothing."""
     attempt = iter(per_attempt)
 
-    def run(worktree, prompt, read_dirs=()):
+    def run(worktree, prompt, read_dirs=(), target_ide=None):
         assert "Must address" in prompt
         remove = next(attempt, [])
         u = Path(worktree, "usages.txt")
@@ -231,7 +231,7 @@ def test_no_progress_ends_without_pr_or_tag(cleanup_run):
 
 
 def test_nothing_to_fix_skips_the_agent(cleanup_run):
-    state, calls, pushed, remote = cleanup_run("", lambda wt, p, read_dirs=(): pytest.fail("agent must not run"))
+    state, calls, pushed, remote = cleanup_run("", lambda wt, p, read_dirs=(), target_ide=None: pytest.fail("agent must not run"))
     assert calls == ["verify"] and state["status"] == "nothing_to_fix"
     assert not pushed and not git(remote, "tag")
 

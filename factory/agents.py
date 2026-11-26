@@ -80,9 +80,10 @@ def raise_if_login_failed(message: str, who: str) -> None:
                          f"CLAUDE_CODE_OAUTH_TOKEN secret; locally run `claude /login`:\n{tail(message, 5)}")
 
 
-def run_coding_agent(worktree: str, prompt: str, read_dirs=()) -> tuple[int, str]:
+def run_coding_agent(worktree: str, prompt: str, read_dirs=(), target_ide: str | None = None) -> tuple[int, str]:
     cmd, stdin = agent_command(prompt, read_dirs)
-    rc, out = sh(cmd, cwd=worktree, timeout=2 * 3600, input=stdin, env=untrusted_env(keep_ai_login=True))
+    rc, out = sh(cmd, cwd=worktree, timeout=2 * 3600, input=stdin,
+                 env=untrusted_env(keep_ai_login=True, target_ide=target_ide))
     if rc == LAUNCH_FAILED_RC:  # a missing CLI would otherwise burn every fix attempt, then escalate
         raise SetupError(f"The coding agent didn't start: {out.strip()}")
     # Only claude's text mode, which prints just its final message: codex exec and custom agents

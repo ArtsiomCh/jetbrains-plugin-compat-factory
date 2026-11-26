@@ -8,7 +8,7 @@ import pytest
 from factory import agents, nodes
 from factory.agents import run_coding_agent
 from factory.graph import transient
-from factory.repo_ops import (LAUNCH_FAILED_RC, TIMEOUT_RC, SetupError, commit_all, guard_checks, parse_pr_url,
+from factory.repo_ops import (LAUNCH_FAILED_RC, TARGET_IDE_ENV, TIMEOUT_RC, SetupError, commit_all, guard_checks, parse_pr_url,
                               remote_ref_exists, run, sh, target_verified, untrusted_env,
                               verified_builds)
 
@@ -209,6 +209,36 @@ def test_detect_target_per_build(monkeypatch, tag, pr, open_heads, handled):
         assert out["status"] == "running" and out["branch"] == "compat/263.7307.200"
 
 
+@pytest.mark.parametrize("given, channel, listed, version", [
+    (None, "release", "2026.3.0.1", "2026.3.0.1"),         # --target-build only: the installer needs the version
+    ("2026.3.0.1", "release", "2026.3.0.1", "2026.3.0.1"),
+    (None, "release", None, "build 263.7307.353"),          # not in the feed: the build number it is
+    ("2026.3", "release", "2026.3.0.1", SetupError),        # would verify 263.7307.200 instead
+    (None, "eap", "never asked", "build 263.7307.353"),
+])
+def test_detect_target_takes_a_release_builds_version_from_the_feed(monkeypatch, given, channel, listed, version):
+    monkeypatch.setattr(nodes, "_repo", lambda s: Path("."))
+    monkeypatch.setattr(nodes, "remote_ref_exists", lambda remote, ref, cwd: False)
+    monkeypatch.setattr(nodes, "pr_exists", lambda branch, cwd, repo: False)
+    monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [])
+    monkeypatch.setattr(nodes, "release_version", lambda product, build:
+                        pytest.fail("EAP builds aren't in the releases feed") if channel == "eap" else listed)
+    state = {"repo_path": ".", "target_build": "263.7307.353", "channel": channel,
+             **({"target_version": given} if given else {})}
+    if version is SetupError:
+        with pytest.raises(SetupError, match="doesn't match"):
+            nodes.detect_target(state)
+    else:
+        assert nodes.detect_target(state)["target_version"] == version
+
+
+def test_untrusted_env_drops_an_inherited_target_ide(monkeypatch):
+    monkeypatch.setenv(TARGET_IDE_ENV.lower(), "2025.1")  # Windows names are case-insensitive
+    assert not {k for k in untrusted_env() if k.upper() == TARGET_IDE_ENV.upper()}
+    env = untrusted_env(target_ide="2026.3.0.1")
+    assert [v for k, v in env.items() if k.upper() == TARGET_IDE_ENV.upper()] == ["2026.3.0.1"]
+
+
 # ---------------------------------------------------------------- worktree, push, PR, tag
 
 def _state(checkout):
@@ -319,6 +349,26 @@ def test_verify_resolving_no_verifier_ide_is_a_setup_error_unless_build_scripts_
             nodes.verify(state)
     else:
         assert [p["kind"] for p in nodes.verify(state)["problems"]] == ["build"]
+
+
+@pytest.mark.parametrize("state, ide", [
+    ({"target_version": "2026.3.0.1", "target_build": "263.7307.353"}, "2026.3.0.1"),
+    ({"target_version": "2026.3.0.1", "target_build": "263.7307.353", "channel": "release"}, "2026.3.0.1"),
+    ({"target_version": "2027.1", "target_build": "271.1234.5", "channel": "eap"}, "271.1234.5"),
+    ({"target_version": "build 263.7307.353", "target_build": "263.7307.353"}, "263.7307.353"),  # --target-build only
+])
+def test_target_ide(state, ide):
+    assert nodes.target_ide(state) == ide
+
+
+def test_verify_tells_gradle_the_target_ide(repo, monkeypatch):
+    checkout, _ = repo
+    state = _state(checkout)
+    state.update(nodes.prepare_worktree(state))
+    # A custom command too: it gets the same environment as the default one.
+    state["verify_cmd"] = [sys.executable, "-c",
+                           f"import os, sys; print(os.environ.get({TARGET_IDE_ENV!r})); sys.exit(1)"]
+    assert nodes.verify(state)["problems"][0]["text"].strip().endswith("2026.3")
 
 
 def test_build_failure_excerpt():

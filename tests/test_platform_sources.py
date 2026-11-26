@@ -229,11 +229,12 @@ def test_fix_hands_the_sources_to_the_agent(tmp_path, monkeypatch):
     seen = {}
     monkeypatch.setattr(nodes, "platform_sources", lambda s: {
         "platform_sources": SOURCES, "sources_resolved": {"target": {}}, "history": ["Platform sources: 263.1, 253.1"]})
-    monkeypatch.setattr(nodes, "run_coding_agent", lambda wt, prompt, read_dirs=(): seen.update(
-        prompt=prompt, read_dirs=read_dirs) or (0, ""))
+    monkeypatch.setattr(nodes, "run_coding_agent", lambda wt, prompt, read_dirs=(), target_ide=None: seen.update(
+        prompt=prompt, read_dirs=read_dirs, target_ide=target_ide) or (0, ""))
     monkeypatch.setattr(nodes, "commit_all", lambda wt, msg: False)
     update = nodes.fix({"worktree": str(tmp_path), "target_build": "263.1", "target_version": "2026.3"})
     assert seen["read_dirs"] == ["/cache/263.1", "/cache/253.1"] and "- 253.1, oldest supported: /cache/253.1" in seen["prompt"]
+    assert seen["target_ide"] == "2026.3"  # the agent's own Gradle runs verify the same IDE
     assert update["platform_sources"] == SOURCES and update["history"][0] == "Platform sources: 263.1, 253.1"
 
 

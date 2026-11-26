@@ -67,12 +67,23 @@ GITHUB_SECRETS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENT
 AI_SECRETS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY")
 
 
-def untrusted_env(keep_ai_login: bool = False) -> dict[str, str]:
+# Gradle reads ORG_GRADLE_PROJECT_<name> as project property <name>, also in the agent's own Gradle
+# runs and a custom --verify-cmd. A plugin's pluginVerification block can verify exactly this IDE: a
+# newest-release lookup in Gradle resolves the version's first build (2026.3 -> 263.7307.200), which
+# target_verified rejects for a bugfix target (ga_helper, 2026-11-26).
+TARGET_IDE_ENV = "ORG_GRADLE_PROJECT_compatFactoryTargetIde"
+
+
+def untrusted_env(keep_ai_login: bool = False, target_ide: str | None = None) -> dict[str, str]:
     """Environment for processes that run agent-written code (the agents, Gradle). Without the
     GitHub token, build code the agent edited can't push or call the API as the maintainer; the
     agent CLI itself keeps its own login when keep_ai_login."""
-    drop = set(GITHUB_SECRETS) | (set() if keep_ai_login else set(AI_SECRETS))
-    return {k: v for k, v in os.environ.items() if k.upper() not in drop}
+    # An inherited target IDE (exported by hand, or a parent run's) would reach callers that set none.
+    drop = set(GITHUB_SECRETS) | (set() if keep_ai_login else set(AI_SECRETS)) | {TARGET_IDE_ENV.upper()}
+    env = {k: v for k, v in os.environ.items() if k.upper() not in drop}
+    if target_ide:
+        env[TARGET_IDE_ENV] = target_ide
+    return env
 
 
 def run(cmd: list[str], cwd: str | Path | None = None, timeout: int = 3600,

@@ -16,7 +16,7 @@ from .agents import (LEFTOVERS_FILE, VERDICTS_FILE, asks_for_cleanup, build_code
 from .codex_pr_review import (REVIEW_REQUEST, codex_activity, codex_findings, has_any_activity,
                               post_reply, pr_number, read_verdicts, reply_text, review_outcome,
                               review_state)
-from .jetbrains import latest_release
+from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
 from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, SetupError, build_scripts_changed,
                        bump_gradle_properties, branch_of, build_tuple, commit_all, commits_ahead, get_prop, goal_texts, has_blocking, head_sha, open_prs,
@@ -64,8 +64,16 @@ def detect_target(state):
     APIs too. Skips a build already checked (tag), or shipped/rejected (a PR from its branch in any
     state), and waits while any compat PR for the same IDE version is still open."""
     version, build = state.get("target_version"), state.get("target_build")
+    product = state.get("product_code", "IIU")
     if not build:
-        version, build = latest_release(state.get("product_code", "IIU"), state.get("channel", "release"))
+        version, build = latest_release(product, state.get("channel", "release"))
+    elif state.get("channel", "release") == "release":
+        # target_ide names a release by its version, so a bare build needs its own, and a version of
+        # another build would verify an IDE other than the one recorded as checked.
+        listed = release_version(product, build)
+        if version and listed and version != listed:
+            raise SetupError(f"Target version {version} doesn't match build {build}, which is {listed}.")
+        version = version or listed
     version = version or f"build {build}"
     repo_url = state.get("repo_url")
     remote, cwd = repo_url or "origin", (None if repo_url else _repo(state))
@@ -152,6 +160,19 @@ def verify_command(wt: Path, windows: bool = os.name == "nt") -> list[str]:
     return [*launcher, *args]
 
 
+_RELEASE_VERSION = re.compile(r"^\d{4}\.\d+(\.\d+)*$")
+
+
+def target_ide(state) -> str:
+    """The IDE a plugin's pluginVerification block should resolve (repo_ops.TARGET_IDE_ENV). A
+    release by its version: the installer of 2026.3.0.1 is published under that name, not its build.
+    An EAP build, or a run given only --target-build, by the build number."""
+    version = state.get("target_version") or ""
+    if state.get("channel", "release") == "release" and _RELEASE_VERSION.match(version):
+        return version
+    return state["target_build"]
+
+
 def verify(state):
     wt = Path(state["worktree"])
     reports = wt / "build" / "reports" / "pluginVerifier"
@@ -161,7 +182,7 @@ def verify(state):
     if not Path(cmd[0]).is_absolute() and (wt / cmd[0]).exists():  # see verify_command
         cmd = [str(wt / cmd[0]), *cmd[1:]]
     # Gradle runs build code the agent may have edited: no GitHub or AI credentials.
-    rc, out = sh(cmd, cwd=wt, timeout=2 * 3600, env=untrusted_env())
+    rc, out = sh(cmd, cwd=wt, timeout=2 * 3600, env=untrusted_env(target_ide=target_ide(state)))
     # Only for the default command: a custom verify_cmd needn't print Gradle's markers.
     if rc != 0 and not state.get("verify_cmd") and not GRADLE_RAN.search(out):
         raise SetupError(f"Gradle didn't start (exit {rc}). Fix the environment (e.g. JAVA_HOME) "
@@ -175,8 +196,9 @@ def verify(state):
     if (rc != 0 and not state.get("verify_cmd") and NO_VERIFIER_IDE.search(out)
             and not build_scripts_changed(wt, f"origin/{_base(state)}")):
         raise SetupError("verifyPlugin has no IDE to check. Add or fix the pluginVerification { ides { ... } } "
-                         "block so it covers the target build and the since-build's branch (docs/operations.md, "
-                         f"\"Verify against your setup\"), then start a new run:\n{build_failure_excerpt(out)}")
+                         "block: the target from the compatFactoryTargetIde property, and the since-build's branch "
+                         "(docs/operations.md, \"Verify against your setup\"). Then start a new run:\n"
+                         f"{build_failure_excerpt(out)}")
     goal_kinds = frozenset(state.get("also_fix", []))
     problems = parse_verifier_reports(reports, uncapped=goal_kinds)
     if rc != 0 and not has_blocking(problems):
@@ -185,8 +207,9 @@ def verify(state):
         seen = ", ".join(verified_builds(reports)) or "none"
         problems.append({"kind": "unverified", "source": "verifier", "text":
                          f"No Plugin Verifier report for build {state['target_build']} or a newer "
-                         f"{branch_of(state['target_build'])} build (verified: {seen}). Add it to "
-                         "pluginVerification ides, or pass --verify-cmd."})
+                         f"{branch_of(state['target_build'])} build (verified: {seen}). Verify the "
+                         f"compatFactoryTargetIde property ({target_ide(state)}) in pluginVerification ides "
+                         "(docs/operations.md, \"Verify against your setup\")."})
 
     counts: dict[str, int] = {}
     for p in problems:
@@ -294,7 +317,8 @@ def fix(state):
     sources = platform_sources(state)
     state = {**state, **sources}
     rc, out = run_coding_agent(state["worktree"], build_fix_prompt(state, msg_file),
-                               read_dirs=list((state.get("platform_sources") or {}).values()))
+                               read_dirs=list((state.get("platform_sources") or {}).values()),
+                               target_ide=target_ide(state))
     # Before commit_all, and only when the prompt asked for the file: a plugin could track one.
     reasons = (read_leftovers(Path(state["worktree"]) / LEFTOVERS_FILE, goal_usages(state))
                if asks_for_cleanup(state) else {})
@@ -490,7 +514,8 @@ def address_codex_review(state):
     sources = platform_sources(state)  # this phase may run on a resumed checkpoint, hours later
     state = {**state, **sources}
     rc, out = run_coding_agent(wt, build_codex_review_prompt(state, findings, msg_file),
-                               read_dirs=list((state.get("platform_sources") or {}).values()))
+                               read_dirs=list((state.get("platform_sources") or {}).values()),
+                               target_ide=target_ide(state))
     verdicts = read_verdicts(Path(wt) / VERDICTS_FILE, {f["id"] for f in findings})  # before commit_all
     message = commit_message(Path(wt) / msg_file, "Address Codex review comments", "Factory-Step: Codex review")
     committed = commit_all(wt, message)
