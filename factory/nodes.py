@@ -16,9 +16,9 @@ from .agents import (LEFTOVERS_FILE, agent_message, asks_for_cleanup, build_fix_
 from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
 from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, SetupError, build_scripts_changed,
-                       bump_gradle_properties, branch_of, build_tuple, commit_all, commits_ahead, discard_changes,
-                       get_prop, goal_texts, has_blocking, head_sha, open_prs, parse_pr_url, parse_verifier_reports,
-                       pr_exists, remote_ref_exists, sh, sh_stdout, stage_all, tail, target_verified, untrusted_env,
+                       branch_prs, bump_gradle_properties, branch_of, build_tuple, commit_all, commits_ahead,
+                       discard_changes, get_prop, goal_texts, handles_build, has_blocking, head_sha, ignored, open_prs,
+                       parse_pr_url, parse_verifier_reports, remote_ref_exists, sh, sh_stdout, stage_all, tail, target_verified, untrusted_env,
                        verified_builds, verified_ides)
 
 WORK_ROOT = Path(os.environ.get("FACTORY_WORK_ROOT", "/tmp/compat-factory"))
@@ -93,9 +93,14 @@ def detect_target(state):
     branch = f"compat/{build}"
     if remote_ref_exists(remote, f"refs/tags/{checked_tag(build)}", cwd):
         handled = f"build {build} was already checked (tag {checked_tag(build)})"
-    elif pr_exists(branch, cwd, repo_url):
+    elif any(map(handles_build, prs := branch_prs(branch, cwd, repo_url))):
         handled = f"a PR from {branch} already exists (open, merged or closed)"
-    elif pending := [p for p in open_prs(cwd, repo_url) if _same_ide_version(p["headRefName"], build)]:
+    elif prs and remote_ref_exists(remote, f"refs/heads/{branch}", cwd):
+        # Only ignored PRs, but the rerun would push over the branch one of them was kept on.
+        handled = (f"{branch} still exists for the ignored PR {prs[0].get('url', '')}; "
+                   "rename it to rerun the build (docs/operations.md, \"Rerun a build\")")
+    elif pending := [p for p in open_prs(cwd, repo_url)
+                     if _same_ide_version(p["headRefName"], build) and not ignored(p)]:
         handled = f"waiting for the open PR {pending[0]['url']} for the same IDE version"
     else:
         handled = None

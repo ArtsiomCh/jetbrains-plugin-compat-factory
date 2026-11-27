@@ -107,7 +107,7 @@ def test_goal_progress_counts_clean_verifies_only():
 def test_detect_target_cleanup_ignores_daily_bookkeeping(monkeypatch, open_heads, handled):
     monkeypatch.setattr(nodes, "_repo", lambda s: Path("."))
     monkeypatch.setattr(nodes, "remote_ref_exists", lambda *a: pytest.fail("the tag must not be checked"))
-    monkeypatch.setattr(nodes, "pr_exists", lambda *a: pytest.fail("closed PRs must not count"))
+    monkeypatch.setattr(nodes, "branch_prs", lambda *a: pytest.fail("closed PRs must not count"))
     monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [{"headRefName": h, "url": f"u/{h}"} for h in open_heads])
     out = nodes.detect_target({"repo_path": ".", "target_build": "263.7307.200", "target_version": "2026.3",
                                "also_fix": ["deprecated"]})

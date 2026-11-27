@@ -214,13 +214,59 @@ def test_parse_pr_url():
 def test_detect_target_per_build(monkeypatch, tag, pr, open_heads, handled):
     monkeypatch.setattr(nodes, "_repo", lambda s: Path("."))
     monkeypatch.setattr(nodes, "remote_ref_exists", lambda remote, ref, cwd: tag and "compat-checked/263.7307.200" in ref)
-    monkeypatch.setattr(nodes, "pr_exists", lambda branch, cwd, repo: pr and branch == "compat/263.7307.200")
+    monkeypatch.setattr(nodes, "branch_prs", lambda branch, cwd, repo:
+                        [{"state": "CLOSED", "labels": []}] if pr and branch == "compat/263.7307.200" else [])
     monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [{"headRefName": h, "url": f"u/{h}"} for h in open_heads])
     out = nodes.detect_target({"repo_path": ".", "target_build": "263.7307.200", "target_version": "2026.3"})
     if handled:
         assert out["status"] == "already_handled" and handled in out["history"][0]
     else:
         assert out["status"] == "running" and out["branch"] == "compat/263.7307.200"
+
+
+IGNORED = [{"name": "compat-factory-ignore"}]
+
+
+@pytest.mark.parametrize("prs, branch_left, handled", [
+    ([], True, None),                                           # a dead run's branch: replaced
+    ([{"state": "CLOSED", "labels": []}], False, "already exists"),   # the maintainer said no
+    ([{"state": "MERGED", "labels": []}], False, "already exists"),
+    ([{"state": "MERGED", "labels": IGNORED}], False, "already exists"),  # no second PR for a merged build
+    ([{"state": "OPEN", "labels": IGNORED}], False, "already exists"),    # the push would overwrite it
+    ([{"state": "CLOSED", "labels": IGNORED}], False, None),          # kept as a reference: rerun
+    ([{"state": "CLOSED", "labels": IGNORED, "url": "u/1"}], True, "rename it"),  # its branch is still there
+    ([{"state": "CLOSED", "labels": IGNORED}, {"state": "CLOSED", "labels": []}], False, "already exists"),
+])
+def test_only_a_closed_ignored_pr_lets_its_build_rerun(monkeypatch, prs, branch_left, handled):
+    monkeypatch.setattr(nodes, "_repo", lambda s: Path("."))
+    monkeypatch.setattr(nodes, "remote_ref_exists", lambda remote, ref, cwd: branch_left and ref.startswith("refs/heads/"))
+    monkeypatch.setattr(nodes, "branch_prs", lambda branch, cwd, repo: prs)
+    monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [])
+    out = nodes.detect_target({"repo_path": ".", "target_build": "263.7307.200", "target_version": "2026.3"})
+    if handled:
+        assert out["status"] == "already_handled" and handled in out["history"][0]
+    else:
+        assert out["status"] == "running"
+
+
+def test_branch_prs_asks_for_state_and_labels_of_every_pr(monkeypatch):
+    from factory import repo_ops
+    seen = {}
+    monkeypatch.setattr(repo_ops, "_gh_pr_list", lambda args, cwd, repo: seen.update(args=args) or [])
+    repo_ops.branch_prs("compat/263.1", ".")
+    args = seen["args"]
+    assert {"state", "labels"} <= set(args[args.index("--json") + 1].split(","))
+    assert args[args.index("--state") + 1] == "all" and int(args[args.index("--limit") + 1]) >= 500
+
+
+def test_newer_builds_dont_wait_for_an_ignored_open_pr(monkeypatch):
+    monkeypatch.setattr(nodes, "_repo", lambda s: Path("."))
+    monkeypatch.setattr(nodes, "remote_ref_exists", lambda remote, ref, cwd: False)
+    monkeypatch.setattr(nodes, "branch_prs", lambda branch, cwd, repo: [])
+    monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [
+        {"headRefName": "compat/263.7000.1", "url": "u", "labels": IGNORED}])
+    out = nodes.detect_target({"repo_path": ".", "target_build": "263.7307.200", "target_version": "2026.3"})
+    assert out["status"] == "running"
 
 
 @pytest.mark.parametrize("given, channel, listed, version", [
@@ -233,7 +279,7 @@ def test_detect_target_per_build(monkeypatch, tag, pr, open_heads, handled):
 def test_detect_target_takes_a_release_builds_version_from_the_feed(monkeypatch, given, channel, listed, version):
     monkeypatch.setattr(nodes, "_repo", lambda s: Path("."))
     monkeypatch.setattr(nodes, "remote_ref_exists", lambda remote, ref, cwd: False)
-    monkeypatch.setattr(nodes, "pr_exists", lambda branch, cwd, repo: False)
+    monkeypatch.setattr(nodes, "branch_prs", lambda branch, cwd, repo: [])
     monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [])
     monkeypatch.setattr(nodes, "release_version", lambda product, build:
                         pytest.fail("EAP builds aren't in the releases feed") if channel == "eap" else listed)

@@ -36,7 +36,7 @@ To see what the factory makes of a change a human already fixed (used for Termin
    git -C origin.git update-ref refs/heads/master <PR base commit>
    git clone origin.git terminalinker
    ```
-2. A wrapper next to them that stubs GitHub and calls the runner: `nodes.open_prs` returns `[]`, `nodes.pr_exists` returns `False`, `nodes._push_and_pr` raises, then `sys.exit(run.main())` (put the factory repo on `sys.path` first).
+2. A wrapper next to them that stubs GitHub and calls the runner: `nodes.open_prs` and `nodes.branch_prs` return `[]`, `nodes._push_and_pr` raises, then `sys.exit(run.main())` (put the factory repo on `sys.path` first).
 3. Run it like CI, from Git Bash: `JAVA_HOME` set, `FACTORY_AGENT=claude:opus:high`, `FACTORY_REVIEWER=codex:gpt-6.2-astra:high`, then `python replay.py --db replay.sqlite start --repo terminalinker --base master --target-build <build> --target-version <version> --also-fix deprecated --no-wait`.
 4. It stops at `human_gate` with nothing pushed; compare `git diff origin/master...HEAD` in the worktree (`.compat-worktrees/` next to the clone) and the commit messages with the human fix.
 
@@ -53,6 +53,17 @@ The real workflow on the plugin repo, with its own secrets, Codex login and Code
 5. After the run: remove the environment rule, close the PR (it targets `replay-base`), delete the `compat-cleanup/<build>` and `replay-base` branches, and remove the local worktree.
 
 The PR 1 replay took 47 min (3 attempts, 3 Codex reviews) of the maintainer's Claude and ChatGPT usage; run it at night when you can.
+
+## Rerun a build, keeping its PR
+
+A PR from `compat/<build>` in any state marks the build handled, and GitHub can't delete a PR. To check the build again, for example after a factory change, while keeping the old PR to compare with:
+
+1. `gh label create compat-factory-ignore -R <owner>/<repo>` (once per repo), then `gh pr edit <n> -R <owner>/<repo> --add-label compat-factory-ignore`.
+2. Rename its branch, which keeps the old commits under another name and closes the PR (GitHub closes a PR whose head branch is renamed; the PR keeps its description, commits and diff): `gh api -X POST repos/<owner>/<repo>/branches/compat%2F<build>/rename -f new_name=reference/compat-<build>-run1`. Don't close the PR by hand instead: detect refuses to rerun while `compat/<build>` still exists, since the run would push over it.
+3. Check: `gh pr view <n> -R <owner>/<repo> --json state` says `CLOSED`, and `git ls-remote origin refs/heads/compat/<build>` prints nothing. The rename can take a moment to finish.
+4. `gh workflow run compat-factory.yml -R <owner>/<repo> -f target_build=<build>`, at night if you can. The nightly run targets the latest release, so it reruns the build only while that is still this one.
+
+Only a closed, unmerged PR with the label stops counting: an open one still blocks its build, and a merged one keeps its build handled. Newer builds of the same IDE version don't wait for an open labelled PR. Once a run tags the build `compat-checked/<build>`, the tag decides and the label no longer helps.
 
 ## Set up a plugin repo
 

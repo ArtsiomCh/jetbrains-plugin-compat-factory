@@ -357,14 +357,30 @@ def _gh_pr_list(args: list[str], cwd: str | Path | None, repo: str | None) -> li
     return json.loads(out or "[]")
 
 
-def pr_exists(branch: str, cwd: str | Path | None, repo: str | None = None) -> bool:
-    """Any state: a merged PR's branch is often deleted, and a closed one means the maintainer said no."""
-    return bool(_gh_pr_list(["--head", branch, "--state", "all", "--limit", "1", "--json", "number"],
-                            cwd, repo))
+# A maintainer's way to rerun a build, keeping its PR as a reference: GitHub can't delete a PR, and
+# renaming its branch closes it but may leave its old head name. ga_helper PR 1, 2026-11-27.
+IGNORE_LABEL = "compat-factory-ignore"
+
+
+def ignored(pr: dict) -> bool:
+    return any(label.get("name") == IGNORE_LABEL for label in pr.get("labels") or [])
+
+
+def handles_build(pr: dict) -> bool:
+    """Any state: a merged PR's branch is often deleted, and a closed one means the maintainer said no.
+    Except a closed, unmerged PR labelled IGNORE_LABEL. An open one still counts, as the run would push
+    over its branch; a merged one too, or the merged build would get a second PR."""
+    return pr.get("state") != "CLOSED" or not ignored(pr)
+
+
+def branch_prs(branch: str, cwd: str | Path | None, repo: str | None = None) -> list[dict]:
+    """Every PR from `branch`; gh pages past its first 30 up to the limit."""
+    return _gh_pr_list(["--head", branch, "--state", "all", "--limit", "500", "--json", "number,state,labels,url"],
+                       cwd, repo)
 
 
 def open_prs(cwd: str | Path | None, repo: str | None = None) -> list[dict]:
-    return _gh_pr_list(["--state", "open", "--limit", "200", "--json", "number,headRefName,headRefOid,url"],
+    return _gh_pr_list(["--state", "open", "--limit", "200", "--json", "number,headRefName,headRefOid,url,labels"],
                        cwd, repo)
 
 
