@@ -58,7 +58,7 @@ The PR 1 replay took 47 min (3 attempts, 3 Codex reviews) of the maintainer's Cl
 
 A PR from `compat/<build>` in any state marks the build handled, and GitHub can't delete a PR. To check the build again, for example after a factory change, while keeping the old PR to compare with:
 
-1. `gh label create compat-factory-ignore -R <owner>/<repo>` (once per repo), then `gh pr edit <n> -R <owner>/<repo> --add-label compat-factory-ignore`.
+1. `gh label create compat-factory-ignore -R <owner>/<repo>` (once per repo), then `gh api -X POST repos/<owner>/<repo>/issues/<n>/labels -f "labels[]=compat-factory-ignore"` (`gh pr edit --add-label` needs a `read:project` scope; see [gotchas](gotchas.md)).
 2. Rename its branch, which keeps the old commits under another name and closes the PR (GitHub closes a PR whose head branch is renamed; the PR keeps its description, commits and diff): `gh api -X POST repos/<owner>/<repo>/branches/compat%2F<build>/rename -f new_name=reference/compat-<build>-run1`. Don't close the PR by hand instead: detect refuses to rerun while `compat/<build>` still exists, since the run would push over it.
 3. Check: `gh pr view <n> -R <owner>/<repo> --json state` says `CLOSED`, and `git ls-remote origin refs/heads/compat/<build>` prints nothing. The rename can take a moment to finish.
 4. `gh workflow run compat-factory.yml -R <owner>/<repo> -f target_build=<build>`, at night if you can. The nightly run targets the latest release, so it reruns the build only while that is still this one.
