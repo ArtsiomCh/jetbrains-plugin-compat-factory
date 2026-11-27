@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from factory import nodes, routes
+from factory import agents, nodes, routes
 from factory.repo_ops import sh
 
 
@@ -54,6 +54,94 @@ def test_a_failed_first_build_keeps_the_first_verifier_notices(branch_worktree):
     update = nodes.verify(state)
     assert [p["text"] for p in update["start_problems"]] == ["compile error", "use A"]
     assert "start_problems" not in nodes.verify({**state, **update})  # set once it has notices
+
+
+def test_review_verdict_stands_until_the_commits_or_reasons_change(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    reviews = iter([{"verdict": "request_changes", "concerns": ["A.kt:1 wrong"], "summary": ""},
+                    {"verdict": "approve", "concerns": [], "summary": ""},
+                    {"verdict": "request_changes", "concerns": ["reason doesn't hold"], "summary": ""}])
+    monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits: next(reviews))
+    state = {**state, **nodes.review(state)}
+    again = nodes.review(state)  # a second look must not approve the rejected diff
+    assert set(again) == {"history"} and "(request_changes) stands" in again["history"][0]
+    (wt / "src" / "A.kt").write_text("val a = 2\n")
+    git(wt, "commit", "-qam", "change")
+    state = {**state, **nodes.review(state)}
+    assert state["review"]["verdict"] == "approve"
+    state["leftover_reasons"] = {"use A": "missing on 233"}  # a reason-only retry reaches the reviewer
+    assert nodes.review(state)["review"]["verdict"] == "request_changes"
+
+
+def _agent(write=None, stopped="", session="", commit=False):
+    def run(worktree, prompt, read_dirs=(), target_ide=None):
+        msg_file = next(w for w in prompt.split() if w.startswith(".factory-commit-msg-"))
+        (Path(worktree) / "src" / "A.kt").write_text("val a = 2\n")
+        (Path(worktree) / "src" / "New.kt").write_text("class New\n")
+        if write is not None:
+            (Path(worktree) / msg_file).write_text(write)
+        if commit:  # a coder with git access, as codex --full-auto has
+            git(worktree, "add", "src")
+            git(worktree, "commit", "-qm", "wip")
+        return agents.AgentRun(1 if stopped else 0, "summary", stopped, session, "12 turns")
+    return run
+
+
+@pytest.mark.parametrize("agent, recovered, committed", [
+    (_agent("Guard the read\n\nCalled from the EDT, so it needs a read action."), None, True),
+    (_agent("Guard the read\n\nwhy", stopped="turn limit", session="s"), None, False),    # capped
+    (_agent("Guard the read\n\nwhy", stopped="error_during_execution"), None, False),     # failed mid-run
+    (_agent("Guard the read\n\nwhy", stopped="timeout", commit=True), None, False),       # its own commit too
+    (_agent(None, commit=True), None, False),                                            # own commit, no why
+    (_agent("Guard the read\n\nwhy", commit=True), None, True),                          # folded into ours
+    (_agent("Guard the read", session="s"), "Guard the read\n\nAsked again: why.", True),  # recovered
+    (_agent(None, session="s"), "", False),                                              # recovery failed
+    (_agent("Guard the read"), None, False),                                             # no session to ask
+])
+def test_fix_commits_only_finished_work_with_a_what_and_why(branch_worktree, monkeypatch, agent, recovered, committed):
+    state, wt = branch_worktree
+    before = git(wt, "rev-parse", "HEAD").strip()
+    (wt / "build").mkdir()  # build output the repo doesn't ignore: a discard keeps it
+    (wt / "build" / "report.txt").write_text("verified IU-263.1\n")
+    monkeypatch.setattr(nodes, "run_coding_agent", agent)
+    asked = []
+    monkeypatch.setattr(nodes, "recover_commit_message", lambda w, s, diff: asked.append(diff) or recovered)
+    update = nodes.fix(state)
+    assert bool(asked) == (recovered is not None)
+    assert asked == [] or "val a = 2" in asked[0]  # the staged diff
+    head = git(wt, "rev-parse", "HEAD").strip()
+    assert (head != before) == committed
+    assert git(wt, "rev-list", "--count", f"{before}..HEAD").strip() == ("1" if committed else "0")
+    assert git(wt, "status", "--porcelain", "--", "src") == ""  # nothing half-done left behind
+    assert (wt / "build" / "report.txt").exists()
+    log = next(h for h in update["history"] if h.startswith("Agent attempt 1:"))
+    assert "(12 turns)" in log
+    if committed:
+        message = git(wt, "log", "-1", "--format=%B").strip()
+        assert message.splitlines()[0] == "Guard the read" and message.endswith("Factory-Attempt: 1")
+        assert len([ln for ln in message.splitlines() if ln.strip()]) >= 3  # subject, why, trailer
+    else:
+        assert "discarded" in log and (wt / "src" / "A.kt").read_text() == "val a = 1\n"
+
+
+def test_fix_keeps_edits_made_before_the_attempt(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    (wt / "src" / "A.kt").write_text("val a = 3  // maintainer\n")
+    (wt / "src" / "Note.kt").write_text("// maintainer\n")
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent("x\n\ny", stopped="turn limit"))
+    update = nodes.fix(state)
+    assert "Committed edits found in the worktree" in update["history"][1]
+    assert (wt / "src" / "A.kt").read_text() == "val a = 3  // maintainer\n" and (wt / "src" / "Note.kt").exists()
+    assert git(wt, "log", "-1", "--format=%s").startswith("Keep edits made in the worktree before agent attempt 1")
+
+
+def test_bump_commit_says_what_and_why(branch_worktree):
+    state, wt = branch_worktree
+    (wt / "gradle.properties").write_text("pluginUntilBuild = 253.*\n")
+    git(wt, "commit", "-qam", "older range")
+    nodes.bump_versions(state)
+    message = git(wt, "log", "-1", "--format=%B").strip()
+    assert message.startswith("Widen compatibility to 2026.3 (263.1)\n\npluginUntilBuild 253.* -> 263.*\n\nSo ")
 
 
 def test_a_clean_build_without_a_target_report_escalates(branch_worktree):

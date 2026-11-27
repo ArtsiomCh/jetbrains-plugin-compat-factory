@@ -45,6 +45,7 @@ class FactoryState(TypedDict):
     build_ok: NotRequired[bool]
     problems: NotRequired[list[Problem]]
     has_changes: NotRequired[bool]     # commits ahead of the base branch
+    reviewed: NotRequired[str]         # HEAD and leftover reasons the latest review saw (nodes.review)
     attempts: NotRequired[int]
     review: NotRequired[dict]
     decision: NotRequired[Decision]

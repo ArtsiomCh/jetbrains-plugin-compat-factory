@@ -133,6 +133,9 @@ def target_input(args) -> dict:
 
 
 def main() -> int:
+    # A pipe (CI) makes stdout block-buffered: the ga_helper nightly (2026-11-27) printed its whole
+    # hour of progress in the last second.
+    sys.stdout.reconfigure(line_buffering=True)
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default="factory.sqlite")
     sub = ap.add_subparsers(dest="cmd", required=True)

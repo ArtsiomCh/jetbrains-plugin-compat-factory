@@ -9,6 +9,28 @@ def no_release_feed(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_agents(monkeypatch, tmp_path_factory):
+    """A test that misses a patch must not start the real claude or codex: one left on the old
+    agents.sh patch ran `claude -p` on the maintainer's login until killed (2026-11-27). The stub's
+    failure alone can read as "no changes", so reaching it fails the test."""
+    import os
+    stubs = tmp_path_factory.getbasetemp() / "agent-stubs"
+    if not stubs.exists():
+        stubs.mkdir()
+        for name in ("claude", "codex"):
+            (stubs / f"{name}.cmd").write_text(f'@echo {name}> "%AGENT_STUB_MARKER%"\r\n@exit /b 97\r\n')
+            posix = stubs / name
+            posix.write_text(f'#!/bin/sh\necho {name} > "$AGENT_STUB_MARKER"\nexit 97\n')
+            posix.chmod(0o755)
+    marker = tmp_path_factory.mktemp("agent-stub") / "reached"
+    monkeypatch.setenv("AGENT_STUB_MARKER", str(marker))
+    monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}")
+    yield
+    if marker.exists():
+        pytest.fail(f"the test started the {marker.read_text().strip()} CLI stub; patch the agent call")
+
+
+@pytest.fixture(autouse=True)
 def no_platform_sources(monkeypatch):
     """Graph tests must not download ~190 MB sources jars; tests of the download set their own value."""
     monkeypatch.setenv("FACTORY_PLATFORM_SOURCES", "none")

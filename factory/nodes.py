@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 import os
 import re
 import shutil
@@ -9,15 +10,16 @@ from pathlib import Path
 
 from langgraph.types import interrupt
 
-from .agents import (LEFTOVERS_FILE, asks_for_cleanup, build_fix_prompt, commit_message, goal_usages,
-                     new_commit_msg_file, read_leftovers, review_diff, run_coding_agent,
-                     summarize_agent_output)
+from .agents import (LEFTOVERS_FILE, agent_message, asks_for_cleanup, build_fix_prompt, goal_usages,
+                     new_commit_msg_file, read_leftovers, read_message_file, recover_commit_message,
+                     review_diff, review_history, run_coding_agent, summarize_agent_output)
 from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
 from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, SetupError, build_scripts_changed,
-                       bump_gradle_properties, branch_of, build_tuple, commit_all, commits_ahead, get_prop, goal_texts, has_blocking, head_sha, open_prs,
-                       parse_pr_url, parse_verifier_reports, pr_exists, remote_ref_exists, sh, sh_stdout,
-                       tail, target_verified, untrusted_env, verified_builds, verified_ides)
+                       bump_gradle_properties, branch_of, build_tuple, commit_all, commits_ahead, discard_changes,
+                       get_prop, goal_texts, has_blocking, head_sha, open_prs, parse_pr_url, parse_verifier_reports,
+                       pr_exists, remote_ref_exists, sh, sh_stdout, stage_all, tail, target_verified, untrusted_env,
+                       verified_builds, verified_ides)
 
 WORK_ROOT = Path(os.environ.get("FACTORY_WORK_ROOT", "/tmp/compat-factory"))
 
@@ -137,7 +139,11 @@ def bump_versions(state):
     text, notes = bump_gradle_properties(props.read_text(), branch_of(state["target_build"]),
                                          state.get("platform_version"))
     props.write_text(text)
-    commit_all(wt, f"Widen compatibility to {state['target_version']} ({state['target_build']})")
+    if notes:
+        target = f"{state['target_version']} ({state['target_build']})"
+        commit_all(wt, f"Widen compatibility to {target}\n\n" + "\n".join(notes) + "\n\n"
+                   f"So the plugin installs on {target}; the build, tests and Plugin Verifier on it "
+                   "run next on this branch.")
     return {"history": notes or ["Version range already covers the target"]}
 
 
@@ -312,21 +318,49 @@ def fix(state):
     msg_file = new_commit_msg_file()
     sources = platform_sources(state)
     state = {**state, **sources}
-    rc, out = run_coding_agent(state["worktree"], build_fix_prompt(state, msg_file),
-                               read_dirs=list((state.get("platform_sources") or {}).values()),
-                               target_ide=target_ide(state))
-    # Before commit_all, and only when the prompt asked for the file: a plugin could track one.
-    reasons = (read_leftovers(Path(state["worktree"]) / LEFTOVERS_FILE, goal_usages(state))
+    wt = state["worktree"]
+    history = list(sources.get("history", []))
+    # Edits already in the worktree are the maintainer's (made at human_gate before "revise"): kept
+    # in their own commit, so discarding this attempt can't take them along.
+    if commit_all(wt, f"Keep edits made in the worktree before agent attempt {attempt}\n\n"
+                      "They were uncommitted when the attempt started, most likely the maintainer's "
+                      "while the run waited at human_gate."):
+        history.append(f"Committed edits found in the worktree before agent attempt {attempt}")
+    start = head_sha(wt)
+    agent = run_coding_agent(wt, build_fix_prompt(state, msg_file),
+                             read_dirs=list((state.get("platform_sources") or {}).values()),
+                             target_ide=target_ide(state))
+    # A coder that commits itself (codex --full-auto, a custom one) goes through the same checks:
+    # its commits become staged changes again.
+    if head_sha(wt) != start:
+        sh(["git", "reset", "-q", "--soft", start], cwd=wt, check=True)
+    # Before staging, and only when the prompt asked for the file: a plugin could track one.
+    reasons = (read_leftovers(Path(wt) / LEFTOVERS_FILE, goal_usages(state))
                if asks_for_cleanup(state) else {})
-    what = (f"Remove {', '.join(state['also_fix'])} API usages" if state.get("also_fix")
-            else f"Fix compatibility with {state['target_version']}")
-    message = commit_message(Path(state["worktree"]) / msg_file, f"{what} (agent attempt {attempt})",
-                             f"Factory-Attempt: {attempt}")
-    changed = commit_all(state["worktree"], message)
-    outcome = f"committed: {message.splitlines()[0]}" if changed else "no changes"
-    history = [*sources.get("history", []), f"Agent attempt {attempt}: exit {rc}, {outcome}"]
-    if out.strip():
-        history.append(summarize_agent_output(out))
+    text = read_message_file(Path(wt) / msg_file)
+    trailer = f"Factory-Attempt: {attempt}"
+    if agent.stopped:
+        # ga_helper nightly (2026-11-27): a capped attempt's half-done edits were committed.
+        discard_changes(wt)
+        outcome, reasons = f"unfinished ({agent.stopped}), edits discarded", {}
+    elif not stage_all(wt):
+        outcome = "no changes"
+    else:
+        message, recovered = agent_message(text, trailer), ""
+        if message is None and agent.session:
+            message = agent_message(recover_commit_message(wt, agent.session,
+                                                           sh_stdout(["git", "diff", "--cached"], cwd=wt)), trailer)
+            recovered = " (message asked for again)" if message else ""
+        if message is None:
+            discard_changes(wt)
+            outcome, reasons = "no commit message saying what and why, edits discarded", {}
+        else:
+            commit_all(wt, message)
+            outcome = f"committed{recovered}: {message.splitlines()[0]}"
+    stats = f" ({agent.stats})" if agent.stats else ""
+    history.append(f"Agent attempt {attempt}: exit {agent.rc}, {outcome}{stats}")
+    if agent.output.strip():
+        history.append(summarize_agent_output(agent.output))
     update = {"attempts": attempt, "decision": {},  # the maintainer's note has been used
               "history": history}
     update.update({k: v for k, v in sources.items() if k != "history"})
@@ -338,6 +372,14 @@ def fix(state):
 # ---------------------------------------------------------------- 6. independent review
 
 def review(state):
+    # The reviewer's inputs that can change: the commits and, for --also-fix, the coder's reasons for
+    # usages it left (a reason-only retry must reach it).
+    # A string: tuples would come back from the checkpoint as lists and never compare equal.
+    key = head_sha(state["worktree"]) + json.dumps(state.get("leftover_reasons") or {}, sort_keys=True)
+    if state.get("reviewed") == key and state.get("review"):
+        # Nothing new since: a second look could approve the diff the last one rejected.
+        return {"history": [f"Review of attempt {state.get('attempts', 0)}: nothing new since the last "
+                            f"review, its verdict ({state['review']['verdict']}) stands"]}
     # A bump-only change reaches review without a fix; guard checks alone need no sources.
     sources = platform_sources(state) if os.environ.get("FACTORY_REVIEWER", "codex") != "none" else {}
     state = {**state, **sources}
@@ -346,8 +388,8 @@ def review(state):
     # Newest first: a cut keeps the reasoning of the latest attempt, which answers the last review.
     _, commits = sh(["git", "log", "--format=commit %h%n%B", f"{base}..HEAD"], cwd=state["worktree"])
     result = review_diff(diff, state, commits.strip())
-    update = {"review": result, "history": [*sources.get("history", []),
-                                            f"Review: {result['verdict']} ({len(result['concerns'])} concerns)"]}
+    update = {"review": result, "reviewed": key,
+              "history": [*sources.get("history", []), review_history(result, state.get("attempts", 0))]}
     update.update({k: v for k, v in sources.items() if k != "history"})
     return update
 
@@ -393,7 +435,13 @@ def _pr_body(state, header: str) -> str:
     leftover = [p for p in state.get("problems", []) if p["kind"] != "build"]
     if leftover:
         lines += ["", "<details><summary>Verifier findings</summary>", "", "```"]
-        lines += [f"[{p['kind']}] {p['text']}" for p in leftover[:100]] + ["```", "</details>"]
+        # Per IDE: the verifier reports a usage once for each, which read as a duplicated list.
+        # Either separator: source is an OS path, backslashed on Windows.
+        for ide, group in itertools.groupby(leftover[:100], key=lambda p: re.split(r"[\\/]", p.get("source", ""), 1)[0]):
+            lines += [f"{ide}:", *(f"  [{p['kind']}] {p['text']}" for p in group)]
+        if len(leftover) > 100:
+            lines.append(f"... {len(leftover) - 100} more")
+        lines += ["```", "</details>"]
     lines += ["", "<details><summary>Factory log</summary>", ""]
     lines += [f"- {h.splitlines()[0]}" for h in state.get("history", []) if h.strip()]
     lines += ["</details>"]

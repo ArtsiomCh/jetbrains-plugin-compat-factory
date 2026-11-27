@@ -188,7 +188,7 @@ def agent_removing(*per_attempt: list[str], leftovers=None):
         Path(worktree, msg_file_in(prompt)).write_text(f"Remove {', '.join(remove) or 'nothing'}\n\nDeprecated in 2026.3.\n")
         if leftovers is not None:
             Path(worktree, LEFTOVERS_FILE).write_text(json.dumps(leftovers), encoding="utf-8")
-        return 0, "done"
+        return agents.AgentRun(0, "done")
     return run
 
 
@@ -251,7 +251,7 @@ def test_fix_prompt_numbers_goal_usages_once():
                 {"kind": "internal", "text": "internal X", "source": "IU-263"}]
     prompt = build_fix_prompt({"problems": problems, "also_fix": ["deprecated"]})
     assert "1. use A\n2. use B" in prompt and prompt.count("use A") == 1
-    assert "Non-blocking" in prompt and "internal X" in prompt
+    assert "internal X" not in prompt  # out of scope: only the also_fix kinds and blocking problems
 
 
 @pytest.mark.parametrize("extra, asks", [

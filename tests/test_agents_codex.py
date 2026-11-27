@@ -92,52 +92,125 @@ def test_review_prompt_names_the_verified_builds(tmp_path):
     assert "Plugin Verifier checked" not in agents._review_prompt("diff", {"worktree": str(tmp_path / "none")})
 
 
-FB, TR = "Fallback (agent attempt 2)", "Factory-Attempt: 2"
+TR = "Factory-Attempt: 2"
 LONG = "Replace the deprecated runReadAction helper with Application.runReadAction everywhere"  # 85
 
 
 @pytest.mark.parametrize("data, expected", [
     ("Replace deprecated runReadAction\n\nThe Kotlin helper is deprecated in 2026.3.\n",
      f"Replace deprecated runReadAction\n\nThe Kotlin helper is deprecated in 2026.3.\n\n{TR}"),
-    ("Use a plain read action\n", f"Use a plain read action\n\n{TR}"),
-    (None, f"{FB}\n\n{TR}"),                                                       # no file
-    ("\n\n", f"{FB}\n\n{TR}"),                                                     # empty
+    ("Use a plain read action\n", None),                                           # no why
+    (None, None),                                                                  # no file
+    ("\n\n", None),                                                                # empty
     (LONG + "\n\nwhy", f"Replace the deprecated runReadAction helper with\n\n"
                        f"{LONG}\nwhy\n\n{TR}"),                                    # cut at a word
+    (LONG, None),                                          # the cut subject alone is no body
     ("Fix it\n\nwhy\nCo-Authored-By: someone\nFactory-Attempt: 9", f"Fix it\n\nwhy\n\n{TR}"),
-    ("Signed-off-by: a\n\nFix it", f"Fix it\n\n{TR}"),                             # trailer first
+    ("Fix it\n\nFactory-Attempt: 9", None),                    # a trailer alone is no body
+    ("Signed-off-by: a\n\nFix it\n\nwhy", f"Fix it\n\nwhy\n\n{TR}"),               # trailer first
     ("```\nFix it\n\nwhy\n```", f"Fix it\n\nwhy\n\n{TR}"),                         # fenced
-    ("Subject: Fix it\n", f"Fix it\n\n{TR}"),
-    ("# Fix it\n", f"Fix it\n\n{TR}"),
-    ("Fix it [skip ci]\n", f"{FB}\n\n{TR}"),                                       # would skip PR checks
-    ("Fix it\n\n[CI SKIP] please", f"{FB}\n\n{TR}"),
-    ("Fix\x00 it\x1b[31m\n", f"Fix it[31m\n\n{TR}"),                               # control characters
+    ("Here is the commit message:\n\n```text\nFix it\n\nwhy\n```\n", f"Fix it\n\nwhy\n\n{TR}"),  # lead-in
+    ("Subject: Fix it\n\nwhy", f"Fix it\n\nwhy\n\n{TR}"),
+    ("# Fix it\n\nwhy", f"Fix it\n\nwhy\n\n{TR}"),
+    ("Fix it [skip ci]\n\nwhy", None),                                             # would skip PR checks
+    ("Fix it\n\n[CI SKIP] please", None),
+    ("Fix\x00 it\x1b[31m\n\nwhy", f"Fix it[31m\n\nwhy\n\n{TR}"),                   # control characters
     ("Fix it\n\n" + "\n".join(f"line {i}" for i in range(50)),
      "Fix it\n\n" + "\n".join(f"line {i}" for i in range(40)) + f"\n\n{TR}"),     # body capped
-    ("﻿Fix it\n".encode("utf-8"), f"Fix it\n\n{TR}"),                         # BOM
-    ("Fix it\n".encode("utf-16"), None),                                           # PowerShell `>`: no crash
+    ("﻿Fix it\n\nwhy".encode("utf-8"), f"Fix it\n\nwhy\n\n{TR}"),             # BOM
+    ("Fix it\n\nwhy".encode("utf-16"), "no crash"),                                # PowerShell `>`
 ])
-def test_commit_message(tmp_path, data, expected):
+def test_agent_message(tmp_path, data, expected):
     f = tmp_path / agents.new_commit_msg_file()
     if isinstance(data, bytes):
         f.write_bytes(data)
     elif data is not None:
         f.write_text(data, encoding="utf-8")
-    message = agents.commit_message(f, FB, TR)
-    assert message == expected if expected else message.endswith(TR) and "\x00" not in message
+    message = agents.agent_message(agents.read_message_file(f), TR)
+    if expected == "no crash":
+        assert message is None or "\x00" not in message
+    else:
+        assert message == expected
     assert not f.exists()
 
 
-def test_commit_message_ignores_a_symlink(tmp_path):
+def test_message_file_ignores_a_symlink(tmp_path):
     secret = tmp_path / "secret.txt"
-    secret.write_text("Leak me\n")
+    secret.write_text("Leak me\n\nwhy\n")
     link = tmp_path / agents.new_commit_msg_file()
     try:
         link.symlink_to(secret)
     except OSError:
         pytest.skip("symlinks need privileges on this Windows account")
-    assert agents.commit_message(link, FB, TR) == f"{FB}\n\n{TR}"
+    assert agents.read_message_file(link) == ""
     assert not link.exists() and secret.exists()
+
+
+NOTICES = [{"kind": "compatibility", "text": "getEditorTabTitleAsync missing on 233", "source": "IU-233.1/plugins/p/1/c.txt"},
+           {"kind": "experimental", "text": "PsiUsage.textUsage", "source": "IU-263.1/plugins/p/1/e.txt"},
+           {"kind": "deprecated", "text": "runReadAction", "source": "IU-263.1/plugins/p/1/d.txt"}]
+
+
+def test_fix_prompt_keeps_to_the_blocking_problems():
+    prompt = agents.build_fix_prompt({"problems": NOTICES})
+    assert "getEditorTabTitleAsync" in prompt and "Scope: fix only the blocking problems below" in prompt
+    assert "PsiUsage" not in prompt and "runReadAction" not in prompt  # ga_helper nightly, 2026-11-27
+    assert "reflection" in agents.RULES
+    retry = agents.build_fix_prompt({"problems": NOTICES[1:], "review": {"concerns": ["A.kt:3 lost the guard"]}})
+    assert "fix only the reviewer concerns below" in retry and "earlier attempt introduced" in retry
+    noted = agents.build_fix_prompt({"problems": NOTICES[1:], "decision": {"note": "also drop X"}})
+    assert "unless the maintainer's note asks for more" in noted
+
+
+def test_reviewer_sees_only_what_the_run_fixes():
+    notices = agents._notices({"start_problems": NOTICES})
+    assert "getEditorTabTitleAsync" in notices and "PsiUsage" not in notices and "runReadAction" not in notices
+    assert "runReadAction" in agents._notices({"start_problems": NOTICES, "also_fix": ["deprecated"]})
+    prompt = agents._review_prompt("diff", {"start_problems": NOTICES})
+    assert "Code the diff doesn't touch and verifier notices it didn't cause are out of scope" in prompt
+    assert "hidden from Plugin Verifier" in prompt
+
+
+def test_message_recovery_resumes_the_session_without_tools(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(agents, "run", lambda cmd, **k: seen.update(cmd=cmd, input=k["input"]) or
+                        (0, json.dumps({"is_error": False, "result": "Fix it\n\nwhy"}), ""))
+    assert agents.recover_commit_message(".", "s1", "diff --git a/A.kt") == "Fix it\n\nwhy"
+    cmd = seen["cmd"]
+    assert cmd[cmd.index("--resume") + 1] == "s1" and cmd[cmd.index("--tools") + 1] == ""
+    assert "--safe-mode" in cmd and "acceptEdits" not in cmd and "diff --git a/A.kt" in seen["input"]
+    monkeypatch.setattr(agents, "run", lambda cmd, **k: (1, json.dumps({"is_error": True, "result": "x"}), ""))
+    assert agents.recover_commit_message(".", "s1", "d") == ""
+
+
+@pytest.mark.parametrize("cli, rc, out, stopped", [
+    ("claude", agents.TIMEOUT_RC, '{"partial', "timeout"),
+    ("claude", 1, json.dumps({"is_error": True, "subtype": "error_during_execution", "errors": ["API Error: 529"]}),
+     "exit 1"),
+    ("claude", 0, json.dumps({"is_error": True, "subtype": "error_during_execution"}), "error_during_execution"),
+    ("claude", 1, "Usage limit reached", "exit 1"),                    # not JSON
+    ("claude", 0, json.dumps({"is_error": False, "result": "done", "session_id": "s"}), ""),
+    ("codex", 2, "transcript", "exit 2"),
+    ("codex", 0, "transcript", ""),
+])
+def test_any_failed_agent_run_is_unfinished(monkeypatch, cli, rc, out, stopped):
+    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): ([cli, "-p"], prompt))
+    monkeypatch.setattr(agents, "run", lambda *a, **k: (rc, out, ""))
+    assert agents.run_coding_agent(".", "fix it").stopped == stopped
+
+
+def test_review_history_keeps_every_concern():
+    entry = agents.review_history({"verdict": "request_changes", "concerns": ["A.kt:1 x", "B.kt:2 y"]}, 2)
+    assert entry == "Review of attempt 2: request_changes (2 concerns)\n- A.kt:1 x\n- B.kt:2 y"
+
+
+def test_pr_body_groups_verifier_findings_by_ide():
+    from factory import nodes
+    body = nodes._pr_body({"problems": NOTICES}, "header")
+    assert "IU-233.1:\n  [compatibility] getEditorTabTitleAsync" in body
+    assert body.count("IU-263.1:") == 1
+    windows = [{**p, "source": p["source"].replace("/", "\\")} for p in NOTICES]  # local runs on Windows
+    assert nodes._pr_body({"problems": windows}, "header").count("IU-263.1:") == 1
 
 
 def test_prompts_ask_for_a_commit_message_in_a_fresh_file():

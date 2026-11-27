@@ -77,12 +77,26 @@ LINE_BREAK = ("Invalid auth token · Fix external auth token · Invalid Authoriz
 ])
 def test_agent_login_failure_is_a_setup_error(monkeypatch, cli, rc, out, setup_error):
     monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): ([cli, "-p"], prompt))
-    monkeypatch.setattr(agents, "sh", lambda *a, **k: (rc, f"some earlier line\n{out}\n"))
+    # Non-JSON output: claude's own errors before it starts, or a custom agent.
+    monkeypatch.setattr(agents, "run", lambda *a, **k: (rc, f"some earlier line\n{out}\n", ""))
     if setup_error:
         with pytest.raises(SetupError, match="coding agent isn't logged in"):
             run_coding_agent(".", "fix it")
     else:
-        assert run_coding_agent(".", "fix it")[0] == rc
+        assert run_coding_agent(".", "fix it").rc == rc
+
+
+def test_claude_turn_limit_stops_the_attempt(monkeypatch):
+    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): (["claude", "-p"], prompt))
+    capped = json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True, "num_turns": 81,
+                         "session_id": "s1", "errors": ["Reached maximum number of turns (80)"]})
+    monkeypatch.setattr(agents, "run", lambda *a, **k: (1, capped, ""))
+    agent = run_coding_agent(".", "fix it")
+    assert (agent.stopped, agent.session, agent.stats) == ("turn limit", "s1", "81 turns")
+    assert agent.output == "Reached maximum number of turns (80)"
+    monkeypatch.setattr(agents, "run", lambda *a, **k: (1, _review_json(is_error=True, result=NO_TOKEN), ""))
+    with pytest.raises(SetupError, match="coding agent isn't logged in"):
+        run_coding_agent(".", "fix it")
 
 
 def _review_json(**fields) -> str:

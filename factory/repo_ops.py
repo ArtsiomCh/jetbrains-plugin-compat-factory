@@ -291,7 +291,8 @@ def guard_checks(diff: str) -> list[str]:
 _BUILD_OUTPUT = re.compile(r"(^|/)(build|\.gradle|\.intellijPlatform)/")
 
 
-def commit_all(worktree: str | Path, message: str) -> bool:
+def stage_all(worktree: str | Path) -> bool:
+    """True when a change is staged."""
     sh(["git", "add", "-A"], cwd=worktree, check=True)
     # Never commit build output, even if the repo's .gitignore misses it. Unstaged after the fact:
     # `git add` with exclude pathspecs fails once those paths exist and are gitignored.
@@ -301,10 +302,24 @@ def commit_all(worktree: str | Path, message: str) -> bool:
         sh(["git", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"], cwd=worktree,
            check=True, input="\0".join(stray))
     rc, _ = sh(["git", "diff", "--cached", "--quiet"], cwd=worktree)
-    if rc == 0:
+    return rc != 0
+
+
+def commit_all(worktree: str | Path, message: str) -> bool:
+    if not stage_all(worktree):
         return False
     sh(["git", "commit", "-m", message], cwd=worktree, check=True)
     return True
+
+
+def discard_changes(worktree: str | Path) -> None:
+    """Back to HEAD. Untracked files go too, but not ignored ones nor the build output commit_all
+    leaves out when the repo doesn't ignore it: the verifier reports in build/ are read later
+    (source_roles, the reviewer's verified IDEs)."""
+    sh(["git", "reset", "-q", "--hard", "HEAD"], cwd=worktree, check=True)
+    # Ignore-file syntax: a name without a slash matches at any depth, as _BUILD_OUTPUT does.
+    keep = [arg for d in ("build", ".gradle", ".intellijPlatform") for arg in ("-e", d)]
+    sh(["git", "clean", "-fdq", *keep], cwd=worktree, check=True)
 
 
 def head_sha(worktree: str | Path) -> str:
