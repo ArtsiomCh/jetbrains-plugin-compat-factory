@@ -19,6 +19,7 @@ def branch_worktree(tmp_path: Path, monkeypatch):
     git(tmp_path, "clone", "-q", str(remote), str(wt))
     (wt / "src").mkdir()
     (wt / "src" / "A.kt").write_text("val a = 1\n")
+    (wt / "gradle.properties").write_text("pluginUntilBuild = 253.*\n")
     git(wt, "add", "-A")
     git(wt, "commit", "-q", "-m", "base")
     git(wt, "push", "-q", "origin", "main")
@@ -35,12 +36,32 @@ def branch_worktree(tmp_path: Path, monkeypatch):
 def test_review_is_given_the_branch_commit_messages(branch_worktree, monkeypatch):
     state, wt = branch_worktree
     seen = {}
-    monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits: seen.update(commits=commits, diff=diff)
+    monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits, **k: seen.update(commits=commits, diff=diff)
                         or {"verdict": "approve", "concerns": [], "summary": ""})
     update = nodes.review(state)
     head = git(wt, "rev-parse", "--short", "HEAD").strip()
     assert seen["commits"] == f"commit {head}\nbump" and "gradle.properties" in seen["diff"]
     assert "platform_sources" not in update  # FACTORY_REVIEWER=none: guard checks need no sources
+
+
+def test_a_bump_only_change_skips_the_model_review(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex:gpt-6.2-astra:high")
+    monkeypatch.setattr(nodes, "platform_sources", lambda s: pytest.fail("no sources for a bump"))
+    monkeypatch.setattr(agents, "_codex_review", lambda *a: pytest.fail("no model review for a bump"))
+    review = nodes.review(state)["review"]
+    assert review["verdict"] == "approve" and "version bump" in review["summary"]
+
+    reviewed = []
+    monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
+    monkeypatch.setattr(agents, "_codex_review", lambda *a: reviewed.append(1) or agents.Review(
+        verdict="approve", summary="ok", stats="1k in"))
+    assert nodes.review({**state, "attempts": 1})["review"]["verdict"] == "approve" and reviewed  # an agent ran
+    (wt / "gradle.properties").write_text("pluginUntilBuild = 263.*\nkotlin.stdlib.default.dependency = false\n")
+    git(wt, "commit", "-qam", "more than the bump, in the same file")
+    update = nodes.review(state)
+    assert len(reviewed) == 2
+    assert update["history"][-1].splitlines()[:2] == ["Review of attempt 0: approve (0 concerns)", "Usage: 1k in"]
 
 
 def test_a_failed_first_build_keeps_the_first_verifier_notices(branch_worktree):
@@ -61,7 +82,7 @@ def test_review_verdict_stands_until_the_commits_or_reasons_change(branch_worktr
     reviews = iter([{"verdict": "request_changes", "concerns": ["A.kt:1 wrong"], "summary": ""},
                     {"verdict": "approve", "concerns": [], "summary": ""},
                     {"verdict": "request_changes", "concerns": ["reason doesn't hold"], "summary": ""}])
-    monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits: next(reviews))
+    monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits, **k: next(reviews))
     state = {**state, **nodes.review(state)}
     again = nodes.review(state)  # a second look must not approve the rejected diff
     assert set(again) == {"history"} and "(request_changes) stands" in again["history"][0]
@@ -115,7 +136,7 @@ def test_fix_commits_only_finished_work_with_a_what_and_why(branch_worktree, mon
     assert git(wt, "status", "--porcelain", "--", "src") == ""  # nothing half-done left behind
     assert (wt / "build" / "report.txt").exists()
     log = next(h for h in update["history"] if h.startswith("Agent attempt 1:"))
-    assert "(12 turns)" in log
+    assert log.splitlines()[-1] == "Usage: 12 turns"  # off the first line, which the PR body shows
     if committed:
         message = git(wt, "log", "-1", "--format=%B").strip()
         assert message.splitlines()[0] == "Guard the read" and message.endswith("Factory-Attempt: 1")

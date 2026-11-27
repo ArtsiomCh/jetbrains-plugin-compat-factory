@@ -100,7 +100,26 @@ class AgentRun:
     stats: str = ""
 
 
+def _tokens(n) -> str:
+    n = int(n or 0)
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
+
+
+def _best_effort(stats):
+    """Usage is telemetry: a field a newer CLI renames or nests must not fail a finished attempt or
+    review, whose edits or verdict would be lost."""
+    def wrapped(arg) -> str:
+        try:
+            return stats(arg)
+        except (TypeError, ValueError, AttributeError):
+            return ""
+    return wrapped
+
+
+@_best_effort
 def _claude_stats(result: dict) -> str:
+    """Turns, minutes, list-price cost and tokens per model. Per model, because a subagent may run on
+    a cheaper one; tokens by kind, because a subscription's quota needn't weigh them as the price does."""
     parts = []
     if (turns := result.get("num_turns")) is not None:
         parts.append(f"{turns} turns")
@@ -108,7 +127,55 @@ def _claude_stats(result: dict) -> str:
         parts.append(f"{ms / 60000:.0f} min")
     if (usd := result.get("total_cost_usd")) is not None:  # on a subscription it's notional
         parts.append(f"${usd:.2f} at list price")
+    for model, u in sorted((result.get("modelUsage") or {}).items()):
+        parts.append(f"{model}: {_tokens(u.get('inputTokens'))} in, {_tokens(u.get('cacheReadInputTokens'))} "
+                     f"cache read, {_tokens(u.get('cacheCreationInputTokens'))} cache write, "
+                     f"{_tokens(u.get('outputTokens'))} out")
+    # subagent_stats.spawned: 2.1.332 (a run with one --agents subagent reported 1).
+    if spawned := (result.get("subagent_stats") or {}).get("spawned"):
+        parts.append(f"{spawned} subagents")
     return ", ".join(parts)
+
+
+_CODEX_USAGE = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens",
+                "reasoning_output_tokens")
+
+
+@_best_effort
+def _codex_stats(jsonl: str) -> str:
+    """Token usage from `codex exec --json` (0.166: one turn.completed event per turn)."""
+    total = dict.fromkeys(_CODEX_USAGE, 0)
+    seen = False
+    for line in jsonl.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "turn.completed":
+            seen = True
+            usage = event.get("usage") or {}
+            for k in _CODEX_USAGE:
+                if isinstance(usage.get(k), (int, float)):
+                    total[k] += int(usage[k])
+    if not seen:
+        return ""
+    write = f", {_tokens(total['cache_write_input_tokens'])} cache write" if total["cache_write_input_tokens"] else ""
+    return (f"{_tokens(total['input_tokens'])} in ({_tokens(total['cached_input_tokens'])} cached{write}), "
+            f"{_tokens(total['output_tokens'])} out ({_tokens(total['reasoning_output_tokens'])} reasoning)")
+
+
+def _codex_failure(jsonl: str, err: str) -> str:
+    """Why `codex exec --json` failed, without its event stream: command events carry whole command
+    outputs (plugin files the reviewer printed)."""
+    messages = []
+    for line in jsonl.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") in ("error", "turn.failed"):
+            messages.append(str(event.get("message") or event.get("error") or event)[:500])
+    return "\n".join([*messages[-5:], tail(err, 30)]).strip()
 
 
 def run_coding_agent(worktree: str, prompt: str, read_dirs=(), target_ide: str | None = None) -> AgentRun:
@@ -182,8 +249,15 @@ RULES = (
     # reflection "so that neither build's bytecode references" them.
     "- Never hide an API usage from Plugin Verifier (reflection, string-based lookups, "
     "suppressions).\n"
-    "- Run ./gradlew buildPlugin test verifyPlugin before finishing (use `sh ./gradlew` if "
-    "./gradlew isn't executable)."
+    # The verifier's console output (every notice, per IDE) filled the coder's context, and the factory
+    # verifies again after every attempt anyway. No -q for test: it hides which tests failed. Whether
+    # -q quiets the verifier's own output is unchecked; the reports are what the coder should read.
+    "- Check your change with `./gradlew --console=plain test` (use `sh ./gradlew` if ./gradlew isn't "
+    "executable). It compiles and tests against the build in `platformVersion` only, and the verifier's "
+    "problems usually come from another build, so before finishing a fix for one run "
+    "`./gradlew -q --console=plain verifyPlugin` once and read just the reports for that problem under "
+    "build/reports/pluginVerifier/<IDE>/. The factory runs the full build, tests and Plugin Verifier "
+    "after you finish."
 )
 
 # TerminaLinker PR 1 (2026-11-22): told only to make verifyPlugin pass, the coder replaced the
@@ -384,6 +458,7 @@ class Review(BaseModel):
     verdict: Literal["approve", "request_changes"]
     concerns: list[str] = Field(default_factory=list)
     summary: str
+    stats: str = ""  # the reviewer's token usage, filled in by the factory (not in REVIEW_SCHEMA)
 
 
 # The intent criteria come from TerminaLinker PR 1 (see METHOD): this reviewer approved the renamed
@@ -438,7 +513,8 @@ REVIEW_SCHEMA = {
 
 def reviewer_command(model: str, schema: Path, out: Path, effort: str = "") -> list[str]:
     # Prompt goes on stdin ("-"): a 60k-char diff exceeds the Windows command-line limit.
-    cmd = ["codex", "exec", "--sandbox", "read-only", "--ephemeral",
+    # --json: events on stdout, for the token usage; the verdict still comes from `out`.
+    cmd = ["codex", "exec", "--json", "--sandbox", "read-only", "--ephemeral",
            "--output-schema", str(schema), "--output-last-message", str(out)]
     return cmd + _codex_model_flags(model, effort) + ["-"]
 
@@ -539,11 +615,15 @@ def _codex_review(diff: str, state, model: str, effort: str, commits: str = "") 
         sh(git + ["worktree", "add", "--detach", str(tree), "HEAD"], cwd=state["worktree"], check=True,
            env=untrusted_env())
         try:
-            sh(reviewer_command(model, schema, out, effort), cwd=tree, timeout=1800, check=True,
-               input=_review_prompt(diff, state, commits), env=untrusted_env(keep_ai_login=True))
+            rc, events, err = run(reviewer_command(model, schema, out, effort), cwd=tree, timeout=1800,
+                                  input=_review_prompt(diff, state, commits), env=untrusted_env(keep_ai_login=True))
+            if rc != 0:
+                raise RuntimeError(f"codex reviewer failed ({rc}):\n{_codex_failure(events, err)}")
         finally:
             sh(git + ["worktree", "remove", "--force", str(tree)], cwd=state["worktree"], env=untrusted_env())
-        return Review.model_validate_json(out.read_text(encoding="utf-8"))
+        review = Review.model_validate_json(out.read_text(encoding="utf-8"))
+        review.stats = _codex_stats(events)
+        return review
 
 
 def _claude_review(diff: str, state, model: str, effort: str, commits: str = "") -> Review:
@@ -561,12 +641,15 @@ def _claude_review(diff: str, state, model: str, effort: str, commits: str = "")
         raise_if_login_failed(str(result.get("result", "")), "Claude reviewer")
     if rc != 0 or result.get("is_error") or "structured_output" not in result:
         raise RuntimeError(f"Claude reviewer returned no verdict (exit {rc}): {tail(out + err, 20)}")
-    return Review.model_validate(result["structured_output"])
+    review = Review.model_validate(result["structured_output"])
+    review.stats = _claude_stats(result)
+    return review
 
 
-def review_diff(diff: str, state, commits: str = "") -> dict:
+def review_diff(diff: str, state, commits: str = "", bump_only: bool = False) -> dict:
     """Guard checks always run. FACTORY_REVIEWER: <spec> (default codex) | none.
-    commits: the branch's commit messages, the coder's account of each fix."""
+    commits: the branch's commit messages, the coder's account of each fix.
+    bump_only: the diff is the factory's own version bump, nothing for a model to judge."""
     violations = guard_checks(diff)
     reviewer = os.environ.get("FACTORY_REVIEWER", "codex")
 
@@ -575,6 +658,8 @@ def review_diff(diff: str, state, commits: str = "") -> dict:
         review = Review(verdict="request_changes", summary="Guard checks failed; LLM review skipped.")
     elif reviewer == "none":
         review = Review(verdict="approve", summary="LLM review disabled; guard checks only.")
+    elif bump_only:
+        review = Review(verdict="approve", summary="Only the factory's version bump; guard checks only.")
     else:
         name, model, effort = parse_spec(reviewer)
         review = (_claude_review if name == "claude" else _codex_review)(diff, state, model, effort, commits)
@@ -596,5 +681,7 @@ def review_history(review: dict, attempt: int) -> str:
     """Every review's concerns in the run log: only the last review's reach the PR body, and the
     ones that drove earlier attempts were lost (ga_helper nightly, 2026-11-27)."""
     concerns = review.get("concerns") or []
+    # Usage below the first line: the PR body's factory log takes only first lines.
     return "\n".join([f"Review of attempt {attempt}: {review.get('verdict')} ({len(concerns)} concerns)",
+                      *([f"Usage: {review['stats']}"] if review.get("stats") else []),
                       *(f"- {c}" for c in concerns)])

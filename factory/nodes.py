@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 
 from langgraph.types import interrupt
@@ -189,7 +190,9 @@ def verify(state):
     if not Path(cmd[0]).is_absolute() and (wt / cmd[0]).exists():  # see verify_command
         cmd = [str(wt / cmd[0]), *cmd[1:]]
     # Gradle runs build code the agent may have edited: no GitHub or AI credentials.
+    started = time.monotonic()
     rc, out = sh(cmd, cwd=wt, timeout=2 * 3600, env=untrusted_env(target_ide=target_ide(state)))
+    minutes = (time.monotonic() - started) / 60
     # Only for the default command: a custom verify_cmd needn't print Gradle's markers.
     if rc != 0 and not state.get("verify_cmd") and not GRADLE_RAN.search(out):
         raise SetupError(f"Gradle didn't start (exit {rc}). Fix the environment (e.g. JAVA_HOME) "
@@ -221,7 +224,8 @@ def verify(state):
     counts: dict[str, int] = {}
     for p in problems:
         counts[p["kind"]] = counts.get(p["kind"], 0) + 1
-    history = [f"Verify (attempt {state.get('attempts', 0)}): exit {rc}, problems {counts or 'none'}"]
+    history = [f"Verify (attempt {state.get('attempts', 0)}): exit {rc}, problems {counts or 'none'}, "
+               f"{minutes:.0f} min"]
     if any(p["kind"] == "build" for p in problems):
         history.append(build_failure_excerpt(out))  # the run log is often all a CI run leaves
     update = {"build_ok": rc == 0, "problems": problems,
@@ -362,7 +366,8 @@ def fix(state):
         else:
             commit_all(wt, message)
             outcome = f"committed{recovered}: {message.splitlines()[0]}"
-    stats = f" ({agent.stats})" if agent.stats else ""
+    # Usage below the first line: the PR body's factory log takes only first lines.
+    stats = f"\nUsage: {agent.stats}" if agent.stats else ""
     history.append(f"Agent attempt {attempt}: exit {agent.rc}, {outcome}{stats}")
     if agent.output.strip():
         history.append(summarize_agent_output(agent.output))
@@ -376,6 +381,22 @@ def fix(state):
 
 # ---------------------------------------------------------------- 6. independent review
 
+def _is_factory_bump(state, base: str) -> bool:
+    """The branch's whole change is exactly what bump_versions makes of the base's gradle.properties:
+    deterministic and checked by the guards, nothing for a model to judge. Saves a review and the
+    sources download per bump-only build. The file's content, not just its name: a maintainer commit
+    or an added file must still get a review."""
+    wt = state["worktree"]
+    if sh_stdout(["git", "diff", "--name-only", f"{base}...HEAD"], cwd=wt).split() != ["gradle.properties"]:
+        return False
+    merge_base = sh_stdout(["git", "merge-base", base, "HEAD"], cwd=wt).strip()
+    rc, before = sh(["git", "show", f"{merge_base}:gradle.properties"], cwd=wt)
+    if rc != 0:
+        return False
+    expected, _ = bump_gradle_properties(before, branch_of(state["target_build"]), state.get("platform_version"))
+    return expected != before and sh_stdout(["git", "show", "HEAD:gradle.properties"], cwd=wt) == expected
+
+
 def review(state):
     # The reviewer's inputs that can change: the commits and, for --also-fix, the coder's reasons for
     # usages it left (a reason-only retry must reach it).
@@ -385,14 +406,16 @@ def review(state):
         # Nothing new since: a second look could approve the diff the last one rejected.
         return {"history": [f"Review of attempt {state.get('attempts', 0)}: nothing new since the last "
                             f"review, its verdict ({state['review']['verdict']}) stands"]}
-    # A bump-only change reaches review without a fix; guard checks alone need no sources.
-    sources = platform_sources(state) if os.environ.get("FACTORY_REVIEWER", "codex") != "none" else {}
-    state = {**state, **sources}
     base = f"origin/{_base(state)}"
+    bump_only = not state.get("attempts") and _is_factory_bump(state, base)
+    # Guard checks alone need no sources.
+    llm = os.environ.get("FACTORY_REVIEWER", "codex") != "none" and not bump_only
+    sources = platform_sources(state) if llm else {}
+    state = {**state, **sources}
     _, diff = sh(["git", "diff", f"{base}...HEAD"], cwd=state["worktree"])
     # Newest first: a cut keeps the reasoning of the latest attempt, which answers the last review.
     _, commits = sh(["git", "log", "--format=commit %h%n%B", f"{base}..HEAD"], cwd=state["worktree"])
-    result = review_diff(diff, state, commits.strip())
+    result = review_diff(diff, state, commits.strip(), bump_only=bump_only)
     update = {"review": result, "reviewed": key,
               "history": [*sources.get("history", []), review_history(result, state.get("attempts", 0))]}
     update.update({k: v for k, v in sources.items() if k != "history"})

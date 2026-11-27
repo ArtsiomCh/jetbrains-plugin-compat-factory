@@ -7,7 +7,7 @@
 | Deterministic work stays deterministic | Version bump, verifier parsing and guards are plain Python (`repo_ops.py`), with no LLM involved |
 | Agents are wrapped, not rebuilt | `fix` shells out to Claude Code (`claude -p`) or Codex (`codex exec`) in an isolated git worktree |
 | Subscriptions, not API keys | Both the coder and the reviewer are CLIs (`claude`, `codex`) running on their own login |
-| The generator doesn't grade itself | `review` runs a fresh read-only session (`codex exec`, or `claude -p` with only Read/Glob/Grep) with a JSON output schema, plus hard guards the agent can't argue with: no since-build change anywhere, no `failureLevel` change, no `.github/` or agent-config (`CLAUDE.md`, `AGENTS.md`, `AGENTS.override.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`) edits, no deleted, moved-out, disabled or removed tests. The guards are line heuristics over the diff (`guard_checks`): they catch the obvious cases and the reviewer covers the rest. CI codes with Claude and reviews with Codex |
+| The generator doesn't grade itself | `review` runs a fresh read-only session (`codex exec`, or `claude -p` with only Read/Glob/Grep) with a JSON output schema, plus hard guards the agent can't argue with: no since-build change anywhere, no `failureLevel` change, no `.github/` or agent-config (`CLAUDE.md`, `AGENTS.md`, `AGENTS.override.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`) edits, no deleted, moved-out, disabled or removed tests. The guards are line heuristics over the diff (`guard_checks`): they catch the obvious cases and the reviewer covers the rest. A change that is exactly the factory's own version bump gets the guards only. CI codes with Claude and reviews with Codex |
 | Fixes follow the platform's intent, not the verifier | Plugin Verifier only finds the problems. Both agents get the IntelliJ sources of the oldest supported build and the target ([platform_sources.py](../factory/platform_sources.py)). The coder traces each call site's thread and lock and writes its reasoning into the commit message. The reviewer sees the original notices and those messages, and rejects the deprecated behaviour renamed, unless the reason given covers that call site |
 | Runs stay on their task | The coder fixes only the blocking problems (plus `--also-fix` usages when asked), and the reviewer judges only what the diff changes and breaks. Other verifier notices are out of scope for both |
 | Bounded loops | `max_fix_attempts` (default 3) for both build failures and review concerns, then escalate as a draft PR. Each attempt has 80 turns and 70 minutes; one that runs out is discarded |
@@ -19,6 +19,13 @@
 | Auditable | Every node appends to `history`, which goes into the PR body and the run log |
 
 ## Log
+
+**2026-11-27: Runs log their token usage; the coder leaves the final verify to the factory; a bump-only change gets no model review.**
+Why: the maintainer wants runs to use fewer tokens, and there was no data on where they go.
+- **Usage:** each coder attempt and Claude review logs tokens per model (input, cache read, cache write, output) and subagent runs from claude's JSON; each Codex review logs its tokens from `codex exec --json`; each verify logs its minutes. The usage goes on the history entry's second line, so the PR body's factory log leaves it out. List-price cost alone can't say what a subscription quota counts. Parsing is best effort: a changed field never fails a run.
+- **Gradle:** the coder checks its change with `test` (not `-q`, which hides the failing tests), and runs `verifyPlugin` once before finishing a fix for a verifier problem, reading only that problem's reports. It used to be told to run `buildPlugin test verifyPlugin`, whose console lists every notice per IDE, and the factory deletes those reports and verifies again anyway.
+- **Bump-only:** when no agent ran and the branch's whole change is exactly what `bump_versions` makes of the base's `gradle.properties`, the guards decide without a model review or the sources download.
+Further savings wait for that data (Ideas).
 
 **2026-11-27: Runs stay on the task they were started for; every commit says what and why.**
 Why: ga_helper's first full run (draft PR 1) fixed the 233 break in attempt 1 with seven lines of Gradle config. The fix prompt also offered the non-blocking notices "if small and safe", and the reviewer was shown all of them. It then rejected the clean fix over experimental Find Usages APIs the diff never touched. Attempts 2 and 3 went into unrequested cleanup and hit the 80-turn limit. The factory committed attempt 3's half-done edits under a subject-only fallback message, including a reflective lookup that hid usages from the verifier.
@@ -154,3 +161,8 @@ Why: as `.github/workflows/` in this repo it ran here on schedule and failed (no
 - **Fan out over all plugins:** a parent graph that uses `Send` to run one subgraph per repo.
 - **Control room in the IDE:** a small JetBrains plugin that lists paused threads through `langgraph-sdk` and resumes them, with the diff in the IDE's diff viewer.
 - **Evals:** replay past platform migrations (known before/after commits) as a LangSmith dataset to compare agents and models.
+- **Token savings to weigh once runs log their usage (2026-11-27):** ranked by expected effect; each needs a matched replay (ga_helper's 263.7307.353, TerminaLinker PR 1) before it ships.
+  - Bounded hints computed before the coder starts: the plugin's call sites and the declaring file in each source tree per blocking problem. Kotlin top-level declarations defeat a plain class-to-file map, and grep misses callers through lambdas (PR 1's decisive one), so hints only, with METHOD unchanged.
+  - Re-reviews get the previous concerns and what changed since, with the full diff still available; effort stays high (Codex caught a 263-only test failure verify missed).
+  - A locator subagent on Haiku or Sonnet (`--agents`, tested on 2.1.332) for searching sources, returning file and line references only; Opus reads the decisive lines and judges. Worth it only if searches dominate the coder's tokens.
+  - Rejected: resuming the previous coder session on retries (a long transcript with reasoning about discarded edits, and the cache may not outlive verify and review); a cheaper coder model or effort without an A/B replay.
