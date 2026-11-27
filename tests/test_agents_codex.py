@@ -240,6 +240,32 @@ def test_usage_parsing_never_fails_a_run():
     assert "3k cache write" in agents._codex_stats(write)
 
 
+def test_a_re_review_gets_the_concerns_and_what_changed_not_the_whole_diff():
+    previous = agents.PreviousReview(concerns=["build.gradle.kts:100 names the wrong mode"], sha="e3d1338abcdef0123",
+                                     since="diff --git a/build.gradle.kts\n+// disable",
+                                     touched="diff --git a/build.gradle.kts\n+jvmDefault", files=" build.gradle.kts | 6 +",
+                                     earlier=["A.kt:3 lost the guard"])
+    prompt = agents._review_prompt("WHOLE BRANCH DIFF", {"base_branch": "master"}, "commit abc\nfix", previous)
+    assert "re-review" in prompt and "(at e3d1338abcde)" in prompt and "from origin/master" in prompt
+    assert "- build.gradle.kts:100 names the wrong mode" in prompt and "Repeat each unresolved one" in prompt
+    assert "judged resolved since" in prompt and "- A.kt:3 lost the guard" in prompt
+    assert "+// disable" in prompt and "+jvmDefault" in prompt and " build.gradle.kts | 6 +" in prompt
+    assert "WHOLE BRANCH DIFF" not in prompt and "whole branch as it now stands" in prompt
+    assert "check every reason" not in prompt
+    reasons_only = agents._review_prompt("d", {"also_fix": ["deprecated"]}, "", agents.PreviousReview(["x"], "s", "", "", "f"))
+    assert "only the coder's reasons for usages it left changed" in reasons_only and "check every reason" in reasons_only
+    assert "Diff:\nWHOLE BRANCH DIFF" in agents._review_prompt("WHOLE BRANCH DIFF", {})
+
+
+def test_only_a_model_review_can_be_built_on(monkeypatch):
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex:gpt-6.2-astra:high")
+    monkeypatch.setattr(agents, "_codex_review", lambda *a: agents.Review(verdict="request_changes",
+                                                                          concerns=["c"], summary="s"))
+    assert agents.review_diff("diff --git a/A.kt b/A.kt\n+x\n", {})["model_reviewed"] is True
+    guarded = agents.review_diff("diff --git a/.github/x.yml b/.github/x.yml\n+x\n", {})
+    assert guarded["verdict"] == "request_changes" and guarded["model_reviewed"] is False
+
+
 def test_review_history_keeps_every_concern():
     entry = agents.review_history({"verdict": "request_changes", "concerns": ["A.kt:1 x", "B.kt:2 y"]}, 2)
     assert entry == "Review of attempt 2: request_changes (2 concerns)\n- A.kt:1 x\n- B.kt:2 y"

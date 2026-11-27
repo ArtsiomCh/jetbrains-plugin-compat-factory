@@ -46,6 +46,8 @@ class FactoryState(TypedDict):
     problems: NotRequired[list[Problem]]
     has_changes: NotRequired[bool]     # commits ahead of the base branch
     reviewed: NotRequired[str]         # HEAD and leftover reasons the latest review saw (nodes.review)
+    reviewed_sha: NotRequired[str]     # HEAD the latest review saw, for a re-review of what changed since
+    earlier_concerns: NotRequired[list[str]]  # concerns of the reviews before the latest, since a full one
     attempts: NotRequired[int]
     review: NotRequired[dict]
     decision: NotRequired[Decision]

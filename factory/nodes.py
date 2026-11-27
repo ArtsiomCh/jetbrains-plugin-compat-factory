@@ -11,7 +11,7 @@ from pathlib import Path
 
 from langgraph.types import interrupt
 
-from .agents import (LEFTOVERS_FILE, agent_message, asks_for_cleanup, build_fix_prompt, goal_usages,
+from .agents import (LEFTOVERS_FILE, MAX_DIFF_CHARS, PreviousReview, agent_message, asks_for_cleanup, build_fix_prompt, goal_usages,
                      new_commit_msg_file, read_leftovers, read_message_file, recover_commit_message,
                      review_diff, review_history, run_coding_agent, summarize_agent_output)
 from .jetbrains import latest_release, release_version
@@ -397,11 +397,38 @@ def _is_factory_bump(state, base: str) -> bool:
     return expected != before and sh_stdout(["git", "show", "HEAD:gradle.properties"], cwd=wt) == expected
 
 
+def _previous_review(state, base: str) -> PreviousReview | None:
+    """The last review, when it requested changes on a commit HEAD still builds on: the re-review then
+    gets its concerns and what changed since, not the whole branch again. Otherwise (first review,
+    after an approval and a maintainer's revise, after a guard-only rejection no model saw, or a
+    branch rewritten under it) a full review."""
+    review, sha, wt = state.get("review") or {}, state.get("reviewed_sha"), state["worktree"]
+    if (review.get("verdict") != "request_changes" or not review.get("concerns") or not sha
+            or not review.get("model_reviewed")):
+        return None
+    if sh(["git", "merge-base", "--is-ancestor", sha, "HEAD"], cwd=wt)[0] != 0:
+        return None
+    # A merge brings the base's own commits into the range: they aren't the coder's changes.
+    if sh_stdout(["git", "rev-list", "--merges", f"{sha}..HEAD"], cwd=wt).strip():
+        return None
+    since = sh_stdout(["git", "diff", sha, "HEAD"], cwd=wt)
+    paths = sh_stdout(["git", "diff", "--name-only", sha, "HEAD"], cwd=wt).split()
+    touched = sh_stdout(["git", "diff", f"{base}...HEAD", "--", *paths], cwd=wt) if paths else ""
+    # Cut, a re-review would judge part of the changes and become the baseline for the next one.
+    if len(since) + len(touched) > MAX_DIFF_CHARS:
+        return None
+    return PreviousReview(concerns=review["concerns"], sha=sha, since=since, touched=touched,
+                          # Untruncated names: git shortens them to fit 80 columns without a terminal.
+                          files=sh_stdout(["git", "diff", "--stat=1000,1000", f"{base}...HEAD"], cwd=wt).rstrip(),
+                          earlier=state.get("earlier_concerns") or [])
+
+
 def review(state):
     # The reviewer's inputs that can change: the commits and, for --also-fix, the coder's reasons for
     # usages it left (a reason-only retry must reach it).
     # A string: tuples would come back from the checkpoint as lists and never compare equal.
-    key = head_sha(state["worktree"]) + json.dumps(state.get("leftover_reasons") or {}, sort_keys=True)
+    head = head_sha(state["worktree"])
+    key = head + json.dumps(state.get("leftover_reasons") or {}, sort_keys=True)
     if state.get("reviewed") == key and state.get("review"):
         # Nothing new since: a second look could approve the diff the last one rejected.
         return {"history": [f"Review of attempt {state.get('attempts', 0)}: nothing new since the last "
@@ -415,8 +442,12 @@ def review(state):
     _, diff = sh(["git", "diff", f"{base}...HEAD"], cwd=state["worktree"])
     # Newest first: a cut keeps the reasoning of the latest attempt, which answers the last review.
     _, commits = sh(["git", "log", "--format=commit %h%n%B", f"{base}..HEAD"], cwd=state["worktree"])
-    result = review_diff(diff, state, commits.strip(), bump_only=bump_only)
-    update = {"review": result, "reviewed": key,
+    previous = _previous_review(state, base)
+    result = review_diff(diff, state, commits.strip(), bump_only=bump_only, previous=previous)
+    update = {"review": result, "reviewed": key, "reviewed_sha": head,
+              # What the re-reviews since the last full review have asked for, so a later one checks
+              # the fixes weren't undone.
+              "earlier_concerns": [*previous.earlier, *previous.concerns] if previous else [],
               "history": [*sources.get("history", []), review_history(result, state.get("attempts", 0))]}
     update.update({k: v for k, v in sources.items() if k != "history"})
     return update

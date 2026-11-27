@@ -94,6 +94,60 @@ def test_review_verdict_stands_until_the_commits_or_reasons_change(branch_worktr
     assert nodes.review(state)["review"]["verdict"] == "request_changes"
 
 
+def test_a_re_review_sees_what_changed_since_a_rejection(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    state["attempts"] = 1
+    seen = []
+    verdicts = iter([{"verdict": "request_changes", "concerns": ["A.kt:1 wrong"], "summary": "", "model_reviewed": True},
+                     {"verdict": "request_changes", "concerns": ["still"], "summary": "", "model_reviewed": False},
+                     {"verdict": "approve", "concerns": [], "summary": "", "model_reviewed": True},
+                     {"verdict": "approve", "concerns": [], "summary": "", "model_reviewed": True}])
+    monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits, previous=None, **k:
+                        seen.append(previous) or next(verdicts))
+
+    def commit(text):
+        (wt / "src" / "A.kt").write_text(text)
+        git(wt, "commit", "-qam", text)
+
+    state = {**state, **nodes.review(state)}
+    assert seen[-1] is None  # the first review sees the whole branch
+    commit("val a = 2\n")
+    state = {**state, **nodes.review(state)}
+    assert seen[-1].concerns == ["A.kt:1 wrong"] and "+val a = 2" in seen[-1].since
+    assert "gradle.properties" not in seen[-1].since and "gradle.properties" in seen[-1].files
+    assert "src/A.kt" in seen[-1].touched and "gradle.properties" not in seen[-1].touched
+    assert state["earlier_concerns"] == ["A.kt:1 wrong"]
+    commit("val a = 3\n")  # the last verdict was the guards' alone: no model saw the branch then
+    state = {**state, **nodes.review(state)}
+    assert seen[-1] is None and state["earlier_concerns"] == []
+    state["review"] = {"verdict": "request_changes", "concerns": ["x"], "model_reviewed": True}
+    git(wt, "commit", "-q", "--amend", "-m", "rewritten")  # reviewed commit no longer in the branch
+    nodes.review(state)
+    assert seen[-1] is None and len(seen) == 4
+
+
+def test_a_re_review_falls_back_to_a_full_one(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    seen = []
+    monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits, previous=None, **k:
+                        seen.append(previous) or {"verdict": "request_changes", "concerns": ["c"], "summary": "",
+                                                  "model_reviewed": True})
+    state = {**state, "attempts": 1, **nodes.review({**state, "attempts": 1})}
+    (wt / "src" / "Big.kt").write_text("x" * (nodes.MAX_DIFF_CHARS + 1))  # a cut re-review would judge part
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "big")
+    state = {**state, **nodes.review(state)}
+    assert seen[-1] is None
+    git(wt, "checkout", "-q", "-b", "side", "main")  # a merge brings in commits that aren't the coder's
+    (wt / "src" / "Other.kt").write_text("class Other\n")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "upstream")
+    git(wt, "checkout", "-q", "compat/263")
+    git(wt, "merge", "-q", "--no-edit", "side")
+    nodes.review(state)
+    assert seen[-1] is None and len(seen) == 3
+
+
 def _agent(write=None, stopped="", session="", commit=False):
     def run(worktree, prompt, read_dirs=(), target_ide=None):
         msg_file = next(w for w in prompt.split() if w.startswith(".factory-commit-msg-"))
