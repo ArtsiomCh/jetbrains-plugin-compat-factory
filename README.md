@@ -12,7 +12,8 @@ the IntelliJ sources and are judged on the platform's intent; a CI replay of PR 
 matched the rework where earlier replays fell short, but escalated (item W). ga_helper's first full
 run fixed its 2023.3 break in one attempt, then strayed into unrequested cleanup and escalated; since runs
 stay on their task, its rerun opened ga_helper PR 2, a 6-line fix approved in 35 minutes (2026-11-27).
-Runs log their token usage. Not yet exercised: CI's first login refresh. Open items:
+Runs log their token usage, and a new PR mentions the repo owner. Not yet exercised: CI's first login
+refresh. Open items:
 [docs/decisions.md](docs/decisions.md#open-items-2026-11-20).
 
 ```mermaid

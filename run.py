@@ -71,6 +71,8 @@ def drive(graph, inp, config, interactive: bool) -> str | None:
                 print(f"\nstatus={status} build_ok={final.get('build_ok')} thread={thread}")
                 return status
             print(f"\nstatus={final.get('status')} pr={final.get('pr_url', '-')} thread={thread}")
+            # For the workflow's "Notify the maintainer" step.
+            step_output({"status": final.get("status", ""), "pr_url": final.get("pr_url", "")})
             return final.get("status")
 
         print("\n=== Waiting for you ===\n" + json.dumps(paused, indent=2, default=str))
@@ -102,10 +104,15 @@ def detect(inp: dict, attempts: int = 3, wait: float = 5.0) -> bool:
     outputs = {"work": str(work).lower(), "target_build": update.get("target_build", ""),
                "target_version": update.get("target_version", "")}
     print(" ".join(f"{k}={v}" for k, v in outputs.items()))
+    step_output(outputs)
+    return work
+
+
+def step_output(outputs: dict[str, str]) -> None:
+    """Appends to $GITHUB_OUTPUT when set. Values must be single-line."""
     if out := os.environ.get("GITHUB_OUTPUT"):
         with open(out, "a", encoding="utf-8") as f:
             f.writelines(f"{k}={v}\n" for k, v in outputs.items())
-    return work
 
 
 def add_target_args(p: argparse.ArgumentParser) -> None:

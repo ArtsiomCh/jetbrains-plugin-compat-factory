@@ -68,9 +68,33 @@ def test_verify_only_fails_on_blocking_problems(monkeypatch, tmp_path, capsys, p
             return type("Snap", (), {"next": ("fix",), "values": {"problems": problems, "build_ok": build_ok}})()
 
     monkeypatch.setattr(run, "build_graph", lambda: type("B", (), {"compile": lambda self, **kw: Graph()})())
+    out = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", *ARGS, "--verify-only"])
     assert run.main() == rc
     assert f"status={status} " in capsys.readouterr().out
+    assert not out.exists()  # no pr_url for the notify step
+
+
+@pytest.mark.parametrize("values, expected", [
+    ({"status": "escalated", "pr_url": "https://github.com/o/r/pull/7"},
+     "status=escalated\npr_url=https://github.com/o/r/pull/7\n"),
+    ({"status": "already_handled"}, "status=already_handled\npr_url=\n"),
+])
+def test_start_writes_the_status_and_pr_to_the_step_output(monkeypatch, tmp_path, values, expected):
+    class Graph:
+        def stream(self, inp, config, stream_mode):
+            return iter([{"open_pr": {"history": []}}])
+
+        def get_state(self, config):
+            return type("Snap", (), {"next": (), "values": values})()
+
+    monkeypatch.setattr(run, "build_graph", lambda: type("B", (), {"compile": lambda self, **kw: Graph()})())
+    out = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", *ARGS, "--auto-gate"])
+    assert run.main() == 0
+    assert out.read_text() == expected
 
 
 def test_detect_doesnt_retry_a_setup_error(monkeypatch):

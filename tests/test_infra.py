@@ -136,6 +136,14 @@ def test_untrusted_env_drops_github_token(monkeypatch):
     assert "GH_TOKEN" not in agent_env and agent_env["CLAUDE_CODE_OAUTH_TOKEN"] == "claude"
 
 
+def test_untrusted_env_drops_actions_command_files(monkeypatch):
+    monkeypatch.setenv("GITHUB_OUTPUT", "/tmp/out")
+    monkeypatch.setenv("GITHUB_ENV", "/tmp/env")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    env = untrusted_env(keep_ai_login=True)
+    assert "GITHUB_OUTPUT" not in env and "GITHUB_ENV" not in env and env["GITHUB_REPOSITORY"] == "o/r"
+
+
 # ---------------------------------------------------------------- refs and reports
 
 def test_remote_ref_exists_distinguishes_missing_from_error(repo, tmp_path):

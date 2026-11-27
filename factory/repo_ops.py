@@ -65,6 +65,9 @@ NO_VERIFIER_IDE = re.compile(r"No IDE resolved for verification with the Intelli
 
 GITHUB_SECRETS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 AI_SECRETS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY")
+# Actions' command files: through them, a step's processes set later steps' outputs, environment
+# and PATH (the workflow's notify step reads the factory step's outputs).
+GITHUB_COMMAND_FILES = ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
 
 
 # Gradle reads ORG_GRADLE_PROJECT_<name> as project property <name>, also in the agent's own Gradle
@@ -79,7 +82,8 @@ def untrusted_env(keep_ai_login: bool = False, target_ide: str | None = None) ->
     GitHub token, build code the agent edited can't push or call the API as the maintainer; the
     agent CLI itself keeps its own login when keep_ai_login."""
     # An inherited target IDE (exported by hand, or a parent run's) would reach callers that set none.
-    drop = set(GITHUB_SECRETS) | (set() if keep_ai_login else set(AI_SECRETS)) | {TARGET_IDE_ENV.upper()}
+    drop = (set(GITHUB_SECRETS) | set(GITHUB_COMMAND_FILES) | (set() if keep_ai_login else set(AI_SECRETS))
+            | {TARGET_IDE_ENV.upper()})
     env = {k: v for k, v in os.environ.items() if k.upper() not in drop}
     if target_ide:
         env[TARGET_IDE_ENV] = target_ide

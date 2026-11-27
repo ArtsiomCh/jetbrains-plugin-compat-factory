@@ -247,6 +247,7 @@ jobs:
           fi
 
       - name: Run factory (auto gate - merging the PR is the human gate)
+        id: factory
         if: steps.detect.outputs.work == 'true'
         env:
           # Subscription token from `claude setup-token`.
@@ -268,3 +269,27 @@ jobs:
           python .factory/run.py --db "$RUNNER_TEMP/factory.sqlite" start $FACTORY_ARGS \
             --target-build "$DETECTED_BUILD" --target-version "$DETECTED_VERSION" \
             --auto-gate $VERIFY_ONLY
+
+      # The PR is opened with FACTORY_GH_TOKEN, your PAT, and GitHub doesn't notify you of your own
+      # actions. A mention from github-actions[bot] does notify. One ping per PR: a run opens at most
+      # one, and detect skips a branch that already has an open PR. In an organization repo, replace
+      # the owner with a person's login. A failed factory step or comment fails the run, which GitHub
+      # reports to whoever last changed the schedule.
+      - name: Notify the maintainer
+        if: ${{ !inputs.verify_only && steps.factory.outputs.pr_url != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ steps.factory.outputs.pr_url }}
+          STATUS: ${{ steps.factory.outputs.status }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          # Agent-edited build code ran in the factory step and could have written its own outputs
+          # (untrusted_env drops GITHUB_OUTPUT, but the file's path is guessable).
+          [[ "$PR_URL" =~ ^https://github\.com/$GITHUB_REPOSITORY/pull/([0-9]+)$ ]] || {
+            echo "::error::unexpected PR URL: $PR_URL"; exit 1; }
+          case "$STATUS" in
+            pr_opened) MSG="the factory opened this PR for your review." ;;
+            escalated) MSG="the factory couldn't finish this one; it needs you." ;;
+            *) echo "::error::unexpected status: $STATUS"; exit 1 ;;
+          esac
+          gh api "repos/$GITHUB_REPOSITORY/issues/${BASH_REMATCH[1]}/comments" -f body="@$OWNER $MSG" --silent

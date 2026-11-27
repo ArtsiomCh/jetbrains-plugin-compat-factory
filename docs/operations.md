@@ -67,7 +67,7 @@ Only a closed, unmerged PR with the label stops counting: an open one still bloc
 
 ## Set up a plugin repo
 
-1. Copy [templates/compat-factory.yml](../templates/compat-factory.yml) to `.github/workflows/` in the plugin repo. Copies don't update themselves: when the template changes, update each copy. If your factory isn't `ArtsiomCh/jetbrains-plugin-compat-factory`, edit the `repository:` line of the factory checkout in your copy (not a variable: see the comment there).
+1. Copy [templates/compat-factory.yml](../templates/compat-factory.yml) to `.github/workflows/` in the plugin repo. Copies don't update themselves: when the template changes, update each copy. If your factory isn't `ArtsiomCh/jetbrains-plugin-compat-factory`, edit the `repository:` line of the factory checkout in your copy (not a variable: see the comment there). Each new PR gets a comment from github-actions[bot] mentioning the repo owner; in an organization repo, put a person's login in the "Notify the maintainer" step.
 2. Create the environment: repo Settings > Environments > New environment `compat-factory`. Under Deployment branches and tags, pick "Selected branches and tags" and add only the default branch. The job uses `deployment: false`, so runs don't show up under Deployments.
 3. Add the secrets to that environment, not to the repo (`gh secret set NAME --env compat-factory -R <owner>/<repo>` asks for the value):
    - `CLAUDE_CODE_OAUTH_TOKEN`: from `claude setup-token`. Each run of it makes a new, independent token.
