@@ -10,9 +10,10 @@ after a ~30 s detect step. Claude codes and Codex reviews, on a ChatGPT login of
 agent had swapped a deprecated API for the same behaviour under another name. Since then both agents read
 the IntelliJ sources and are judged on the platform's intent; a CI replay of PR 1 with the Codex reviewer
 matched the rework where earlier replays fell short, but escalated (item W). ga_helper's first full
-run fixed its 2023.3 break in one attempt, then strayed into unrequested cleanup and escalated; runs now
-stay on their task (2026-11-27). Not yet exercised: CI's first login refresh, and a ga_helper run with
-that change. Open items: [docs/decisions.md](docs/decisions.md#open-items-2026-11-20).
+run fixed its 2023.3 break in one attempt, then strayed into unrequested cleanup and escalated; since runs
+stay on their task, its rerun opened ga_helper PR 2, a 6-line fix approved in 35 minutes (2026-11-27).
+Runs log their token usage. Not yet exercised: CI's first login refresh. Open items:
+[docs/decisions.md](docs/decisions.md#open-items-2026-11-20).
 
 ```mermaid
 flowchart LR
