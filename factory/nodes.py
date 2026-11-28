@@ -11,9 +11,11 @@ from pathlib import Path
 
 from langgraph.types import interrupt
 
-from .agents import (LEFTOVERS_FILE, MAX_DIFF_CHARS, PreviousReview, agent_message, asks_for_cleanup, build_fix_prompt, goal_usages,
-                     new_commit_msg_file, read_leftovers, read_message_file, recover_commit_message,
-                     review_diff, review_history, run_coding_agent, summarize_agent_output)
+from . import transcripts
+from .agents import (LEFTOVERS_FILE, MAX_DIFF_CHARS, PreviousReview, agent_message, asks_for_cleanup, build_fix_prompt,
+                     build_wrap_up_prompt, goal_usages, new_commit_msg_file, read_leftovers, read_message_file,
+                     recover_commit_message, review_diff, review_history, run_coding_agent, summarize_agent_output,
+                     wrap_up_writes)
 from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
 from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, SetupError, build_scripts_changed,
@@ -338,7 +340,8 @@ def fix(state):
     start = head_sha(wt)
     agent = run_coding_agent(wt, build_fix_prompt(state, msg_file),
                              read_dirs=list((state.get("platform_sources") or {}).values()),
-                             target_ide=target_ide(state))
+                             target_ide=target_ide(state), wrap_up=build_wrap_up_prompt(state, msg_file),
+                             wrap_up_writes=wrap_up_writes(state, msg_file))
     # A coder that commits itself (codex --full-auto, a custom one) goes through the same checks:
     # its commits become staged changes again.
     if head_sha(wt) != start:
@@ -348,12 +351,14 @@ def fix(state):
                if asks_for_cleanup(state) else {})
     text = read_message_file(Path(wt) / msg_file)
     trailer = f"Factory-Attempt: {attempt}"
+    wrapped = " after a turn-limit wrap-up" if agent.wrapped_up else ""
     if agent.stopped:
         # ga_helper nightly (2026-11-27): a capped attempt's half-done edits were committed.
         discard_changes(wt)
-        outcome, reasons = f"unfinished ({agent.stopped}), edits discarded", {}
+        why = f"turn limit, then the wrap-up: {agent.stopped}" if agent.wrapped_up else agent.stopped
+        outcome, reasons = f"unfinished ({why}), edits discarded", {}
     elif not stage_all(wt):
-        outcome = "no changes"
+        outcome = f"no changes{wrapped}"
     else:
         message, recovered = agent_message(text, trailer), ""
         if message is None and agent.session:
@@ -362,12 +367,14 @@ def fix(state):
             recovered = " (message asked for again)" if message else ""
         if message is None:
             discard_changes(wt)
-            outcome, reasons = "no commit message saying what and why, edits discarded", {}
+            outcome, reasons = f"no commit message saying what and why{wrapped}, edits discarded", {}
         else:
             commit_all(wt, message)
-            outcome = f"committed{recovered}: {message.splitlines()[0]}"
+            outcome = f"committed{wrapped}{recovered}: {message.splitlines()[0]}"
+    # After the wrap-up and the message recovery, which add to the same session.
+    tools = transcripts.keep(agent.session, attempt)
     # Usage below the first line: the PR body's factory log takes only first lines.
-    stats = f"\nUsage: {agent.stats}" if agent.stats else ""
+    stats = (f"\nUsage: {agent.stats}" if agent.stats else "") + (f"\nTools: {tools}" if tools else "")
     history.append(f"Agent attempt {attempt}: exit {agent.rc}, {outcome}{stats}")
     if agent.output.strip():
         history.append(summarize_agent_output(agent.output))

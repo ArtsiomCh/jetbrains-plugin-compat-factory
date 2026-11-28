@@ -1,0 +1,114 @@
+"""The coder's Claude session transcripts: copied for the workflow's artifact, and summarised in the run
+log. The factory starts each coder session with its own --session-id, so it finds the files even after
+a timeout. Best effort throughout: a missing or odd transcript never fails an attempt."""
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections import Counter
+from pathlib import Path
+
+# TRANSCRIPTS_ENV: set by the workflow (an artifact directory); unset, nothing is copied (local sessions
+# stay in ~/.claude).
+from .repo_ops import AI_SECRETS, GITHUB_SECRETS, TRANSCRIPTS_ENV
+
+REDACTED = "[REDACTED]"
+# The factory generates the ids (uuid4); anything else could be a glob pattern or another session.
+_SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# Shorter values are ids or flags, not credentials, and would redact ordinary words.
+MIN_SECRET_LEN = 16
+
+
+def _claude_dir() -> Path:
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+
+
+def session_files(session: str) -> list[Path]:
+    """<config>/projects/<cwd, encoded>/<session>.jsonl first, then everything under <session>/:
+    subagents' transcripts (subagents/*.jsonl) and large tool outputs (tool-results/*.txt), 2.1.332.
+    Globbed: the cwd encoding is claude's own."""
+    for main in sorted((_claude_dir() / "projects").glob(f"*/{session}.jsonl")):
+        return [main, *sorted(p for p in (main.parent / session).rglob("*") if p.is_file())]
+    return []
+
+
+def _strings(value) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        value = list(value.values())
+    return [s for v in value for s in _strings(v)] if isinstance(value, list) else []
+
+
+def secret_values() -> list[str]:
+    """Credentials the coder's tools could have printed: it keeps the AI login, Gradle runs build code it
+    edited, and CI's Codex login sits on the same runner. Longest first, so a secret containing
+    another is replaced whole. Tokens hold no characters JSON escapes, so they appear verbatim."""
+    values = [os.environ.get(k, "") for k in (*GITHUB_SECRETS, *AI_SECRETS)]
+    codex_auth = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json"
+    try:
+        values += _strings(json.loads(codex_auth.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        pass
+    # Stripped: a value pasted with a line break appears JSON-escaped (\n) in the transcript.
+    return sorted({v.strip() for v in values if len(v.strip()) >= MIN_SECRET_LEN}, key=len, reverse=True)
+
+
+def _copy_redacted(src: Path, dest: Path, secrets: list[str]) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with src.open(encoding="utf-8", errors="replace") as fin, dest.open("w", encoding="utf-8") as fout:
+        for line in fin:
+            if src.suffix == ".jsonl":
+                try:
+                    json.loads(line)
+                except ValueError:  # a record cut mid-write could end in part of a secret, which no match finds
+                    continue
+            for s in secrets:
+                line = line.replace(s, REDACTED)
+            fout.write(line)
+
+
+def tool_summary(path: Path) -> str:
+    """Tool calls per tool, most used first. Bash only as gradlew or other: a raw command line could
+    carry anything into the run log."""
+    counts, seen = Counter(), set()
+    with path.open(encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                record = json.loads(line)
+            except ValueError:  # a session killed mid-write ends in a partial line
+                continue
+            message = record.get("message") if isinstance(record, dict) and record.get("type") == "assistant" else None
+            content = message.get("content") if isinstance(message, dict) else None
+            for block in content if isinstance(content, list) else []:
+                # One record per content block, so a message's tool calls can span records; ids dedupe.
+                if not isinstance(block, dict) or block.get("type") != "tool_use" or block.get("id") in seen:
+                    continue
+                seen.add(block.get("id"))
+                name = str(block.get("name") or "?")
+                if name == "Bash":
+                    command = str((block.get("input") or {}).get("command") or "")
+                    # ./gradlew or sh ./gradlew: the only Bash the coder is allowed (agent_command).
+                    gradle = any(tok.endswith("gradlew") for tok in command.split()[:2])
+                    name = "Bash(gradlew)" if gradle else "Bash(other)"
+                counts[name] += 1
+    return ", ".join(f"{name} {n}" for name, n in counts.most_common())
+
+
+def keep(session: str, attempt: int) -> str:
+    """Copies the session's transcripts, secrets redacted, to $FACTORY_TRANSCRIPTS/attempt-<N>/, and
+    returns the main transcript's tool summary ("" when there is none)."""
+    if not _SESSION_ID.fullmatch(session):
+        return ""
+    try:
+        files = session_files(session)
+        if not files:
+            return ""
+        if out := os.environ.get(TRANSCRIPTS_ENV):
+            secrets = secret_values()
+            for f in files:
+                _copy_redacted(f, Path(out) / f"attempt-{attempt}" / f.relative_to(files[0].parent), secrets)
+        return tool_summary(files[0])
+    except (OSError, ValueError, TypeError, AttributeError):
+        return ""

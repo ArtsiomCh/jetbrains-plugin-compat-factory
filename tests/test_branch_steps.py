@@ -1,4 +1,6 @@
 """verify and review on a real git branch with a local bare remote; only the reviewer is faked."""
+import json
+import os
 import sys
 from pathlib import Path
 
@@ -148,8 +150,8 @@ def test_a_re_review_falls_back_to_a_full_one(branch_worktree, monkeypatch):
     assert seen[-1] is None and len(seen) == 3
 
 
-def _agent(write=None, stopped="", session="", commit=False):
-    def run(worktree, prompt, read_dirs=(), target_ide=None):
+def _agent(write=None, stopped="", session="", commit=False, wrapped=False):
+    def run(worktree, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=()):
         msg_file = next(w for w in prompt.split() if w.startswith(".factory-commit-msg-"))
         (Path(worktree) / "src" / "A.kt").write_text("val a = 2\n")
         (Path(worktree) / "src" / "New.kt").write_text("class New\n")
@@ -158,7 +160,7 @@ def _agent(write=None, stopped="", session="", commit=False):
         if commit:  # a coder with git access, as codex --full-auto has
             git(worktree, "add", "src")
             git(worktree, "commit", "-qm", "wip")
-        return agents.AgentRun(1 if stopped else 0, "summary", stopped, session, "12 turns")
+        return agents.AgentRun(1 if stopped else 0, "summary", stopped, session, "12 turns", wrapped)
     return run
 
 
@@ -197,6 +199,31 @@ def test_fix_commits_only_finished_work_with_a_what_and_why(branch_worktree, mon
         assert len([ln for ln in message.splitlines() if ln.strip()]) >= 3  # subject, why, trailer
     else:
         assert "discarded" in log and (wt / "src" / "A.kt").read_text() == "val a = 1\n"
+
+
+@pytest.mark.parametrize("stopped, outcome", [
+    ("", "committed after a turn-limit wrap-up: Guard the read"),
+    ("timeout", "unfinished (turn limit, then the wrap-up: timeout), edits discarded"),
+])
+def test_fix_logs_a_wrap_up(branch_worktree, monkeypatch, stopped, outcome):
+    state, wt = branch_worktree
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent("Guard the read\n\nwhy", stopped=stopped, wrapped=True))
+    update = nodes.fix(state)
+    assert any(h.startswith(f"Agent attempt 1: exit {1 if stopped else 0}, {outcome}") for h in update["history"])
+
+
+def test_fix_logs_the_coders_tool_use(branch_worktree, monkeypatch, tmp_path):
+    state, wt = branch_worktree
+    sid = "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d"
+    session = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "D--wt" / f"{sid}.jsonl"
+    session.parent.mkdir(parents=True)
+    session.write_text(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]}}) + "\n")
+    monkeypatch.setenv("FACTORY_TRANSCRIPTS", str(tmp_path / "artifact"))
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent("Guard the read\n\nwhy", session=sid))
+    log = next(h for h in nodes.fix(state)["history"] if h.startswith("Agent attempt 1:"))
+    assert log.splitlines()[-2:] == ["Usage: 12 turns", "Tools: Read 1"]
+    assert (tmp_path / "artifact" / "attempt-1" / f"{sid}.jsonl").exists()
 
 
 def test_fix_keeps_edits_made_before_the_attempt(branch_worktree, monkeypatch):

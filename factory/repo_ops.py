@@ -67,6 +67,9 @@ AI_SECRETS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", 
 # Actions' command files: through them, a step's processes set later steps' outputs, environment
 # and PATH (the workflow's notify step reads the factory step's outputs).
 GITHUB_COMMAND_FILES = ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
+# The directory the workflow uploads as an artifact (transcripts.py). Dropped like the command files:
+# build code shouldn't be pointed at it, though its path stays guessable (2026-11-24 accepted risks).
+TRANSCRIPTS_ENV = "FACTORY_TRANSCRIPTS"
 
 
 # Gradle reads ORG_GRADLE_PROJECT_<name> as project property <name>, also in the agent's own Gradle
@@ -82,7 +85,7 @@ def untrusted_env(keep_ai_login: bool = False, target_ide: str | None = None) ->
     agent CLI itself keeps its own login when keep_ai_login."""
     # An inherited target IDE (exported by hand, or a parent run's) would reach callers that set none.
     drop = (set(GITHUB_SECRETS) | set(GITHUB_COMMAND_FILES) | (set() if keep_ai_login else set(AI_SECRETS))
-            | {TARGET_IDE_ENV.upper()})
+            | {TARGET_IDE_ENV.upper(), TRANSCRIPTS_ENV})
     env = {k: v for k, v in os.environ.items() if k.upper() not in drop}
     if target_ide:
         env[TARGET_IDE_ENV] = target_ide

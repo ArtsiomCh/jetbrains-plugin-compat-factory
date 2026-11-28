@@ -92,11 +92,93 @@ def test_claude_turn_limit_stops_the_attempt(monkeypatch):
                          "session_id": "s1", "errors": ["Reached maximum number of turns (80)"]})
     monkeypatch.setattr(agents, "run", lambda *a, **k: (1, capped, ""))
     agent = run_coding_agent(".", "fix it")
-    assert (agent.stopped, agent.session, agent.stats) == ("turn limit", "s1", "81 turns")
+    assert (agent.stopped, agent.stats) == ("turn limit", "81 turns")
+    assert agent.session != "s1" and len(agent.session) == 36  # the id the factory passed, not the reported one
     assert agent.output == "Reached maximum number of turns (80)"
     monkeypatch.setattr(agents, "run", lambda *a, **k: (1, _review_json(is_error=True, result=NO_TOKEN), ""))
     with pytest.raises(SetupError, match="coding agent isn't logged in"):
         run_coding_agent(".", "fix it")
+
+
+CAPPED = json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True, "num_turns": 161,
+                     "errors": ["Reached maximum number of turns (160)"]})
+
+
+@pytest.mark.parametrize("wrap_up_out, stopped", [
+    (json.dumps({"type": "result", "subtype": "success", "num_turns": 12, "result": "done"}), ""),
+    (CAPPED, "turn limit"),  # capped again: discarded by fix
+])
+def test_turn_limit_gets_one_wrap_up_in_the_same_session(monkeypatch, tmp_path, wrap_up_out, stopped):
+    monkeypatch.setattr(agents, "agent_command",
+                        lambda prompt, read_dirs=(): (["claude", "-p", "--max-turns", "160", "--model", "m"], prompt))
+    calls = []
+
+    def run(cmd, cwd=None, timeout=0, input=None, env=None):
+        calls.append((cmd, timeout, input))
+        if len(calls) == 1:  # written before the cap: gone before the wrap-up starts
+            (tmp_path / "msg").write_text("Early subject\n\nclaims")
+            return 1, CAPPED, ""
+        assert not (tmp_path / "msg").exists()
+        return (1 if stopped else 0, wrap_up_out, "")
+    monkeypatch.setattr(agents, "run", run)
+    agent = run_coding_agent(str(tmp_path), "fix it", wrap_up="finish up", wrap_up_writes=("msg", "absent"))
+    (first, _, _), (resume, timeout, prompt) = calls
+    session = first[first.index("--session-id") + 1]
+    assert resume == ["claude", "-p", "--max-turns", "20", "--model", "m", "--resume", session]
+    assert prompt == "finish up" and timeout <= agents.WRAP_UP_TIMEOUT
+    assert (agent.stopped, agent.wrapped_up, agent.session) == (stopped, True, session)
+    assert agent.stats.startswith("161 turns\nUsage (wrap-up): ")
+
+
+@pytest.mark.parametrize("env", [
+    {"FACTORY_AGENT_CMD": "claude -p {prompt}"},  # starts with claude, but not the factory's command
+    {"FACTORY_AGENT": "codex"},
+    {},  # the built-in claude, but no wrap-up asked for
+])
+def test_no_wrap_up_without_the_builtin_claude_and_a_prompt(monkeypatch, env):
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): (["claude", "-p"], prompt))
+    calls = []
+    monkeypatch.setattr(agents, "run", lambda cmd, **k: calls.append(cmd) or (1, CAPPED, ""))
+    agent = run_coding_agent(".", "fix it", wrap_up="finish up" if env else "")
+    assert len(calls) == 1 and agent.stopped == "turn limit" and not agent.wrapped_up
+    assert ("--session-id" in calls[0]) == (not env)
+
+
+def test_wrap_up_gets_what_is_left_of_the_attempt(monkeypatch):
+    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): (["claude", "-p"], prompt))
+    clock = iter([0, agents.AGENT_TIMEOUT - 600])  # started, then back with 10 minutes left
+    monkeypatch.setattr(agents.time, "monotonic", lambda: next(clock))
+    timeouts = []
+    monkeypatch.setattr(agents, "run", lambda cmd, timeout=0, **k: timeouts.append(timeout) or (1, CAPPED, ""))
+    run_coding_agent(".", "fix it", wrap_up="finish up")
+    assert timeouts == [agents.AGENT_TIMEOUT, 600]
+
+
+def test_timeout_keeps_the_factorys_session_id(monkeypatch):
+    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): (["claude", "-p"], prompt))
+    monkeypatch.setattr(agents, "run", lambda cmd, **k: (agents.TIMEOUT_RC, "", "[timed out]"))
+    agent = run_coding_agent(".", "fix it", wrap_up="finish up")
+    assert agent.stopped == "timeout" and len(agent.session) == 36 and not agent.wrapped_up
+
+
+def test_no_wrap_up_without_time_left(monkeypatch):
+    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): (["claude", "-p"], prompt))
+    monkeypatch.setattr(agents, "AGENT_TIMEOUT", agents.MIN_WRAP_UP - 1)
+    calls = []
+    monkeypatch.setattr(agents, "run", lambda cmd, **k: calls.append(cmd) or (1, CAPPED, ""))
+    assert run_coding_agent(".", "fix it", wrap_up="finish up").stopped == "turn limit" and len(calls) == 1
+
+
+def test_wrap_up_prompt_asks_for_leftovers_only_in_a_cleanup():
+    compat = agents.build_wrap_up_prompt({"problems": []}, ".factory-commit-msg-1")
+    cleanup = agents.build_wrap_up_prompt({"problems": [], "also_fix": ["deprecated"]}, ".factory-commit-msg-1")
+    assert ".factory-commit-msg-1" in compat and agents.LEFTOVERS_FILE not in compat
+    assert agents.LEFTOVERS_FILE in cleanup
+    # Deleted before the wrap-up only where it was asked for: a plugin could track one.
+    assert agents.wrap_up_writes({"problems": []}, "m") == ("m",)
+    assert agents.wrap_up_writes({"problems": [], "also_fix": ["deprecated"]}, "m") == ("m", agents.LEFTOVERS_FILE)
 
 
 def _review_json(**fields) -> str:
@@ -140,8 +222,10 @@ def test_untrusted_env_drops_actions_command_files(monkeypatch):
     monkeypatch.setenv("GITHUB_OUTPUT", "/tmp/out")
     monkeypatch.setenv("GITHUB_ENV", "/tmp/env")
     monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("FACTORY_TRANSCRIPTS", "/tmp/artifact")  # the uploaded directory
     env = untrusted_env(keep_ai_login=True)
     assert "GITHUB_OUTPUT" not in env and "GITHUB_ENV" not in env and env["GITHUB_REPOSITORY"] == "o/r"
+    assert "FACTORY_TRANSCRIPTS" not in env
 
 
 # ---------------------------------------------------------------- refs and reports

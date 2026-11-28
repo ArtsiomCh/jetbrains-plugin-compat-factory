@@ -31,6 +31,16 @@ def no_real_agents(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def no_real_transcripts(monkeypatch, tmp_path_factory):
+    """fix looks up the coder's session transcripts: never the maintainer's ~/.claude or ~/.codex, and
+    never a copy into a CI artifact directory the test run inherited."""
+    home = tmp_path_factory.mktemp("agent-home")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / "claude"))
+    monkeypatch.setenv("CODEX_HOME", str(home / "codex"))
+    monkeypatch.delenv("FACTORY_TRANSCRIPTS", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def no_platform_sources(monkeypatch):
     """Graph tests must not download ~190 MB sources jars; tests of the download set their own value."""
     monkeypatch.setenv("FACTORY_PLATFORM_SOURCES", "none")

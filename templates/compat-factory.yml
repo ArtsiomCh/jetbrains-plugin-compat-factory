@@ -116,8 +116,9 @@ jobs:
     needs: codex-login
     if: ${{ !cancelled() && (needs.codex-login.result == 'success' || needs.codex-login.result == 'skipped') }}
     runs-on: ubuntu-latest
-    # Fix loop: up to 4 verifies, 3 agent attempts and their reviews; GitHub's cap is 360.
-    timeout-minutes: 300
+    # Fix loop: up to 4 verifies (3-12 min), 3 agent attempts (70 min each, wrap-up included) and
+    # their reviews. GitHub's cap.
+    timeout-minutes: 360
     # All secrets live in this environment, which only the default branch may use, so a workflow
     # run from any other branch (a compat PR's) can't read them. A run waiting in the concurrency
     # group also gets the Codex login the run before it saved. deployment: false keeps runs out of
@@ -266,6 +267,8 @@ jobs:
           # The build detect found: a release shipped during the setup mustn't replace it unchecked.
           DETECTED_BUILD: ${{ steps.detect.outputs.target_build }}
           DETECTED_VERSION: ${{ steps.detect.outputs.target_version }}
+          # The coder's session transcripts, known secret values redacted (factory/transcripts.py).
+          FACTORY_TRANSCRIPTS: ${{ runner.temp }}/coder-transcripts
         run: |
           # FACTORY_ARGS (from the detect step) holds no spaces inside a value: a branch name,
           # a channel, a build number and a comma list of verifier kinds. The pinned target comes
@@ -297,3 +300,15 @@ jobs:
             *) echo "::error::unexpected status: $STATUS"; exit 1 ;;
           esac
           gh api "repos/$GITHUB_REPOSITORY/issues/${BASH_REMATCH[1]}/comments" -f body="@$OWNER $MSG" --silent
+
+      # What each coder attempt read, ran and changed: the log has only its usage and tool counts.
+      # They hold plugin source and tool output, so keep the repo private or drop this step.
+      # Download: gh run download <run id> -n coder-transcripts
+      - name: Keep the coder's transcripts
+        if: ${{ always() && !inputs.verify_only }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: coder-transcripts
+          path: ${{ runner.temp }}/coder-transcripts
+          if-no-files-found: ignore
+          retention-days: 7

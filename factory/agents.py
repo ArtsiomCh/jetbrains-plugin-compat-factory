@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,6 +49,19 @@ def _add_dirs(read_dirs) -> list[str]:
     return [arg for d in read_dirs for arg in ("--add-dir", str(d))]
 
 
+# 80 ran out on ga_helper's 5-usage deprecated cleanup (2026-11-28: 81 turns in 14 min, mostly
+# reading both builds' sources per METHOD). A capped attempt gets one wrap-up of WRAP_UP_TURNS.
+MAX_TURNS = 160
+WRAP_UP_TURNS = 20
+
+
+def builtin_claude() -> bool:
+    """The coder is agent_command's own claude command, whose flags (--session-id, --resume, JSON)
+    the factory relies on; a FACTORY_AGENT_CMD starting with `claude` isn't."""
+    return (not os.environ.get("FACTORY_AGENT_CMD")
+            and parse_spec(os.environ.get("FACTORY_AGENT", "claude"))[0] == "claude")
+
+
 def agent_command(prompt: str, read_dirs=()) -> tuple[list[str], str | None]:
     """Command and its stdin. FACTORY_AGENT=<spec>, or FACTORY_AGENT_CMD='my-agent --task {prompt}'.
 
@@ -62,10 +76,9 @@ def agent_command(prompt: str, read_dirs=()) -> tuple[list[str], str | None]:
         return ["claude", "-p", "--permission-mode", "acceptEdits",
                 # sh ./gradlew: see nodes.verify_command (gradlew without the executable bit).
                 "--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(./gradlew:*),Bash(sh ./gradlew:*)",
-                # 80 is a guess (tracing call sites into the platform sources takes turns, METHOD);
-                # the logged turns per attempt are the data to set it from. JSON: a capped run
-                # still reports its turns and session, where text mode prints only the error.
-                *_add_dirs(read_dirs), "--max-turns", "80", "--output-format", "json",
+                # JSON: a capped run still reports its turns and session, where text mode prints
+                # only the error.
+                *_add_dirs(read_dirs), "--max-turns", str(MAX_TURNS), "--output-format", "json",
                 *_claude_model_flags(model, effort)], prompt
     return ["codex", "exec", "--full-auto", *_codex_model_flags(model, effort), "-"], prompt
 
@@ -84,9 +97,12 @@ def raise_if_login_failed(message: str, who: str) -> None:
                          f"CLAUDE_CODE_OAUTH_TOKEN secret; locally run `claude /login`:\n{tail(message, 5)}")
 
 
-# Sized so three attempts, their verifies and reviews usually fit the workflow's 300-minute job; the
-# former 2 hours each couldn't. The commit-message recovery gets its own few minutes on top.
+# Sized so three attempts, their verifies and reviews usually fit the workflow's 360-minute job; the
+# former 2 hours each couldn't. A wrap-up comes out of the attempt's time; the commit-message
+# recovery gets its own few minutes on top.
 AGENT_TIMEOUT = 70 * 60
+WRAP_UP_TIMEOUT = 15 * 60
+MIN_WRAP_UP = 3 * 60
 MESSAGE_TIMEOUT = 5 * 60
 
 
@@ -96,8 +112,9 @@ class AgentRun:
     output: str        # claude: its final message, or its errors; other agents: their output
     stopped: str = ""  # why it didn't finish ("turn limit", "timeout", claude's error subtype, "exit 1"):
                        # its edits get discarded
-    session: str = ""  # claude's session id, to ask it for a missing commit message
+    session: str = ""  # claude's session id: for a missing commit message, and its transcript
     stats: str = ""
+    wrapped_up: bool = False  # hit the turn limit, then resumed once to finish (stopped: how that went)
 
 
 def _tokens(n) -> str:
@@ -178,12 +195,46 @@ def _codex_failure(jsonl: str, err: str) -> str:
     return "\n".join([*messages[-5:], tail(err, 30)]).strip()
 
 
-def run_coding_agent(worktree: str, prompt: str, read_dirs=(), target_ide: str | None = None) -> AgentRun:
+def run_coding_agent(worktree: str, prompt: str, read_dirs=(), target_ide: str | None = None,
+                     wrap_up: str = "", wrap_up_writes: tuple[str, ...] = ()) -> AgentRun:
+    """wrap_up: the prompt for one resumed session after the built-in claude hits the turn limit, so
+    the attempt's work isn't discarded (ga_helper cleanup, 2026-11-28). A resume counts its own
+    turns and cost (2.1.332) and keeps the session id. wrap_up_writes: worktree files the wrap-up is
+    asked to write, deleted first, so a message or reasons written before the cap can't stand for
+    what the wrap-up kept or undid."""
     cmd, stdin = agent_command(prompt, read_dirs)
-    rc, out, err = run(cmd, cwd=worktree, timeout=AGENT_TIMEOUT, input=stdin,
-                       env=untrusted_env(keep_ai_login=True, target_ide=target_ide))
+    builtin = builtin_claude()
+    session = str(uuid.uuid4()) if builtin else ""
+    env = untrusted_env(keep_ai_login=True, target_ide=target_ide)
+    started = time.monotonic()
+    rc, out, err = run([*cmd, "--session-id", session] if builtin else cmd, cwd=worktree,
+                       timeout=AGENT_TIMEOUT, input=stdin, env=env)
     if rc == LAUNCH_FAILED_RC:  # a missing CLI would otherwise burn every fix attempt, then escalate
         raise SetupError(f"The coding agent didn't start: {(out + err).strip()}")
+    agent = _agent_run(cmd, rc, out, err, session)
+    left = AGENT_TIMEOUT - (time.monotonic() - started)
+    if agent.stopped != "turn limit" or not builtin or not wrap_up or left < MIN_WRAP_UP:
+        return agent
+    for name in wrap_up_writes:
+        path = Path(worktree, name)
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+    resume = [*_with_max_turns(cmd, WRAP_UP_TURNS), "--resume", session]
+    rc, out, err = run(resume, cwd=worktree, timeout=int(min(WRAP_UP_TIMEOUT, left)), input=wrap_up, env=env)
+    finish = _agent_run(resume, rc, out, err, session)
+    finish.stats = f"{agent.stats or 'not reported'}\nUsage (wrap-up): {finish.stats or 'not reported'}"
+    finish.wrapped_up = True
+    return finish
+
+
+def _with_max_turns(cmd: list[str], turns: int) -> list[str]:
+    if "--max-turns" not in cmd:
+        return [*cmd, "--max-turns", str(turns)]
+    i = cmd.index("--max-turns")
+    return [*cmd[:i + 1], str(turns), *cmd[i + 2:]]
+
+
+def _agent_run(cmd: list[str], rc: int, out: str, err: str, session: str) -> AgentRun:
     # Any failed exit is unfinished, not only a cap: a usage limit or an API error mid-run leaves
     # half-done edits that a message file written early would otherwise get committed.
     failed = "timeout" if rc == TIMEOUT_RC else f"exit {rc}" if rc != 0 else ""
@@ -196,16 +247,17 @@ def run_coding_agent(worktree: str, prompt: str, read_dirs=(), target_ide: str |
         # code included. Only on failure: a working agent may quote these.
         if rc != 0 and cmd[0] == "claude":
             raise_if_login_failed(tail(out + err, 5), "coding agent")
-        return AgentRun(rc, out + err, stopped=failed)
+        return AgentRun(rc, out + err, stopped=failed, session=session)
     # 2.1.332 on a cap: exit 1, is_error, subtype error_max_turns, errors ["Reached maximum number
-    # of turns (80)"], and no result.
+    # of turns (<cap>)"], and no result.
     message = str(result.get("result") or "\n".join(map(str, result.get("errors") or [])))
     stopped = failed
     if result.get("is_error"):
         raise_if_login_failed(message, "coding agent")
         subtype = str(result.get("subtype") or "")
         stopped = "turn limit" if subtype == "error_max_turns" else failed or subtype or "error"
-    return AgentRun(rc, message, stopped, str(result.get("session_id") or ""), _claude_stats(result))
+    # The factory's own id first: transcripts.keep looks the session up by it.
+    return AgentRun(rc, message, stopped, session or str(result.get("session_id") or ""), _claude_stats(result))
 
 
 def recover_commit_message(worktree: str, session: str, staged_diff: str) -> str:
@@ -278,7 +330,9 @@ METHOD = (
     "3. Choose per call site. Code that does what the deprecated API did under another name (its "
     "body inlined, an older overload, a sibling the docs discourage) doesn't fix it. Keep that "
     "behaviour only where the notice or the docs allow it at that call site, and say why in the "
-    "commit message."
+    "commit message.\n"
+    # A capped attempt is wrapped up from where it stopped (run_coding_agent): finished usages survive.
+    "Take the problems one at a time: finish one, with the build compiling, before starting the next."
 )
 
 
@@ -430,6 +484,28 @@ def build_fix_prompt(state, msg_file: str = COMMIT_MSG_FILE) -> str:
     if note:
         parts.append(f"Note from the maintainer: {note}")
     return "\n\n".join(parts)
+
+
+def build_wrap_up_prompt(state, msg_file: str) -> str:
+    """The resumed session's prompt after the turn limit (run_coding_agent)."""
+    cleanup = asks_for_cleanup(state)
+    written = f"{msg_file} and {LEFTOVERS_FILE}" if cleanup else msg_file
+    parts = [f"You reached the turn limit and have at most {WRAP_UP_TURNS} more turns. Stop exploring. "
+             "Finish the change you are in the middle of if a few edits do it; otherwise undo it, so that "
+             "what remains is complete and compiles. Run `./gradlew --console=plain test` again only if "
+             "you changed code since its last passing run.",
+             # run_coding_agent deletes them: written before the cap, they may describe undone work.
+             f"Any {written} you wrote earlier has been deleted; write it again for what remains.",
+             commit_rule(msg_file)]
+    if cleanup:
+        parts.append(f"For every listed usage you leave, write {LEFTOVERS_FILE} as the task described.")
+    return "\n\n".join(parts)
+
+
+def wrap_up_writes(state, msg_file: str) -> tuple[str, ...]:
+    """The files build_wrap_up_prompt asks for; LEFTOVERS_FILE only when the prompt asked for it (a
+    plugin could track one)."""
+    return (msg_file, LEFTOVERS_FILE) if asks_for_cleanup(state) else (msg_file,)
 
 
 def read_leftovers(path: Path, usages: list[str]) -> dict[str, str]:

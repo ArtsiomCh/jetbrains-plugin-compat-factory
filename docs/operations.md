@@ -65,6 +65,10 @@ A PR from `compat/<build>` in any state marks the build handled, and GitHub can'
 
 Only a closed, unmerged PR with the label stops counting: an open one still blocks its build, and a merged one keeps its build handled. Newer builds of the same IDE version don't wait for an open labelled PR. Once a run tags the build `compat-checked/<build>`, the tag decides and the label no longer helps.
 
+## See what the coder did on CI
+
+The run log gives each attempt's usage and tool counts. The full sessions (what the coder read, ran and wrote, with known secrets redacted) are the run's `coder-transcripts` artifact, kept 7 days: `gh run download <run id> -R <owner>/<repo> -n coder-transcripts`. There is one folder per attempt, holding `<session>.jsonl`, any subagents' transcripts (`<session>/subagents/`) and tool outputs too large for the transcript (`<session>/tool-results/`). A wrap-up after the turn limit continues the same file.
+
 ## Set up a plugin repo
 
 1. Copy [templates/compat-factory.yml](../templates/compat-factory.yml) to `.github/workflows/` in the plugin repo. Copies don't update themselves: when the template changes, update each copy. If your factory isn't `ArtsiomCh/jetbrains-plugin-compat-factory`, edit the `repository:` line of the factory checkout in your copy (not a variable: see the comment there). Each new PR gets a comment from github-actions[bot] mentioning the repo owner; in an organization repo, put a person's login in the "Notify the maintainer" step.
