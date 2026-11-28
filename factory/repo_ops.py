@@ -34,14 +34,13 @@ CLEANUP_KINDS = sorted(set(REPORT_KINDS.values()) - BLOCKING_KINDS)
 
 
 def parse_also_fix(spec: str) -> list[str]:
-    """`deprecated,internal`, `all` or `none`/empty. Raises ValueError on an unknown kind."""
-    names = [s.strip() for s in spec.split(",") if s.strip() and s.strip() != "none"]
-    if names == ["all"]:
-        return list(CLEANUP_KINDS)
-    unknown = sorted(set(names) - set(CLEANUP_KINDS))
+    """Any combination of CLEANUP_KINDS separated by commas and/or spaces (`deprecated internal`),
+    `all` or `none`/empty. Raises ValueError on an unknown kind."""
+    names = {s for s in re.split(r"[\s,]+", spec) if s and s != "none"}
+    unknown = sorted(names - set(CLEANUP_KINDS) - {"all"})
     if unknown:
         raise ValueError(f"unknown kind(s) {', '.join(unknown)}; choose from {', '.join(CLEANUP_KINDS)} or all")
-    return sorted(set(names))
+    return list(CLEANUP_KINDS) if "all" in names else sorted(names)
 
 TIMEOUT_RC = 124
 LAUNCH_FAILED_RC = 127  # the program couldn't be started (shell convention for "not found")

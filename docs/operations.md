@@ -84,9 +84,10 @@ Only a closed, unmerged PR with the label stops counting: an open one still bloc
    ```
    A verify-only run exits 1 (`status=verify_problems`) on a failed build, a blocking verifier problem or no report for the target. A clean full run ends with `status=already_compatible` and pushes tag `compat-checked/<build>`.
    Once per plugin, also run `./gradlew verifyPluginProjectConfiguration`: it warns about setup the factory doesn't check, such as a since-build below the platform the plugin compiles against.
-5. Optional: remove deprecated (or other) API usages with a manual cleanup run. It needs no new IDE build, opens a PR from `compat-cleanup/<build>`, and exits 1 (`goal_not_met`) if the agent removed nothing:
+5. Optional: remove deprecated (or other) API usages with a manual cleanup run. It needs no new IDE build, opens a PR from `compat-cleanup/<build>`, and exits 1 (`goal_not_met`) if the agent removed nothing. `also_fix` takes any combination of the non-blocking kinds, separated by spaces or commas, or `all`:
    ```bash
    gh workflow run compat-factory.yml -R <owner>/<repo> -f also_fix=deprecated
+   gh workflow run compat-factory.yml -R <owner>/<repo> -f also_fix="deprecated override-only"
    ```
 
 Live: terminalinker (since 2026-11-20; Codex reviewer on CI's own login, secrets in the `compat-factory` environment, since 2026-11-25) and ga_helper (since 2026-11-26, set up that way from the start). The schedule is 22:17 UTC daily (night for the maintainer, so runs don't use the maintainer's Claude limits during the day), but GitHub has started it up to 8 hours late; scheduled runs use only the default branch's copy.

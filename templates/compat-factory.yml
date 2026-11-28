@@ -23,15 +23,15 @@ on:
         description: Stop after verify and print the problems (no agent, no PR)
         type: boolean
         default: false
+      # Free text, not a choice: GitHub has no multi-select input, and the kinds combine freely.
+      # run.py validates the names (factory/repo_ops.py CLEANUP_KINDS).
       also_fix:
-        description: Also remove these Plugin Verifier findings (PR from compat-cleanup/<build>)
-        type: choice
-        default: none
-        options:
-          - none
-          - deprecated
-          - deprecated,internal,experimental
-          - all
+        description: >-
+          Also remove these Plugin Verifier findings, any combination separated by spaces or
+          commas, or all: deprecated internal experimental override-only non-extendable
+          compatibility-warning structure-warning. PR from compat-cleanup/<build>. Empty: none
+        type: string
+        required: false
 
 permissions:
   contents: write
@@ -164,13 +164,16 @@ jobs:
           CHANNEL: ${{ inputs.channel || 'release' }}
           TARGET_BUILD: ${{ inputs.target_build }}
           # Manual runs only: scheduled runs keep compatibility-only blocking.
-          ALSO_FIX: ${{ github.event_name == 'workflow_dispatch' && inputs.also_fix != 'none' && inputs.also_fix || '' }}
+          ALSO_FIX: ${{ github.event_name == 'workflow_dispatch' && inputs.also_fix || '' }}
         run: |
           # Inputs end up in $GITHUB_ENV, where a line break would add variables.
           [[ "$CHANNEL" =~ ^(release|eap)$ ]] || { echo "::error::channel must be release or eap"; exit 1; }
           [[ -z "$TARGET_BUILD" || "$TARGET_BUILD" =~ ^[0-9]+(\.[0-9]+)+$ ]] || {
             echo "::error::target_build must look like 263.7307.200"; exit 1; }
-          [[ -z "$ALSO_FIX" || "$ALSO_FIX" =~ ^[a-z,-]+$ ]] || { echo "::error::bad also_fix"; exit 1; }
+          [[ -z "$ALSO_FIX" || "$ALSO_FIX" =~ ^[a-z,\ -]+$ ]] || {
+            echo "::error::also_fix takes lowercase kind names separated by spaces or commas"; exit 1; }
+          # Commas only: FACTORY_ARGS is split on spaces in the factory step.
+          ALSO_FIX=$(tr -s ' ,' ',,' <<< "$ALSO_FIX" | sed 's/^,//; s/,$//')
           gh auth setup-git
           git config --global user.name  "compat-factory"
           git config --global user.email "compat-factory@users.noreply.github.com"
@@ -181,7 +184,8 @@ jobs:
           [ -n "$BASE" ] || { echo "::error::no default branch for $GITHUB_REPOSITORY"; exit 1; }
           ARGS=(--repo . --base "$BASE" --channel "$CHANNEL")
           if [ -n "$TARGET_BUILD" ]; then ARGS+=(--target-build "$TARGET_BUILD"); fi
-          if [ -n "$ALSO_FIX" ]; then ARGS+=(--also-fix "$ALSO_FIX"); fi
+          # One word with =, so a value starting with - can't read as an option.
+          if [ -n "$ALSO_FIX" ]; then ARGS+=("--also-fix=$ALSO_FIX"); fi
           echo "FACTORY_ARGS=${ARGS[*]}" >> "$GITHUB_ENV"
           python .factory/run.py detect "${ARGS[@]}"
 

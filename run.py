@@ -125,7 +125,7 @@ def add_target_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--target-version")
     p.add_argument("--also-fix", type=also_fix_arg, default=[], metavar="KINDS",
                    help=f"manual cleanup: also remove these verifier kinds ({', '.join(CLEANUP_KINDS)}, "
-                        "comma-separated, or all) on branch compat-cleanup/<build>")
+                        "any combination, comma- or space-separated, or all) on branch compat-cleanup/<build>")
 
 
 def target_input(args) -> dict:

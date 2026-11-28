@@ -23,11 +23,19 @@ def git(cwd, *args):
 
 def test_parse_also_fix():
     assert parse_also_fix("deprecated, internal") == ["deprecated", "internal"]
-    assert parse_also_fix("all") == CLEANUP_KINDS and "compatibility" not in CLEANUP_KINDS
+    assert parse_also_fix(" override-only  deprecated,experimental ") == ["deprecated", "experimental", "override-only"]
+    assert parse_also_fix("all") == parse_also_fix("deprecated all") == CLEANUP_KINDS
+    assert "compatibility" not in CLEANUP_KINDS
     assert parse_also_fix("none") == parse_also_fix("") == []
-    for bad in ("compatibility", "deprecatd"):  # a blocking kind, a typo
+    for bad in ("compatibility", "deprecatd", "all deprecatd"):  # a blocking kind, a typo, a typo beside all
         with pytest.raises(ValueError, match="unknown kind"):
             parse_also_fix(bad)
+
+
+def test_workflow_input_lists_cleanup_kinds():
+    text = (ROOT / "templates" / "compat-factory.yml").read_text(encoding="utf-8")
+    listed = re.search(r"or all:([^.]*)\.", text)[1].split()
+    assert sorted(listed) == CLEANUP_KINDS
 
 
 def test_cli_rejects_unknown_kind():
