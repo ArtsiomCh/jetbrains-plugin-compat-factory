@@ -171,7 +171,7 @@ def cleanup_run(tmp_path: Path, monkeypatch):
         while nxt in ("verify", "fix", "review"):
             calls.append(nxt)
             state = step(state, nxt)
-            nxt = {"verify": routes.after_verify, "fix": lambda s: "verify", "review": routes.after_review}[nxt](state)
+            nxt = {"verify": routes.after_verify, "fix": routes.after_fix, "review": routes.after_review}[nxt](state)
         state = {**step(state, nxt), "history": log}
         return state, calls, pushed, remote
 
@@ -187,7 +187,7 @@ def agent_removing(*per_attempt: list[str], leftovers=None):
     commit message, also when it changed nothing."""
     attempt = iter(per_attempt)
 
-    def run(worktree, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=()):
+    def run(worktree, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(), spec=None):
         assert "Must address" in prompt
         remove = next(attempt, [])
         u = Path(worktree, "usages.txt")

@@ -6,12 +6,13 @@
   python run.py start  --repo . --auto-gate   # CI: no prompt; merging the PR is the gate
   python run.py start  --repo ../terminalinker --base master --no-wait   # pause at the gate and exit
   python run.py start  --repo ../terminalinker --base master --also-fix deprecated   # manual cleanup run
-  python run.py resume --thread <id> --action approve|revise|reject [--note "..."]
+  python run.py resume --thread <id> --action approve|revise|reject|retry_review [--note "..."]
   python run.py detect --repo . --base master   # CI: is there a build to check? Prints work=true|false
 
 Exit codes: 0 done (including a PR or a draft escalation), 1 goal_not_met (--also-fix removed
-nothing) or verify_problems (--verify-only found a failed build, blocking problems or no report for
-the target), 2 setup_error.
+nothing), agent_unavailable (the coder hit its usage limit with nothing worth a PR) or
+verify_problems (--verify-only found a failed build, blocking problems or no report for the
+target), 2 setup_error.
 """
 from __future__ import annotations
 
@@ -26,11 +27,13 @@ import uuid
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
+from factory.agents import parse_spec
 from factory.graph import build_graph, transient
 from factory.nodes import detect_target
 from factory.repo_ops import CLEANUP_KINDS, SetupError, has_blocking, parse_also_fix
 
-FAILED_STATUSES = {"goal_not_met", "verify_problems"}
+FAILED_STATUSES = {"goal_not_met", "verify_problems", "agent_unavailable"}
+GATE_ACTIONS = ["approve", "revise", "reject", "retry_review"]
 
 
 def also_fix_arg(spec: str) -> list[str]:
@@ -79,7 +82,7 @@ def drive(graph, inp, config, interactive: bool) -> str | None:
         if not interactive:
             print(f"\nResume later: python run.py resume --thread {thread} --action approve")
             return None
-        action = input("approve / revise / reject > ").strip() or "reject"
+        action = input(f"{' / '.join(GATE_ACTIONS)} > ").strip() or "reject"
         note = input("note for the agent > ").strip() if action == "revise" else ""
         inp = Command(resume={"action": action, "note": note})
 
@@ -162,12 +165,18 @@ def main() -> int:
 
     r = sub.add_parser("resume")
     r.add_argument("--thread", required=True)
-    r.add_argument("--action", required=True, choices=["approve", "revise", "reject"])
+    r.add_argument("--action", required=True, choices=GATE_ACTIONS)
     r.add_argument("--note", default="")
 
     add_target_args(sub.add_parser("detect"))
 
     args = ap.parse_args()
+    # Used only once a window reaches the threshold, hours into a run: a typo would then crash it.
+    for var in ("FACTORY_AGENT_FALLBACK", "FACTORY_REVIEWER_FALLBACK"):
+        try:
+            parse_spec(os.environ.get(var) or "claude")
+        except ValueError as e:
+            ap.error(f"{var}: {e}")
     if args.cmd == "detect":
         detect(target_input(args))
         return 0

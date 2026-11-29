@@ -7,7 +7,16 @@ DEFAULT_MAX_FIX_ATTEMPTS = 3
 
 
 def _attempts_left(state) -> bool:
-    return state.get("attempts", 0) < state.get("max_fix_attempts", DEFAULT_MAX_FIX_ATTEMPTS)
+    # A coder at its usage limit would fail every attempt the same way: the run ships what it has.
+    return (not state.get("agent_unavailable")
+            and state.get("attempts", 0) < state.get("max_fix_attempts", DEFAULT_MAX_FIX_ATTEMPTS))
+
+
+def after_fix(state) -> str:
+    """The coder at its usage limit with nothing worth a PR (nodes._work_to_ship): no verify, no draft."""
+    if state.get("agent_unavailable") and not state.get("work_to_ship"):
+        return "agent_unavailable"
+    return "verify"
 
 
 def after_detect(state) -> str:
@@ -44,6 +53,9 @@ def after_verify(state) -> str:
 
 
 def after_review(state) -> str:
+    if state.get("review_unavailable"):
+        # Never fix: nothing would check the result. The maintainer can retry_review at the gate.
+        return "escalate" if state.get("auto_gate") else "human_gate"
     review = state.get("review") or {}
     if review.get("verdict") == "request_changes" and _attempts_left(state):
         return "fix"
@@ -55,4 +67,4 @@ def after_review(state) -> str:
 
 def after_gate(state) -> str:
     action = (state.get("decision") or {}).get("action", "reject")
-    return {"approve": "open_pr", "revise": "fix"}.get(action, "done")
+    return {"approve": "open_pr", "revise": "fix", "retry_review": "review"}.get(action, "done")

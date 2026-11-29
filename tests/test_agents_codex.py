@@ -186,12 +186,36 @@ def test_message_recovery_resumes_the_session_without_tools(monkeypatch):
     seen = {}
     monkeypatch.setattr(agents, "run", lambda cmd, **k: seen.update(cmd=cmd, input=k["input"]) or
                         (0, json.dumps({"is_error": False, "result": "Fix it\n\nwhy"}), ""))
-    assert agents.recover_commit_message(".", "s1", "diff --git a/A.kt") == "Fix it\n\nwhy"
+    assert agents.recover_commit_message(".", "s1", "diff --git a/A.kt", "claude:sonnet:high") == ("Fix it\n\nwhy", False)
     cmd = seen["cmd"]
     assert cmd[cmd.index("--resume") + 1] == "s1" and cmd[cmd.index("--tools") + 1] == ""
+    assert cmd[cmd.index("--model") + 1] == "sonnet"  # the model the attempt ran on
     assert "--safe-mode" in cmd and "acceptEdits" not in cmd and "diff --git a/A.kt" in seen["input"]
     monkeypatch.setattr(agents, "run", lambda cmd, **k: (1, json.dumps({"is_error": True, "result": "x"}), ""))
-    assert agents.recover_commit_message(".", "s1", "d") == ""
+    assert agents.recover_commit_message(".", "s1", "d") == ("", False)
+    monkeypatch.setattr(agents, "run", lambda cmd, **k: (1, json.dumps(
+        {"is_error": True, "result": "You've hit your limit · resets 3pm (UTC)"}), ""))
+    assert agents.recover_commit_message(".", "s1", "d") == ("", True)
+    monkeypatch.setattr(agents, "run", lambda cmd, **k: (1, json.dumps({"is_error": True, "errors": ["Usage limit reached"]}), ""))
+    assert agents.recover_commit_message(".", "s1", "d") == ("", True)
+
+
+@pytest.mark.parametrize("text, limit", [
+    ("You've hit your usage limit. Upgrade to Pro or try again at 3:20 PM.", True),  # codex 0.166
+    ("You've hit your limit · resets 3pm (UTC)", True),
+    ("5-hour limit reached ∙ resets 3pm", True),
+    ("Claude AI usage limit reached|1795952400", True),
+    ("Context limit reached · /compact or /clear to continue", False),  # a fresh session has room again
+    ("API Error: 429 rate_limit_error", False),                           # a throttle a retry may pass
+])
+def test_usage_limit_wording(text, limit):
+    assert agents.is_usage_limit(text) is limit
+
+
+def test_a_non_object_claude_verdict_is_a_review_failure(monkeypatch):
+    monkeypatch.setattr(agents, "run", lambda *a, **k: (1, "null", ""))
+    with pytest.raises(RuntimeError, match="no verdict"):
+        agents._claude_review("diff", {"worktree": "."}, "m", "high")
 
 
 @pytest.mark.parametrize("cli, rc, out, stopped", [
@@ -199,13 +223,18 @@ def test_message_recovery_resumes_the_session_without_tools(monkeypatch):
     ("claude", 1, json.dumps({"is_error": True, "subtype": "error_during_execution", "errors": ["API Error: 529"]}),
      "exit 1"),
     ("claude", 0, json.dumps({"is_error": True, "subtype": "error_during_execution"}), "error_during_execution"),
-    ("claude", 1, "Usage limit reached", "exit 1"),                    # not JSON
+    ("claude", 1, "Usage limit reached", agents.USAGE_LIMIT),          # not JSON
+    ("claude", 1, json.dumps({"is_error": True, "subtype": "success",
+                              "result": "You've hit your limit · resets 3pm (UTC)"}), agents.USAGE_LIMIT),
+    ("claude", 1, json.dumps({"is_error": True, "subtype": "error_max_turns", "errors": ["limit reached"]}),
+     "turn limit"),
     ("claude", 0, json.dumps({"is_error": False, "result": "done", "session_id": "s"}), ""),
     ("codex", 2, "transcript", "exit 2"),
+    ("codex", 2, "plugin code: usage limit reached", "exit 2"),       # a transcript, not codex's verdict
     ("codex", 0, "transcript", ""),
 ])
 def test_any_failed_agent_run_is_unfinished(monkeypatch, cli, rc, out, stopped):
-    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): ([cli, "-p"], prompt))
+    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(), spec=None: ([cli, "-p"], prompt))
     monkeypatch.setattr(agents, "run", lambda *a, **k: (rc, out, ""))
     assert agents.run_coding_agent(".", "fix it").stopped == stopped
 

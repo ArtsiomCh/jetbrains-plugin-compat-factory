@@ -31,6 +31,15 @@ def no_real_agents(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def no_quota_probes(monkeypatch):
+    """fix and review read the quota first, which would start claude or codex: unknown here.
+    test_quota tests the probes through their module-level functions, saved before this patch."""
+    from factory import quota
+    monkeypatch.setattr(quota, "claude_quota", lambda: quota.Quota())
+    monkeypatch.setattr(quota, "codex_quota", lambda *a: quota.Quota())
+
+
+@pytest.fixture(autouse=True)
 def no_real_transcripts(monkeypatch, tmp_path_factory):
     """fix looks up the coder's session transcripts: never the maintainer's ~/.claude or ~/.codex, and
     never a copy into a CI artifact directory the test run inherited."""

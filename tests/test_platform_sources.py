@@ -229,7 +229,7 @@ def test_fix_hands_the_sources_to_the_agent(tmp_path, monkeypatch):
     seen = {}
     monkeypatch.setattr(nodes, "platform_sources", lambda s: {
         "platform_sources": SOURCES, "sources_resolved": {"target": {}}, "history": ["Platform sources: 263.1, 253.1"]})
-    monkeypatch.setattr(nodes, "run_coding_agent", lambda wt, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(): seen.update(
+    monkeypatch.setattr(nodes, "run_coding_agent", lambda wt, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(), spec=None: seen.update(
         prompt=prompt, read_dirs=read_dirs, target_ide=target_ide) or agents.AgentRun(0, ""))
     monkeypatch.setattr(nodes, "stage_all", lambda wt: False)
     monkeypatch.setattr(nodes, "commit_all", lambda wt, msg: False)
@@ -237,7 +237,7 @@ def test_fix_hands_the_sources_to_the_agent(tmp_path, monkeypatch):
     update = nodes.fix({"worktree": str(tmp_path), "target_build": "263.1", "target_version": "2026.3"})
     assert seen["read_dirs"] == ["/cache/263.1", "/cache/253.1"] and "- 253.1, oldest supported: /cache/253.1" in seen["prompt"]
     assert seen["target_ide"] == "2026.3"  # the agent's own Gradle runs verify the same IDE
-    assert update["platform_sources"] == SOURCES and update["history"][0] == "Platform sources: 263.1, 253.1"
+    assert update["platform_sources"] == SOURCES and "Platform sources: 263.1, 253.1" in update["history"]
 
 
 def test_claude_agents_get_the_sources_as_added_dirs(monkeypatch):

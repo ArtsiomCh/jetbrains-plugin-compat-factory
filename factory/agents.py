@@ -55,15 +55,20 @@ MAX_TURNS = 160
 WRAP_UP_TURNS = 20
 
 
-def builtin_claude() -> bool:
+def agent_spec() -> str:
+    return os.environ.get("FACTORY_AGENT", "claude")
+
+
+def builtin_claude(spec: str | None = None) -> bool:
     """The coder is agent_command's own claude command, whose flags (--session-id, --resume, JSON)
-    the factory relies on; a FACTORY_AGENT_CMD starting with `claude` isn't."""
-    return (not os.environ.get("FACTORY_AGENT_CMD")
-            and parse_spec(os.environ.get("FACTORY_AGENT", "claude"))[0] == "claude")
+    the factory relies on; a FACTORY_AGENT_CMD starting with `claude` isn't. spec: the one the
+    attempt runs on, which a quota fallback can make another CLI."""
+    return not os.environ.get("FACTORY_AGENT_CMD") and parse_spec(spec or agent_spec())[0] == "claude"
 
 
-def agent_command(prompt: str, read_dirs=()) -> tuple[list[str], str | None]:
+def agent_command(prompt: str, read_dirs=(), spec: str | None = None) -> tuple[list[str], str | None]:
     """Command and its stdin. FACTORY_AGENT=<spec>, or FACTORY_AGENT_CMD='my-agent --task {prompt}'.
+    spec: replaces FACTORY_AGENT (the quota fallback).
 
     Built-in agents read the prompt from stdin: a prompt with long problem lists or review
     comments exceeds the Windows command-line limit (32k chars).
@@ -71,7 +76,7 @@ def agent_command(prompt: str, read_dirs=()) -> tuple[list[str], str | None]:
     custom = os.environ.get("FACTORY_AGENT_CMD")
     if custom:
         return [prompt if tok == "{prompt}" else tok for tok in shlex.split(custom)], None
-    name, model, effort = parse_spec(os.environ.get("FACTORY_AGENT", "claude"))
+    name, model, effort = parse_spec(spec or agent_spec())
     if name == "claude":
         return ["claude", "-p", "--permission-mode", "acceptEdits",
                 # sh ./gradlew: see nodes.verify_command (gradlew without the executable bit).
@@ -88,6 +93,20 @@ def agent_command(prompt: str, read_dirs=()) -> tuple[list[str], str | None]:
 # The first CI cleanup run (2026-11-21) read the first as "the agent changed nothing", goal_not_met.
 _LOGIN_FAILED = re.compile(r"^(Not logged in · Please run /login|Failed to authenticate\. API Error: 401"
                            r"|Invalid auth token · )", re.M)
+
+
+# A subscription's usage limit, as claude (2.1.332: "usage limit reached", "You've hit your limit",
+# "<window> limit reached · resets ...") and codex (0.166, 2026-11-28 ga_helper review: "You've hit
+# your usage limit ... try again at 3:20 PM") word it. Not a bare 429 or rate_limit_error: a
+# short-lived throttle that a retry may pass.
+# "limit reached" alone would take claude's context limit ("Context limit reached · /compact") for
+# a quota: a fresh session has context again.
+_USAGE_LIMIT = re.compile(r"usage limit|hit your (?:usage )?limit|limit reached\s*\S\s*resets", re.I)
+USAGE_LIMIT = "usage limit"  # AgentRun.stopped: fixing ends, the work so far ships (nodes.fix)
+
+
+def is_usage_limit(message: str) -> bool:
+    return bool(_USAGE_LIMIT.search(message))
 
 
 def raise_if_login_failed(message: str, who: str) -> None:
@@ -110,8 +129,8 @@ MESSAGE_TIMEOUT = 5 * 60
 class AgentRun:
     rc: int
     output: str        # claude: its final message, or its errors; other agents: their output
-    stopped: str = ""  # why it didn't finish ("turn limit", "timeout", claude's error subtype, "exit 1"):
-                       # its edits get discarded
+    stopped: str = ""  # why it didn't finish ("turn limit", USAGE_LIMIT, "timeout", claude's error subtype,
+                       # "exit 1"): its edits get discarded
     session: str = ""  # claude's session id: for a missing commit message, and its transcript
     stats: str = ""
     wrapped_up: bool = False  # hit the turn limit, then resumed once to finish (stopped: how that went)
@@ -196,14 +215,14 @@ def _codex_failure(jsonl: str, err: str) -> str:
 
 
 def run_coding_agent(worktree: str, prompt: str, read_dirs=(), target_ide: str | None = None,
-                     wrap_up: str = "", wrap_up_writes: tuple[str, ...] = ()) -> AgentRun:
+                     wrap_up: str = "", wrap_up_writes: tuple[str, ...] = (), spec: str | None = None) -> AgentRun:
     """wrap_up: the prompt for one resumed session after the built-in claude hits the turn limit, so
     the attempt's work isn't discarded (ga_helper cleanup, 2026-11-28). A resume counts its own
     turns and cost (2.1.332) and keeps the session id. wrap_up_writes: worktree files the wrap-up is
     asked to write, deleted first, so a message or reasons written before the cap can't stand for
-    what the wrap-up kept or undid."""
-    cmd, stdin = agent_command(prompt, read_dirs)
-    builtin = builtin_claude()
+    what the wrap-up kept or undid. spec: replaces FACTORY_AGENT (agent_command)."""
+    cmd, stdin = agent_command(prompt, read_dirs, spec)
+    builtin = builtin_claude(spec)
     session = str(uuid.uuid4()) if builtin else ""
     env = untrusted_env(keep_ai_login=True, target_ide=target_ide)
     started = time.monotonic()
@@ -227,6 +246,13 @@ def run_coding_agent(worktree: str, prompt: str, read_dirs=(), target_ide: str |
     return finish
 
 
+def _claude_error(result: dict) -> str:
+    """claude -p's JSON message: `result`, else `errors`. 2.1.332 on a cap: exit 1, is_error, subtype
+    error_max_turns, errors ["Reached maximum number of turns (<cap>)"], and no result."""
+    errors = result.get("errors")
+    return str(result.get("result") or "\n".join(map(str, errors if isinstance(errors, list) else [])))
+
+
 def _with_max_turns(cmd: list[str], turns: int) -> list[str]:
     if "--max-turns" not in cmd:
         return [*cmd, "--max-turns", str(turns)]
@@ -247,38 +273,40 @@ def _agent_run(cmd: list[str], rc: int, out: str, err: str, session: str) -> Age
         # code included. Only on failure: a working agent may quote these.
         if rc != 0 and cmd[0] == "claude":
             raise_if_login_failed(tail(out + err, 5), "coding agent")
+            if is_usage_limit(tail(out + err, 5)):
+                failed = USAGE_LIMIT
         return AgentRun(rc, out + err, stopped=failed, session=session)
-    # 2.1.332 on a cap: exit 1, is_error, subtype error_max_turns, errors ["Reached maximum number
-    # of turns (<cap>)"], and no result.
-    message = str(result.get("result") or "\n".join(map(str, result.get("errors") or [])))
+    message = _claude_error(result)
     stopped = failed
     if result.get("is_error"):
         raise_if_login_failed(message, "coding agent")
         subtype = str(result.get("subtype") or "")
-        stopped = "turn limit" if subtype == "error_max_turns" else failed or subtype or "error"
+        stopped = ("turn limit" if subtype == "error_max_turns" else USAGE_LIMIT if is_usage_limit(message)
+                   else failed or subtype or "error")
     # The factory's own id first: transcripts.keep looks the session up by it.
     return AgentRun(rc, message, stopped, session or str(result.get("session_id") or ""), _claude_stats(result))
 
 
-def recover_commit_message(worktree: str, session: str, staged_diff: str) -> str:
+def recover_commit_message(worktree: str, session: str, staged_diff: str, spec: str | None = None) -> tuple[str, bool]:
     """The coder's own session, resumed, writes the message it didn't: it knows why it made each
     change. No tools, so it can't edit anything more (an --allowedTools path rule only approves a
-    write, it doesn't confine it). "" when that fails."""
-    _, model, effort = parse_spec(os.environ.get("FACTORY_AGENT", "claude"))
+    write, it doesn't confine it). spec: the model the attempt ran on. ("", hit the usage limit)
+    when that fails."""
+    _, model, effort = parse_spec(spec or agent_spec())
     cmd = ["claude", "-p", "--resume", session, "--safe-mode", "--tools", "", "--max-turns", "1",
            "--output-format", "json", *_claude_model_flags(model, effort)]
     prompt = ("You finished without writing the commit message. Reply with only the commit message "
               f"for your staged changes below, as plain text: {MESSAGE_FORMAT}\n\n"
               f"Staged changes:\n{staged_diff[:MAX_DIFF_CHARS]}")
-    rc, out, _ = run(cmd, cwd=worktree, timeout=MESSAGE_TIMEOUT, input=prompt,
-                     env=untrusted_env(keep_ai_login=True))
+    rc, out, err = run(cmd, cwd=worktree, timeout=MESSAGE_TIMEOUT, input=prompt,
+                       env=untrusted_env(keep_ai_login=True))
     try:
         result = json.loads(out)
     except ValueError:
-        return ""
+        result = None
     if rc != 0 or not isinstance(result, dict) or result.get("is_error"):
-        return ""
-    return str(result.get("result") or "")
+        return "", is_usage_limit(_claude_error(result) if isinstance(result, dict) else tail(out + err, 5))
+    return str(result.get("result") or ""), False
 
 
 # The agent writes its commit message to a file in the worktree root, read and deleted before
@@ -755,6 +783,8 @@ def _claude_review(diff: str, state, model: str, effort: str, commits: str = "",
         result = json.loads(out)
     except ValueError:
         result = {}
+    if not isinstance(result, dict):  # `null` or a list: no verdict, not an AttributeError the caller misses
+        result = {}
     if result.get("is_error"):
         raise_if_login_failed(str(result.get("result", "")), "Claude reviewer")
     if rc != 0 or result.get("is_error") or "structured_output" not in result:
@@ -764,14 +794,19 @@ def _claude_review(diff: str, state, model: str, effort: str, commits: str = "",
     return review
 
 
+def reviewer_spec() -> str:
+    return os.environ.get("FACTORY_REVIEWER", "codex")
+
+
 def review_diff(diff: str, state, commits: str = "", bump_only: bool = False,
-                previous: PreviousReview | None = None) -> dict:
+                previous: PreviousReview | None = None, reviewer: str | None = None) -> dict:
     """Guard checks always run, on the whole diff. FACTORY_REVIEWER: <spec> (default codex) | none.
     commits: the branch's commit messages, the coder's account of each fix.
     bump_only: the diff is the factory's own version bump, nothing for a model to judge.
-    previous: the review that requested changes, for a re-review of what changed since."""
+    previous: the review that requested changes, for a re-review of what changed since.
+    reviewer: replaces FACTORY_REVIEWER (the quota fallback)."""
     violations = guard_checks(diff)
-    reviewer = os.environ.get("FACTORY_REVIEWER", "codex")
+    reviewer = reviewer or reviewer_spec()
 
     if violations:
         # Rejected anyway, and a flagged instruction file could steer the reviewer.

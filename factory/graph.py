@@ -3,9 +3,10 @@
 detect_target -> prepare_worktree -> bump_versions -> verify
 verify  -> review | no_changes (clean, nothing committed) | fix (problems, attempts left)
            | escalate (out of attempts) | cleanup_done (also_fix: nothing to fix, or no progress)
-fix     -> verify
-review  -> human_gate | fix (reviewer/guard concerns) | open_pr / escalate (auto_gate)
-human_gate (interrupt) -> open_pr | fix (revise + note) | done (reject)
+fix     -> verify | agent_unavailable (coder at its usage limit, nothing worth a PR)
+review  -> human_gate | fix (reviewer/guard concerns) | open_pr / escalate (auto_gate; escalate also
+           when the reviewer failed)
+human_gate (interrupt) -> open_pr | fix (revise + note) | review (retry_review) | done (reject)
 """
 from __future__ import annotations
 
@@ -28,7 +29,8 @@ def transient(e: Exception) -> bool:
 
 
 NET_RETRY = RetryPolicy(max_attempts=3, initial_interval=5.0, retry_on=transient)
-# The reviewer can take up to 30 min; one retry covers a transient CLI or API failure.
+# For the review node's git calls and sources download: the reviewer's own failures are caught and
+# retried in the node (nodes.review), so they escalate instead of crashing the run.
 REVIEW_RETRY = RetryPolicy(max_attempts=2, initial_interval=5.0, retry_on=transient)
 
 
@@ -46,6 +48,7 @@ def build_graph() -> StateGraph:
     g.add_node("escalate", nodes.escalate, retry_policy=NET_RETRY)
     g.add_node("no_changes", nodes.no_changes, retry_policy=NET_RETRY)
     g.add_node("cleanup_done", nodes.cleanup_done)
+    g.add_node("agent_unavailable", nodes.agent_unavailable)
     g.add_node("done", nodes.finish)
 
     g.add_edge(START, "detect_target")
@@ -54,13 +57,14 @@ def build_graph() -> StateGraph:
     g.add_edge("bump_versions", "verify")
     g.add_conditional_edges("verify", routes.after_verify,
                             ["review", "no_changes", "fix", "escalate", "cleanup_done"])
-    g.add_edge("fix", "verify")
+    g.add_conditional_edges("fix", routes.after_fix, ["verify", "agent_unavailable"])
     g.add_conditional_edges("review", routes.after_review, ["fix", "human_gate", "open_pr", "escalate"])
-    g.add_conditional_edges("human_gate", routes.after_gate, ["open_pr", "fix", "done"])
+    g.add_conditional_edges("human_gate", routes.after_gate, ["open_pr", "fix", "review", "done"])
     g.add_edge("open_pr", END)
     g.add_edge("escalate", END)
     g.add_edge("no_changes", END)
     g.add_edge("cleanup_done", END)
+    g.add_edge("agent_unavailable", END)
     g.add_edge("done", END)
     return g
 

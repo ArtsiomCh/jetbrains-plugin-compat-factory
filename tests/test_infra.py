@@ -76,7 +76,7 @@ LINE_BREAK = ("Invalid auth token · Fix external auth token · Invalid Authoriz
     ("codex", 1, NO_TOKEN, False),          # codex prints its transcript, plugin code included
 ])
 def test_agent_login_failure_is_a_setup_error(monkeypatch, cli, rc, out, setup_error):
-    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): ([cli, "-p"], prompt))
+    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(), spec=None: ([cli, "-p"], prompt))
     # Non-JSON output: claude's own errors before it starts, or a custom agent.
     monkeypatch.setattr(agents, "run", lambda *a, **k: (rc, f"some earlier line\n{out}\n", ""))
     if setup_error:
@@ -87,7 +87,7 @@ def test_agent_login_failure_is_a_setup_error(monkeypatch, cli, rc, out, setup_e
 
 
 def test_claude_turn_limit_stops_the_attempt(monkeypatch):
-    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): (["claude", "-p"], prompt))
+    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(), spec=None: (["claude", "-p"], prompt))
     capped = json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True, "num_turns": 81,
                          "session_id": "s1", "errors": ["Reached maximum number of turns (80)"]})
     monkeypatch.setattr(agents, "run", lambda *a, **k: (1, capped, ""))
@@ -110,7 +110,7 @@ CAPPED = json.dumps({"type": "result", "subtype": "error_max_turns", "is_error":
 ])
 def test_turn_limit_gets_one_wrap_up_in_the_same_session(monkeypatch, tmp_path, wrap_up_out, stopped):
     monkeypatch.setattr(agents, "agent_command",
-                        lambda prompt, read_dirs=(): (["claude", "-p", "--max-turns", "160", "--model", "m"], prompt))
+                        lambda prompt, read_dirs=(), spec=None: (["claude", "-p", "--max-turns", "160", "--model", "m"], prompt))
     calls = []
 
     def run(cmd, cwd=None, timeout=0, input=None, env=None):
@@ -138,7 +138,7 @@ def test_turn_limit_gets_one_wrap_up_in_the_same_session(monkeypatch, tmp_path, 
 def test_no_wrap_up_without_the_builtin_claude_and_a_prompt(monkeypatch, env):
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): (["claude", "-p"], prompt))
+    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(), spec=None: (["claude", "-p"], prompt))
     calls = []
     monkeypatch.setattr(agents, "run", lambda cmd, **k: calls.append(cmd) or (1, CAPPED, ""))
     agent = run_coding_agent(".", "fix it", wrap_up="finish up" if env else "")
@@ -147,7 +147,7 @@ def test_no_wrap_up_without_the_builtin_claude_and_a_prompt(monkeypatch, env):
 
 
 def test_wrap_up_gets_what_is_left_of_the_attempt(monkeypatch):
-    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): (["claude", "-p"], prompt))
+    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(), spec=None: (["claude", "-p"], prompt))
     clock = iter([0, agents.AGENT_TIMEOUT - 600])  # started, then back with 10 minutes left
     monkeypatch.setattr(agents.time, "monotonic", lambda: next(clock))
     timeouts = []
@@ -157,14 +157,14 @@ def test_wrap_up_gets_what_is_left_of_the_attempt(monkeypatch):
 
 
 def test_timeout_keeps_the_factorys_session_id(monkeypatch):
-    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): (["claude", "-p"], prompt))
+    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(), spec=None: (["claude", "-p"], prompt))
     monkeypatch.setattr(agents, "run", lambda cmd, **k: (agents.TIMEOUT_RC, "", "[timed out]"))
     agent = run_coding_agent(".", "fix it", wrap_up="finish up")
     assert agent.stopped == "timeout" and len(agent.session) == 36 and not agent.wrapped_up
 
 
 def test_no_wrap_up_without_time_left(monkeypatch):
-    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(): (["claude", "-p"], prompt))
+    monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(), spec=None: (["claude", "-p"], prompt))
     monkeypatch.setattr(agents, "AGENT_TIMEOUT", agents.MIN_WRAP_UP - 1)
     calls = []
     monkeypatch.setattr(agents, "run", lambda cmd, **k: calls.append(cmd) or (1, CAPPED, ""))

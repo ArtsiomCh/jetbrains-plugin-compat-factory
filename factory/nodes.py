@@ -11,18 +11,19 @@ from pathlib import Path
 
 from langgraph.types import interrupt
 
-from . import transcripts
-from .agents import (LEFTOVERS_FILE, MAX_DIFF_CHARS, PreviousReview, agent_message, asks_for_cleanup, build_fix_prompt,
-                     build_wrap_up_prompt, goal_usages, new_commit_msg_file, read_leftovers, read_message_file,
-                     recover_commit_message, review_diff, review_history, run_coding_agent, summarize_agent_output,
-                     wrap_up_writes)
+from . import quota, transcripts
+from .agents import (LEFTOVERS_FILE, MAX_DIFF_CHARS, USAGE_LIMIT, PreviousReview, agent_message, agent_spec,
+                     asks_for_cleanup, build_fix_prompt, build_wrap_up_prompt, goal_usages,
+                     is_usage_limit, new_commit_msg_file, parse_spec, read_leftovers, read_message_file,
+                     recover_commit_message, review_diff, review_history, reviewer_spec, run_coding_agent,
+                     summarize_agent_output, wrap_up_writes)
 from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
-from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, SetupError, build_scripts_changed,
+from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TRANSCRIPTS_ENV, SetupError, build_scripts_changed,
                        branch_prs, bump_gradle_properties, branch_of, build_tuple, commit_all, commits_ahead,
-                       discard_changes, get_prop, goal_texts, handles_build, has_blocking, head_sha, ignored, open_prs,
-                       parse_pr_url, parse_verifier_reports, remote_ref_exists, sh, sh_stdout, stage_all, tail, target_verified, untrusted_env,
-                       verified_builds, verified_ides)
+                       discard_changes, get_prop, goal_texts, guard_checks, handles_build, has_blocking, head_sha,
+                       ignored, open_prs, parse_pr_url, parse_verifier_reports, remote_ref_exists, sh, sh_stdout,
+                       stage_all, tail, target_verified, untrusted_env, verified_builds, verified_ides)
 
 WORK_ROOT = Path(os.environ.get("FACTORY_WORK_ROOT", "/tmp/compat-factory"))
 
@@ -327,21 +328,39 @@ def platform_sources(state) -> dict:
 def fix(state):
     attempt = state.get("attempts", 0) + 1
     msg_file = new_commit_msg_file()
+    wt = state["worktree"]
+    history, spec = [], None
+    if not os.environ.get("FACTORY_AGENT_CMD"):  # a custom coder's quota is its own business
+        cli = parse_spec(agent_spec())[0]
+        reading = quota.read(agent_spec())
+        spec, note = quota.choose(agent_spec(), os.environ.get("FACTORY_AGENT_FALLBACK"), reading)
+        history.append(f"{cli.capitalize()} quota before agent attempt {attempt}: {reading.text}; coder {note}")
+        if reading.limited:  # a call would only fail; the maintainer's note stays for a later revise
+            history.append(f"Agent attempt {attempt}: not started, {cli} is at its usage limit")
+            return {"attempts": attempt, "history": history, "work_to_ship": _work_to_ship(state),
+                    "agent_unavailable": f"{cli} usage limit: {reading.text}"}
     sources = platform_sources(state)
     state = {**state, **sources}
-    wt = state["worktree"]
-    history = list(sources.get("history", []))
+    history += sources.get("history", [])
     # Edits already in the worktree are the maintainer's (made at human_gate before "revise"): kept
     # in their own commit, so discarding this attempt can't take them along.
     if commit_all(wt, f"Keep edits made in the worktree before agent attempt {attempt}\n\n"
                       "They were uncommitted when the attempt started, most likely the maintainer's "
                       "while the run waited at human_gate."):
         history.append(f"Committed edits found in the worktree before agent attempt {attempt}")
+    # A new attempt makes a review outage stale: the next review (or the verify) decides again.
+    update = {"attempts": attempt, "decision": {},  # the maintainer's note has been used
+              "history": history, "agent_unavailable": "", "review_unavailable": ""}
+    update.update({k: v for k, v in sources.items() if k != "history"})
+    if state.get("review_unavailable"):
+        # A revise after a failed review: the last review that ran judged an older commit, whose
+        # concerns the attempt since has answered. The maintainer's note leads instead.
+        state = {**state, "review": {}}
     start = head_sha(wt)
     agent = run_coding_agent(wt, build_fix_prompt(state, msg_file),
                              read_dirs=list((state.get("platform_sources") or {}).values()),
                              target_ide=target_ide(state), wrap_up=build_wrap_up_prompt(state, msg_file),
-                             wrap_up_writes=wrap_up_writes(state, msg_file))
+                             wrap_up_writes=wrap_up_writes(state, msg_file), spec=spec)
     # A coder that commits itself (codex --full-auto, a custom one) goes through the same checks:
     # its commits become staged changes again.
     if head_sha(wt) != start:
@@ -352,22 +371,26 @@ def fix(state):
     text = read_message_file(Path(wt) / msg_file)
     trailer = f"Factory-Attempt: {attempt}"
     wrapped = " after a turn-limit wrap-up" if agent.wrapped_up else ""
+    limited = agent.stopped == USAGE_LIMIT
     if agent.stopped:
         # ga_helper nightly (2026-11-27): a capped attempt's half-done edits were committed.
+        saved = _save_edits(wt, attempt)
         discard_changes(wt)
         why = f"turn limit, then the wrap-up: {agent.stopped}" if agent.wrapped_up else agent.stopped
-        outcome, reasons = f"unfinished ({why}), edits discarded", {}
+        outcome, reasons = f"unfinished ({why}), edits discarded{saved}", {}
     elif not stage_all(wt):
         outcome = f"no changes{wrapped}"
     else:
         message, recovered = agent_message(text, trailer), ""
         if message is None and agent.session:
-            message = agent_message(recover_commit_message(wt, agent.session,
-                                                           sh_stdout(["git", "diff", "--cached"], cwd=wt)), trailer)
+            asked, limited = recover_commit_message(wt, agent.session,
+                                                    sh_stdout(["git", "diff", "--cached"], cwd=wt), spec)
+            message = agent_message(asked, trailer)
             recovered = " (message asked for again)" if message else ""
         if message is None:
+            saved = _save_edits(wt, attempt)
             discard_changes(wt)
-            outcome, reasons = f"no commit message saying what and why{wrapped}, edits discarded", {}
+            outcome, reasons = f"no commit message saying what and why{wrapped}, edits discarded{saved}", {}
         else:
             commit_all(wt, message)
             outcome = f"committed{wrapped}{recovered}: {message.splitlines()[0]}"
@@ -378,12 +401,41 @@ def fix(state):
     history.append(f"Agent attempt {attempt}: exit {agent.rc}, {outcome}{stats}")
     if agent.output.strip():
         history.append(summarize_agent_output(agent.output))
-    update = {"attempts": attempt, "decision": {},  # the maintainer's note has been used
-              "history": history}
-    update.update({k: v for k, v in sources.items() if k != "history"})
+    if limited:
+        said = next((ln.strip() for ln in agent.output.splitlines() if is_usage_limit(ln)), "")
+        update.update(agent_unavailable=f"{parse_spec(spec or agent_spec())[0]} usage limit"
+                                        f"{f': {said[:200]}' if said else ''}",
+                      work_to_ship=_work_to_ship(state))
     if reasons:
         update["leftover_reasons"] = {**state.get("leftover_reasons", {}), **reasons}
     return update
+
+
+def _save_edits(wt: str, attempt: int) -> str:
+    """Before a discard: the edits go to the coder-transcripts artifact, never to the branch, since
+    they're unverified, unreviewed and unchecked by the guards. The log note's tail."""
+    if not os.environ.get(TRANSCRIPTS_ENV):
+        return ""
+    try:
+        if not stage_all(wt):
+            return ""
+        # --binary: a changed icon or other resource applies too.
+        kept = transcripts.keep_patch(attempt, sh_stdout(["git", "diff", "--cached", "--binary"], cwd=wt))
+    except (RuntimeError, OSError):
+        # Best effort: the discard after this must run, or a later attempt would commit the
+        # stopped one's edits as the maintainer's.
+        kept = False
+    if kept:
+        return f" (kept as attempt-{attempt}/{transcripts.PATCH_NAME} in the coder-transcripts artifact)"
+    return " (not kept: too large, unreadable or not writable)"
+
+
+def _work_to_ship(state) -> bool:
+    """Worth a draft PR after the coder stopped: not an empty branch, nor only the factory's bump, whose
+    open draft would stop scheduled runs from trying the build again (detect_target)."""
+    base = f"origin/{_base(state)}"
+    changed = sh_stdout(["git", "diff", "--name-only", f"{base}...HEAD"], cwd=state["worktree"]).strip()
+    return bool(changed) and not _is_factory_bump(state, base)
 
 
 # ---------------------------------------------------------------- 6. independent review
@@ -436,28 +488,85 @@ def review(state):
     # A string: tuples would come back from the checkpoint as lists and never compare equal.
     head = head_sha(state["worktree"])
     key = head + json.dumps(state.get("leftover_reasons") or {}, sort_keys=True)
+    attempt = state.get("attempts", 0)
     if state.get("reviewed") == key and state.get("review"):
         # Nothing new since: a second look could approve the diff the last one rejected.
-        return {"history": [f"Review of attempt {state.get('attempts', 0)}: nothing new since the last "
+        return {"review_unavailable": "",
+                "history": [f"Review of attempt {attempt}: nothing new since the last "
                             f"review, its verdict ({state['review']['verdict']}) stands"]}
     base = f"origin/{_base(state)}"
-    bump_only = not state.get("attempts") and _is_factory_bump(state, base)
-    # Guard checks alone need no sources.
-    llm = os.environ.get("FACTORY_REVIEWER", "codex") != "none" and not bump_only
-    sources = platform_sources(state) if llm else {}
-    state = {**state, **sources}
+    bump_only = not attempt and _is_factory_bump(state, base)
+    llm = reviewer_spec() != "none" and not bump_only
     _, diff = sh(["git", "diff", f"{base}...HEAD"], cwd=state["worktree"])
     # Newest first: a cut keeps the reasoning of the latest attempt, which answers the last review.
     _, commits = sh(["git", "log", "--format=commit %h%n%B", f"{base}..HEAD"], cwd=state["worktree"])
     previous = _previous_review(state, base)
-    result = review_diff(diff, state, commits.strip(), bump_only=bump_only, previous=previous)
-    update = {"review": result, "reviewed": key, "reviewed_sha": head,
+    notes, spec = [], None
+    # Not when the guards reject the diff: no model is called, and the coder gets their concerns.
+    if llm and not guard_checks(diff):
+        cli = parse_spec(reviewer_spec())[0]
+        reading = quota.read(reviewer_spec())
+        spec, note = quota.choose(reviewer_spec(), os.environ.get("FACTORY_REVIEWER_FALLBACK"), reading)
+        notes.append(f"{cli.capitalize()} quota before the review: {reading.text}; reviewer {note}")
+        if reading.limited:
+            return _review_unavailable(attempt, notes, {}, f"{cli} is at its usage limit: {reading.text}")
+    # Guard checks alone need no sources.
+    sources = platform_sources(state) if llm else {}
+    notes[:0] = sources.get("history", [])
+    state = {**state, **sources}
+
+    def call():
+        return review_diff(diff, state, commits.strip(), bump_only=bump_only, previous=previous, reviewer=spec)
+
+    try:
+        try:
+            result = call()
+        except REVIEWER_FAILURES as e:
+            # Caught, not left to LangGraph's retry, whose last failure would crash the run with its commits.
+            if isinstance(e, SetupError) or is_usage_limit(str(e)):  # fails the same way again
+                raise
+            time.sleep(REVIEW_RETRY_WAIT)
+            result = call()
+    except REVIEWER_FAILURES as e:
+        return _review_unavailable(attempt, notes, sources, f"the reviewer failed: {_failure_reason(e)}")
+    update = {"review": result, "reviewed": key, "reviewed_sha": head, "review_unavailable": "",
               # What the re-reviews since the last full review have asked for, so a later one checks
               # the fixes weren't undone.
               "earlier_concerns": [*previous.earlier, *previous.concerns] if previous else [],
-              "history": [*sources.get("history", []), review_history(result, state.get("attempts", 0))]}
+              "history": [*notes, review_history(result, attempt)]}
     update.update({k: v for k, v in sources.items() if k != "history"})
     return update
+
+
+# A failed CLI call, a missing verdict file, an invalid verdict (pydantic's ValidationError is a
+# ValueError), a reviewer login gone mid-run (SetupError).
+REVIEWER_FAILURES = (RuntimeError, OSError, ValueError)
+REVIEW_RETRY_WAIT = 5.0
+
+
+def _review_unavailable(attempt: int, notes: list[str], sources: dict, reason: str) -> dict:
+    """The last review that ran stays in `review` (the next re-review builds on it); the run
+    escalates the commits as they are (routes.after_review), never loses them. ga_helper cleanup
+    (2026-11-28): Codex's usage limit at the second review crashed the run, and both attempts' commits
+    were lost with the runner."""
+    update = {"review_unavailable": reason,
+              "history": [*notes, f"Review of attempt {attempt}: not run, {reason}"]}
+    update.update({k: v for k, v in sources.items() if k != "history"})
+    return update
+
+
+def _failure_reason(e: Exception) -> str:
+    """One line for the PR and the log. After _codex_review's first line come codex's error events,
+    then its stderr tail, which starts with startup notices: a usage limit or a timeout first."""
+    lines = [ln.strip() for ln in str(e).splitlines() if ln.strip()]
+    if len(lines) > 1 and lines[0].endswith(":"):
+        lines = lines[1:]
+    text = (next((ln for ln in lines if is_usage_limit(ln)), None)
+            or next((ln for ln in lines if ln.startswith("[timed out")), None)
+            or (lines[0] if lines else type(e).__name__))
+    for s in transcripts.secret_values():
+        text = text.replace(s, transcripts.REDACTED)
+    return text[:300]
 
 
 # ---------------------------------------------------------------- 7. human gate
@@ -471,8 +580,9 @@ def human_gate(state):
         "worktree": state["worktree"],
         "diffstat": stat,
         "review": state.get("review"),
+        "review_unavailable": state.get("review_unavailable") or None,
         "non_blocking": sorted({p["kind"] for p in state.get("problems", [])}),
-        "resume_with": {"action": "approve | revise | reject", "note": "optional, used by revise"},
+        "resume_with": {"action": "approve | revise | reject | retry_review", "note": "optional, used by revise"},
     })
     return {"decision": decision, "history": [f"Maintainer: {decision.get('action')}"]}
 
@@ -481,8 +591,16 @@ def human_gate(state):
 
 def _pr_body(state, header: str) -> str:
     review = state.get("review") or {}
-    lines = [header, "", f"**Review:** {review.get('verdict', 'n/a')} - {review.get('summary', '')}"]
-    lines += [f"- {c}" for c in review.get("concerns", [])]
+    if failed := state.get("review_unavailable"):
+        # The factory log shows first lines only, so the earlier concerns go here.
+        lines = [header, "", f"**Review:** not run - {failed}"]
+        if review.get("model_reviewed") and (sha := state.get("reviewed_sha")):
+            lines += ["", f"**The last review that ran** (at {sha[:7]}): {review.get('verdict')} - "
+                          f"{review.get('summary', '')}"]
+            lines += [f"- {c}" for c in review.get("concerns", [])]
+    else:
+        lines = [header, "", f"**Review:** {review.get('verdict', 'n/a')} - {review.get('summary', '')}"]
+        lines += [f"- {c}" for c in review.get("concerns", [])]
     if (kinds := state.get("also_fix")) and "goal_baseline" in state:
         baseline, problems = state["goal_baseline"], state.get("problems", [])
         if not state.get("build_ok") or has_blocking(problems):
@@ -555,8 +673,16 @@ def escalate(state):
     v = state["target_version"]
     unverified = [p for p in state.get("problems", []) if p["kind"] == "unverified"]
     what = f"the {', '.join(state['also_fix'])} cleanup on {v}" if state.get("also_fix") else f"{v} compatibility"
-    header = (f"The factory could not verify {v}: {unverified[0]['text']}" if unverified else
-              f"The factory could not finish {what} after {state.get('attempts', 0)} agent attempts.")
+    if unverified:
+        header = f"The factory could not verify {v}: {unverified[0]['text']}"
+    elif state.get("review_unavailable"):
+        header = f"The review of {what} didn't run ({state['review_unavailable']}). The commits need a human review."
+    elif state.get("agent_unavailable"):
+        header = (f"The coder stopped on {what} ({state['agent_unavailable']}). This is the work from before it "
+                  "stopped. If the stopped attempt had edits and the run keeps a coder-transcripts artifact, "
+                  "they are there as attempt-N/edits.patch (the factory log says).")
+    else:
+        header = f"The factory could not finish {what} after {state.get('attempts', 0)} agent attempts."
     title = (f"[needs human] Remove {', '.join(state['also_fix'])} API usages ({v})" if state.get("also_fix")
              else f"[needs human] Compatibility with {v}")
     url = _push_and_pr(state, title, _pr_body(state, header), draft=True)
@@ -568,8 +694,17 @@ def cleanup_done(state):
     kinds = ", ".join(state["also_fix"])
     if not state.get("goal_baseline"):
         return {"status": "nothing_to_fix", "history": [f"No {kinds} usages reported; nothing to fix"]}
+    if state.get("agent_unavailable"):
+        return agent_unavailable(state)
     return {"status": "goal_not_met", "history": [
         f"No {kinds} usage removed after {state.get('attempts', 0)} agent attempt(s); no PR"]}
+
+
+def agent_unavailable(state):
+    """The coder stopped at its usage limit with nothing worth a PR. No draft and no tag, so a later
+    run tries the build again."""
+    return {"status": "agent_unavailable", "history": [
+        f"Stopped: {state['agent_unavailable']}; nothing worth a PR yet, so no PR or tag"]}
 
 
 def no_changes(state):

@@ -65,6 +65,17 @@ def test_tool_summary_dedupes_and_hides_bash_commands():
     assert transcripts.tool_summary(path) == "Bash(gradlew) 2, Edit 1, Bash(other) 1"
 
 
+def test_a_discarded_attempts_edits_are_kept_redacted(monkeypatch, tmp_path):
+    patch = f"+val token = \"{TOKEN}\"\n"
+    assert not transcripts.keep_patch(1, patch)  # FACTORY_TRANSCRIPTS unset (conftest)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+    monkeypatch.setenv("FACTORY_TRANSCRIPTS", str(tmp_path))
+    assert transcripts.keep_patch(1, patch)
+    assert (tmp_path / "attempt-1" / "edits.patch").read_text(encoding="utf-8") == f"+val token = \"{transcripts.REDACTED}\"\n"
+    assert not transcripts.keep_patch(2, "+" + "x" * transcripts.MAX_PATCH_BYTES)  # a cut patch wouldn't apply
+    assert not transcripts.keep_patch(3, "  \n")
+
+
 def test_only_a_factory_session_id_is_looked_up(tmp_path):
     _session(lines=[_tool("t1", "Read")])
     assert transcripts.keep(S1, 1) == "Read 1"  # FACTORY_TRANSCRIPTS unset (conftest): nothing copied

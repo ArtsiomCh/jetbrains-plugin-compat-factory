@@ -263,6 +263,10 @@ jobs:
           FACTORY_AGENT: claude:opus:high
           # Another vendor than the coder.
           FACTORY_REVIEWER: codex:gpt-6.2-astra:high
+          # Used instead once a subscription window is at FACTORY_QUOTA_THRESHOLD percent (default
+          # 90), read before each attempt and review (factory/quota.py).
+          FACTORY_AGENT_FALLBACK: claude:sonnet:high
+          FACTORY_REVIEWER_FALLBACK: codex:gpt-6.2-sol:high
           VERIFY_ONLY: ${{ inputs.verify_only && '--verify-only' || '' }}
           # The build detect found: a release shipped during the setup mustn't replace it unchecked.
           DETECTED_BUILD: ${{ steps.detect.outputs.target_build }}

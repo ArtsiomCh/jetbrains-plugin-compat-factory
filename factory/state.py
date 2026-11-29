@@ -12,7 +12,7 @@ class Problem(TypedDict):
 
 
 class Decision(TypedDict, total=False):
-    action: Literal["approve", "revise", "reject"]
+    action: Literal["approve", "revise", "reject", "retry_review"]
     note: str
 
 
@@ -49,11 +49,14 @@ class FactoryState(TypedDict):
     reviewed_sha: NotRequired[str]     # HEAD the latest review saw, for a re-review of what changed since
     earlier_concerns: NotRequired[list[str]]  # concerns of the reviews before the latest, since a full one
     attempts: NotRequired[int]
-    review: NotRequired[dict]
+    review: NotRequired[dict]          # the latest review that ran
+    review_unavailable: NotRequired[str]  # why the latest review didn't run ("" once one does)
+    agent_unavailable: NotRequired[str]   # why the coder can't continue (usage limit; "" after an attempt that ran)
+    work_to_ship: NotRequired[bool]    # then: the branch holds more than the factory's bump
     decision: NotRequired[Decision]
     pr_url: NotRequired[str]
     # running | already_handled | already_compatible | pr_opened | escalated | rejected
-    # | nothing_to_fix | goal_not_met (also_fix runs)
+    # | nothing_to_fix | goal_not_met (also_fix runs) | agent_unavailable
     status: NotRequired[str]
 
     # Append-only audit log; every node adds lines, the PR body includes it.

@@ -96,6 +96,29 @@ def tool_summary(path: Path) -> str:
     return ", ".join(f"{name} {n}" for name, n in counts.most_common())
 
 
+# Beyond this a patch is mostly generated or vendored files; a cut one wouldn't apply anyway.
+MAX_PATCH_BYTES = 2_000_000
+PATCH_NAME = "edits.patch"
+
+
+def keep_patch(attempt: int, patch: str) -> bool:
+    """A discarded attempt's edits (`git diff --cached`) as $FACTORY_TRANSCRIPTS/attempt-<N>/edits.patch,
+    secrets redacted, so a stopped coder's work survives the runner. False when not saved (no
+    directory, too large, an I/O error). A redacted line no longer applies, but shows what changed."""
+    out = os.environ.get(TRANSCRIPTS_ENV)
+    if not out or not patch.strip() or len(patch.encode("utf-8", "replace")) > MAX_PATCH_BYTES:
+        return False
+    for s in secret_values():
+        patch = patch.replace(s, REDACTED)
+    try:
+        dest = Path(out) / f"attempt-{attempt}" / PATCH_NAME
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(patch, encoding="utf-8", newline="")  # CRLF on Windows would break `git apply`
+        return True
+    except OSError:
+        return False
+
+
 def keep(session: str, attempt: int) -> str:
     """Copies the session's transcripts, secrets redacted, to $FACTORY_TRANSCRIPTS/attempt-<N>/, and
     returns the main transcript's tool summary ("" when there is none)."""

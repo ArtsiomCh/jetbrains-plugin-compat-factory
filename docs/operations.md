@@ -15,12 +15,14 @@ python run.py start --repo ../terminalinker --base master --channel eap   # trac
 python run.py start --repo ../terminalinker --base master --verify-cmd "./gradlew verifyPlugin"
 python run.py start --repo ../terminalinker --base master --also-fix deprecated   # cleanup PR from compat-cleanup/<build>
 python run.py resume --thread compat-1a2b3c4d --action revise --note "use the new ProjectActivity API"
+python run.py resume --thread compat-1a2b3c4d --action retry_review   # the reviewer failed; try it again
 pytest
 ```
 
 - **JDK:** Gradle needs one. If `java` isn't on `PATH`, set `JAVA_HOME` first; otherwise the run stops with `status=setup_error` (exit 2).
 - **Don't set `ANTHROPIC_API_KEY`:** `claude -p` then bills the API instead of the subscription.
 - **Side effects of a full run:** approving at the gate opens a PR, and running out of fix attempts pushes a draft "[needs human]" PR without asking (open item R in [decisions](decisions.md#open-items-2026-11-20)). Locally a clean build pushes nothing.
+- **Usage limits:** before each coder attempt and review the factory reads that CLI's quota (one Haiku turn for claude, none for codex) and logs it. At `FACTORY_QUOTA_THRESHOLD` percent (default 90) it uses `FACTORY_AGENT_FALLBACK` / `FACTORY_REVIEWER_FALLBACK` if set. If the reviewer fails, the run stops at the gate with the reason; if the coder hits its limit, no more attempts run (`status=agent_unavailable`, exit 1, when there is nothing to ship).
 - **Platform sources:** before an agent runs, the factory downloads the IntelliJ IDEA sources jar for the target and for the oldest supported branch. Each is ~190 MB, unpacked read-only to ~340 MB under `FACTORY_PLATFORM_SOURCES` (default `~/.cache/compat-factory/platform-sources`) and reused after that; delete a folder there to drop it. `FACTORY_PLATFORM_SOURCES=none` turns this off. A build JetBrains doesn't publish sources for (EAP builds, other IDEs' build numbers) falls back to the IDE version, and otherwise the run goes on without sources, noted in the factory log.
 - **Stopping a run on Windows:** stopping the parent shell leaves `python run.py` and a running `claude -p` agent alive; find them by command line and stop them by process ID.
 - Worktrees go to `<plugin repo>/../.compat-worktrees/<repo>-<build>` (cleanup runs: `<repo>-cleanup-<build>`), recreated on every new run. `start --thread` takes only a new thread ID; continue an existing one with `resume`.
@@ -67,7 +69,7 @@ Only a closed, unmerged PR with the label stops counting: an open one still bloc
 
 ## See what the coder did on CI
 
-The run log gives each attempt's usage and tool counts. The full sessions (what the coder read, ran and wrote, with known secrets redacted) are the run's `coder-transcripts` artifact, kept 7 days: `gh run download <run id> -R <owner>/<repo> -n coder-transcripts`. There is one folder per attempt, holding `<session>.jsonl`, any subagents' transcripts (`<session>/subagents/`) and tool outputs too large for the transcript (`<session>/tool-results/`). A wrap-up after the turn limit continues the same file.
+The run log gives each attempt's usage and tool counts. The full sessions (what the coder read, ran and wrote, with known secrets redacted) are the run's `coder-transcripts` artifact, kept 7 days: `gh run download <run id> -R <owner>/<repo> -n coder-transcripts`. There is one folder per attempt, holding `<session>.jsonl`, any subagents' transcripts (`<session>/subagents/`) and tool outputs too large for the transcript (`<session>/tool-results/`). A wrap-up after the turn limit continues the same file. An attempt whose edits were discarded (stopped, or no commit message) also leaves `edits.patch`; `git apply` it in a checkout of the branch to pick the work up, after fixing any `[REDACTED]` line.
 
 ## Set up a plugin repo
 

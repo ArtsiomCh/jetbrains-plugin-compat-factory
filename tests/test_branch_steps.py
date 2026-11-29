@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from factory import agents, nodes, routes
+from factory import agents, nodes, quota, routes
 from factory.repo_ops import sh
 
 
@@ -87,7 +87,7 @@ def test_review_verdict_stands_until_the_commits_or_reasons_change(branch_worktr
     monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits, **k: next(reviews))
     state = {**state, **nodes.review(state)}
     again = nodes.review(state)  # a second look must not approve the rejected diff
-    assert set(again) == {"history"} and "(request_changes) stands" in again["history"][0]
+    assert set(again) == {"history", "review_unavailable"} and "(request_changes) stands" in again["history"][0]
     (wt / "src" / "A.kt").write_text("val a = 2\n")
     git(wt, "commit", "-qam", "change")
     state = {**state, **nodes.review(state)}
@@ -151,7 +151,7 @@ def test_a_re_review_falls_back_to_a_full_one(branch_worktree, monkeypatch):
 
 
 def _agent(write=None, stopped="", session="", commit=False, wrapped=False):
-    def run(worktree, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=()):
+    def run(worktree, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(), spec=None):
         msg_file = next(w for w in prompt.split() if w.startswith(".factory-commit-msg-"))
         (Path(worktree) / "src" / "A.kt").write_text("val a = 2\n")
         (Path(worktree) / "src" / "New.kt").write_text("class New\n")
@@ -182,7 +182,7 @@ def test_fix_commits_only_finished_work_with_a_what_and_why(branch_worktree, mon
     (wt / "build" / "report.txt").write_text("verified IU-263.1\n")
     monkeypatch.setattr(nodes, "run_coding_agent", agent)
     asked = []
-    monkeypatch.setattr(nodes, "recover_commit_message", lambda w, s, diff: asked.append(diff) or recovered)
+    monkeypatch.setattr(nodes, "recover_commit_message", lambda w, s, diff, spec: asked.append(diff) or (recovered, False))
     update = nodes.fix(state)
     assert bool(asked) == (recovered is not None)
     assert asked == [] or "val a = 2" in asked[0]  # the staged diff
@@ -232,9 +232,204 @@ def test_fix_keeps_edits_made_before_the_attempt(branch_worktree, monkeypatch):
     (wt / "src" / "Note.kt").write_text("// maintainer\n")
     monkeypatch.setattr(nodes, "run_coding_agent", _agent("x\n\ny", stopped="turn limit"))
     update = nodes.fix(state)
-    assert "Committed edits found in the worktree" in update["history"][1]
+    assert any("Committed edits found in the worktree" in h for h in update["history"])
     assert (wt / "src" / "A.kt").read_text() == "val a = 3  // maintainer\n" and (wt / "src" / "Note.kt").exists()
     assert git(wt, "log", "-1", "--format=%s").startswith("Keep edits made in the worktree before agent attempt 1")
+
+
+LIMIT = "You've hit your usage limit. Upgrade to Pro or try again at 3:20 PM."
+
+
+def _reviewed_once(state, wt):
+    """The branch after attempt 1, its review requesting changes, and attempt 2's commit."""
+    (wt / "src" / "A.kt").write_text("val a = 2\n")
+    git(wt, "commit", "-qam", "attempt 1")
+    sha = git(wt, "rev-parse", "HEAD").strip()
+    (wt / "src" / "A.kt").write_text("val a = 3\n")
+    git(wt, "commit", "-qam", "attempt 2")
+    return {**state, "attempts": 2, "reviewed": sha + "{}", "reviewed_sha": sha, "review": {
+        "verdict": "request_changes", "summary": "two problems", "concerns": ["A.kt:1 cancellation"],
+        "model_reviewed": True}}
+
+
+@pytest.mark.parametrize("failures, calls, unavailable", [
+    ([RuntimeError(f"codex reviewer failed (1):\n{LIMIT}\n[stderr tail]")], 1, LIMIT),  # not retried
+    ([RuntimeError("codex reviewer failed (1):\nstream disconnected")] * 2, 2, "stream disconnected"),
+    ([FileNotFoundError("review.json")] * 2, 2, "review.json"),           # exited 0 without a verdict
+    ([RuntimeError("codex reviewer failed (1):\nstream disconnected")], 2, ""),  # the retry worked
+])
+def test_a_failed_review_escalates_with_the_commits(branch_worktree, monkeypatch, failures, calls, unavailable):
+    state, wt = branch_worktree
+    state = _reviewed_once(state, wt)
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex:gpt-6.2-astra:high")
+    monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
+    monkeypatch.setattr(nodes, "REVIEW_RETRY_WAIT", 0)
+    raised = iter(failures)
+
+    def codex(*a):
+        if (e := next(raised, None)) is not None:
+            raise e
+        return agents.Review(verdict="approve", summary="ok")
+
+    seen = []
+    monkeypatch.setattr(agents, "_codex_review", lambda *a: seen.append(1) or codex(*a))
+    update = nodes.review(state)
+    assert len(seen) == calls
+    if not unavailable:
+        assert update["review"]["verdict"] == "approve" and update["review_unavailable"] == ""
+        return
+    assert unavailable in update["review_unavailable"] and "review" not in update and "reviewed" not in update
+    assert update["history"][-1].startswith(f"Review of attempt 2: not run, the reviewer failed: {unavailable}")
+    state = {**state, **update}
+    assert routes.after_review(state) == "escalate"  # never fix: nothing would check it
+    assert routes.after_review({**state, "auto_gate": False}) == "human_gate"
+    assert routes.after_gate({"decision": {"action": "retry_review"}}) == "review"
+    pushed = []
+    monkeypatch.setattr(nodes, "_push_and_pr", lambda s, title, body, draft: pushed.append((title, body, draft)) or "u")
+    assert nodes.escalate(state)["status"] == "escalated"
+    title, body, draft = pushed[0]
+    assert draft and title == "[needs human] Compatibility with 2026.3"
+    assert f"didn't run (the reviewer failed: {unavailable}" in body and "**Review:** not run - the reviewer" in body
+    sha = state["reviewed_sha"][:7]
+    assert f"**The last review that ran** (at {sha}): request_changes - two problems\n- A.kt:1 cancellation" in body
+
+
+def test_reviewer_quota_picks_the_model_or_skips_the_call(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    state = _reviewed_once(state, wt)
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex:gpt-6.2-astra:high")
+    monkeypatch.setenv("FACTORY_REVIEWER_FALLBACK", "codex:gpt-6.2-sol:high")
+    monkeypatch.setattr(nodes, "platform_sources", lambda s: pytest.fail("no sources for a review that won't run"))
+    monkeypatch.setattr(quota, "codex_quota", lambda: quota.Quota(100, True, "5h 100%, at the limit"))
+    monkeypatch.setattr(nodes, "review_diff", lambda *a, **k: pytest.fail("no call at the limit"))
+    update = nodes.review(state)
+    assert update["review_unavailable"] == "codex is at its usage limit: 5h 100%, at the limit"
+
+    monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
+    monkeypatch.setattr(quota, "codex_quota", lambda: quota.Quota(93, False, "5h 93%, 7d 40%"))
+    seen = {}
+    monkeypatch.setattr(nodes, "review_diff", lambda *a, reviewer=None, **k: seen.update(reviewer=reviewer) or
+                        {"verdict": "approve", "concerns": [], "summary": ""})
+    update = nodes.review(state)
+    assert seen["reviewer"] == "codex:gpt-6.2-sol:high"
+    assert ("Codex quota before the review: 5h 93%, 7d 40%; reviewer codex:gpt-6.2-sol:high instead of "
+            "codex:gpt-6.2-astra:high (at 90% of a window)") in update["history"]
+
+
+@pytest.mark.parametrize("earlier_work", [False, True])
+def test_a_coder_at_its_usage_limit_ends_the_fixing(branch_worktree, monkeypatch, tmp_path, earlier_work):
+    state, wt = branch_worktree
+    if earlier_work:
+        (wt / "src" / "B.kt").write_text("val b = 1\n")
+        git(wt, "add", "-A")
+        git(wt, "commit", "-qm", "attempt 1")
+    monkeypatch.setenv("FACTORY_TRANSCRIPTS", str(tmp_path / "artifact"))
+    stopped = _agent("x\n\ny", stopped=agents.USAGE_LIMIT)
+
+    def limited(*a, **k):
+        run = stopped(*a, **k)
+        run.output = "You've hit your limit · resets 3pm (UTC)"
+        return run
+
+    monkeypatch.setattr(nodes, "run_coding_agent", limited)
+    state = {**state, "attempts": 1, **nodes.fix({**state, "attempts": 1})}
+    assert state["agent_unavailable"] == "claude usage limit: You've hit your limit · resets 3pm (UTC)"
+    patch = (tmp_path / "artifact" / "attempt-2" / "edits.patch").read_text(encoding="utf-8")
+    assert "+val a = 2" in patch and "+class New" in patch
+    assert (wt / "src" / "A.kt").read_text() == "val a = 1\n"  # the branch gets none of it
+    log = next(h for h in state["history"] if h.startswith("Agent attempt 2:"))
+    assert "edits discarded (kept as attempt-2/edits.patch in the coder-transcripts artifact)" in log
+    assert state["work_to_ship"] == earlier_work
+    if earlier_work:
+        assert routes.after_fix(state) == "verify"
+        state["problems"] = [{"kind": "compatibility", "text": "x", "source": "s"}]
+        assert routes.after_verify({**state, "build_ok": True}) == "escalate"  # no attempt 3
+    else:
+        assert routes.after_fix(state) == "agent_unavailable"  # a bump-only draft would block later runs
+        assert nodes.agent_unavailable(state)["status"] == "agent_unavailable"
+
+
+def test_coder_quota_picks_the_model_or_skips_the_attempt(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    monkeypatch.setattr(quota, "claude_quota", lambda: quota.Quota(100, True, "5h 100%, at the limit"))
+    monkeypatch.setattr(nodes, "run_coding_agent", lambda *a, **k: pytest.fail("no attempt at the limit"))
+    monkeypatch.setattr(nodes, "platform_sources", lambda s: pytest.fail("no sources for an attempt that won't run"))
+    update = nodes.fix({**state, "decision": {"action": "revise", "note": "keep me"}})
+    assert update["attempts"] == 1 and update["agent_unavailable"] == "claude usage limit: 5h 100%, at the limit"
+    assert "Agent attempt 1: not started, claude is at its usage limit" in update["history"]
+    assert "decision" not in update  # the maintainer's note isn't used up
+    monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
+
+    monkeypatch.setenv("FACTORY_AGENT_FALLBACK", "claude:sonnet:high")
+    monkeypatch.setattr(quota, "claude_quota", lambda: quota.Quota(95, False, "5h 95%"))
+    seen = {}
+    agent = _agent("Guard the read\n\nwhy")
+    monkeypatch.setattr(nodes, "run_coding_agent", lambda *a, spec=None, **k: seen.update(spec=spec) or agent(*a, **k))
+    update = nodes.fix(state)
+    assert seen["spec"] == "claude:sonnet:high" and update["agent_unavailable"] == ""
+    assert any(h.startswith("Claude quota before agent attempt 1: 5h 95%; coder claude:sonnet:high")
+               for h in update["history"])
+
+
+def test_message_recovery_at_the_usage_limit_ends_the_fixing(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent(None, session="s"))
+    monkeypatch.setattr(nodes, "recover_commit_message", lambda w, s, diff, spec: ("", True))
+    update = nodes.fix(state)
+    assert update["agent_unavailable"] == "claude usage limit" and update["work_to_ship"] is False
+
+
+def test_a_codex_fallback_runs_without_claudes_session_flags(monkeypatch):
+    monkeypatch.setattr(agents, "builtin_claude", agents.builtin_claude)
+    seen = []
+    monkeypatch.setattr(agents, "run", lambda cmd, **k: seen.append(cmd) or (0, "done", ""))
+    agents.run_coding_agent(".", "fix it", spec="codex:gpt-6.2-sol:high", wrap_up="w")
+    assert seen[0][:2] == ["codex", "exec"] and "--session-id" not in seen[0]
+
+
+def test_a_failed_patch_save_still_discards(branch_worktree, monkeypatch, tmp_path):
+    state, wt = branch_worktree
+    monkeypatch.setenv("FACTORY_TRANSCRIPTS", str(tmp_path / "artifact"))
+    monkeypatch.setattr(nodes.transcripts, "keep_patch", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent("x\n\ny", stopped="turn limit"))
+    log = next(h for h in nodes.fix(state)["history"] if h.startswith("Agent attempt 1:"))
+    assert "not kept" in log and (wt / "src" / "A.kt").read_text() == "val a = 1\n"
+    assert not (wt / "src" / "New.kt").exists()
+
+
+def test_a_binary_edit_is_kept_whole(branch_worktree, monkeypatch, tmp_path):
+    state, wt = branch_worktree
+    monkeypatch.setenv("FACTORY_TRANSCRIPTS", str(tmp_path / "artifact"))
+    stopped = _agent("x\n\ny", stopped="timeout")
+
+    def with_icon(worktree, *a, **k):
+        Path(worktree, "src", "icon.png").write_bytes(bytes(range(256)))
+        return stopped(worktree, *a, **k)
+
+    monkeypatch.setattr(nodes, "run_coding_agent", with_icon)
+    nodes.fix(state)
+    patch = tmp_path / "artifact" / "attempt-1" / "edits.patch"
+    git(wt, "apply", str(patch))
+    assert (wt / "src" / "icon.png").read_bytes() == bytes(range(256))
+
+
+def test_a_revise_after_a_failed_review_starts_afresh(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    state = {**_reviewed_once(state, wt), "review_unavailable": "the reviewer failed: x",
+             "decision": {"action": "revise", "note": "rename it"}}
+    prompts = []
+    agent = _agent("Rename it\n\nwhy")
+    monkeypatch.setattr(nodes, "run_coding_agent", lambda wt_, prompt, *a, **k: prompts.append(prompt) or agent(wt_, prompt, *a, **k))
+    update = nodes.fix(state)
+    assert update["review_unavailable"] == ""  # the next review or verify decides again
+    assert "A.kt:1 cancellation" not in prompts[0] and "rename it" in prompts[0]
+
+
+def test_the_failure_reason_skips_codex_startup_lines():
+    e = RuntimeError("codex reviewer failed (124):\nReading prompt from stdin...\n[timed out after 1800 s]")
+    assert nodes._failure_reason(e) == "[timed out after 1800 s]"
+    e = RuntimeError(f"codex reviewer failed (1):\nReading prompt from stdin...\n{LIMIT}")
+    assert nodes._failure_reason(e) == LIMIT
 
 
 def test_bump_commit_says_what_and_why(branch_worktree):

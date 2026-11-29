@@ -28,10 +28,13 @@ flowchart LR
     V -->|problems, attempts left| F[fix<br/>coding agent]
     V -->|out of attempts| E[escalate<br/>draft PR]
     F --> V
+    F -->|usage limit, nothing to ship| U([agent_unavailable])
     R -->|concerns, attempts left| F
+    R -->|CI: reviewer failed| E
     R --> H{{human_gate<br/>interrupt; CI skips it}}
     H -->|approve| P[open_pr]
     H -->|revise + note| F
+    H -->|retry_review| R
     H -->|reject| X
 ```
 
@@ -39,7 +42,7 @@ flowchart LR
 
 - [factory/graph.py](factory/graph.py) wires the nodes; [factory/routes.py](factory/routes.py) holds the routing as pure functions.
 - [factory/nodes.py](factory/nodes.py): the steps above. [factory/repo_ops.py](factory/repo_ops.py): deterministic parts (version bump, verifier parsing, guards, git, processes).
-- [factory/agents.py](factory/agents.py): the coding agent and reviewer CLIs (`claude -p`, `codex exec`). [factory/platform_sources.py](factory/platform_sources.py): the IntelliJ sources both read. [factory/codex_login.py](factory/codex_login.py): CI's Codex login.
+- [factory/agents.py](factory/agents.py): the coding agent and reviewer CLIs (`claude -p`, `codex exec`). [factory/quota.py](factory/quota.py): their usage-limit readings and the switch to cheaper models. [factory/platform_sources.py](factory/platform_sources.py): the IntelliJ sources both read. [factory/codex_login.py](factory/codex_login.py): CI's Codex login.
 - [run.py](run.py): local runner with SQLite checkpoints. [templates/compat-factory.yml](templates/compat-factory.yml): the daily workflow each plugin repo copies.
 
 ## Key decisions
