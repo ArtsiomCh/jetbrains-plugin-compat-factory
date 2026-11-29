@@ -95,13 +95,13 @@ _LOGIN_FAILED = re.compile(r"^(Not logged in · Please run /login|Failed to auth
                            r"|Invalid auth token · )", re.M)
 
 
-# A subscription's usage limit, as claude (2.1.332: "usage limit reached", "You've hit your limit",
-# "<window> limit reached · resets ...") and codex (0.166, 2026-11-28 ga_helper review: "You've hit
-# your usage limit ... try again at 3:20 PM") word it. Not a bare 429 or rate_limit_error: a
-# short-lived throttle that a retry may pass.
+# A subscription's usage limit, as claude (2.1.332 -p on CI, 2026-11-29: "You've hit your 5-hour limit ·
+# resets 4:40pm (UTC)"; in the binary also "usage limit reached", "<window> limit reached · resets ...")
+# and codex (0.166, 2026-11-28 ga_helper review: "You've hit your usage limit ... try again at 3:20 PM")
+# word it. Not a bare 429 or rate_limit_error: a short-lived throttle that a retry may pass.
 # "limit reached" alone would take claude's context limit ("Context limit reached · /compact") for
 # a quota: a fresh session has context again.
-_USAGE_LIMIT = re.compile(r"usage limit|hit your (?:usage )?limit|limit reached\s*\S\s*resets", re.I)
+_USAGE_LIMIT = re.compile(r"usage limit|hit your (?:[\w-]+ )?limit|limit reached\s*\S\s*resets", re.I)
 USAGE_LIMIT = "usage limit"  # AgentRun.stopped: fixing ends, the work so far ships (nodes.fix)
 
 

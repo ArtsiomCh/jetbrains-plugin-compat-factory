@@ -203,6 +203,8 @@ def test_message_recovery_resumes_the_session_without_tools(monkeypatch):
 @pytest.mark.parametrize("text, limit", [
     ("You've hit your usage limit. Upgrade to Pro or try again at 3:20 PM.", True),  # codex 0.166
     ("You've hit your limit · resets 3pm (UTC)", True),
+    ("You've hit your 5-hour limit · resets 4:40pm (UTC)", True),  # claude -p on CI, 2026-11-29
+    ("You've hit your weekly limit · resets Dec 3", True),
     ("5-hour limit reached ∙ resets 3pm", True),
     ("Claude AI usage limit reached|1795952400", True),
     ("Context limit reached · /compact or /clear to continue", False),  # a fresh session has room again
