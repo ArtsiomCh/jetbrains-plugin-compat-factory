@@ -18,8 +18,29 @@ def test_detect_writes_work_and_the_target_to_the_step_output(tmp_path, monkeypa
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     monkeypatch.setattr(sys, "argv", ["run.py", "detect", *ARGS])
     assert run.main() == 0
-    assert out.read_text() == f"earlier=1\nwork={work}\ntarget_build=263.1\ntarget_version=2026.3\n"
+    assert out.read_text() == (f"earlier=1\nwork={work}\ntarget_build=263.1\ntarget_version=2026.3\n"
+                               "paused_pr=\npaused_head=\n")
     assert f"work={work} target_build=263.1" in capsys.readouterr().out
+
+
+def test_detect_pins_a_paused_pr_for_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "detect_target", lambda inp: {
+        "status": "running", "target_build": "263.1", "target_version": "2026.3",
+        "resume": {"number": 7, "url": "u", "head": "a" * 40}, "history": []})
+    out = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setattr(sys, "argv", ["run.py", "detect", "--repo", ".", "--paused", "due"])
+    run.main()
+    assert out.read_text().endswith(f"paused_pr=7\npaused_head={'a' * 40}\n")
+
+
+@pytest.mark.parametrize("extra", [["--paused", "due"], ["--auto-gate", "--verify-only", "--paused", "due"],
+                                   ["--auto-gate", "--paused-pr", "7"]])
+def test_resuming_needs_the_auto_gate_and_both_pins(monkeypatch, extra):
+    monkeypatch.setattr(sys, "argv", ["run.py", "start", "--repo", ".", *extra])
+    with pytest.raises(SystemExit) as e:
+        run.main()
+    assert e.value.code == 2
 
 
 def test_detect_and_start_decide_on_the_same_input(monkeypatch, tmp_path):

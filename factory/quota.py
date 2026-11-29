@@ -25,6 +25,14 @@ class Quota:
     used: float | None = None  # highest window's use in percent; None: unknown
     limited: bool = False      # a window is at its limit: a call would fail
     text: str = "unknown"      # for the run log, e.g. "5h 92%, 7d 40%"
+    resets_at: float | None = None  # epoch seconds when every window at its limit has reset
+
+
+@dataclass
+class _Window:
+    used: float
+    resets_at: float | None
+    at_limit: bool
 
 
 def threshold() -> float:
@@ -34,11 +42,25 @@ def threshold() -> float:
         return DEFAULT_THRESHOLD
 
 
-def _quota(windows: dict[str, float], limited: bool) -> Quota:
+def utc(epoch: float | None) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(epoch)) if epoch else "an unknown time"
+
+
+def _epoch(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and value > 0 else None
+
+
+def _quota(windows: dict[str, _Window], limited: bool) -> Quota:
     if not windows and not limited:
         return Quota()
-    text = ", ".join(f"{name} {pct:.0f}%" for name, pct in windows.items()) or "no windows reported"
-    return Quota(max(windows.values(), default=None), limited, text + (", at the limit" if limited else ""))
+    # The latest reset among the windows at their limit: a call fails until all of them reset. With
+    # none marked (an account-wide flag), the latest of all.
+    blocking = [w for w in windows.values() if w.at_limit] or list(windows.values())
+    resets = max((w.resets_at for w in blocking if w.resets_at), default=None) if limited else None
+    text = ", ".join(f"{name} {w.used:.0f}%" for name, w in windows.items()) or "no windows reported"
+    if limited:
+        text += f", at the limit until {utc(resets)}"
+    return Quota(max((w.used for w in windows.values()), default=None), limited, text, resets)
 
 
 _CLAUDE_WINDOWS = {"five_hour": "5h", "seven_day": "7d"}
@@ -63,8 +85,9 @@ def parse_claude_probe(out: str) -> Quota:
     for key, name in _CLAUDE_WINDOWS.items():
         w = unified.get(key) if isinstance(unified, dict) else None
         if isinstance(w, dict) and isinstance(w.get("utilization"), (int, float)):
-            windows[name] = w["utilization"] * 100
-            limited |= w.get("status") == "rejected"
+            at_limit = w.get("status") == "rejected"
+            windows[name] = _Window(w["utilization"] * 100, _epoch(w.get("resetsAt")), at_limit)
+            limited |= at_limit
     return _quota(windows, limited)
 
 
@@ -96,8 +119,9 @@ def parse_codex_limits(result: dict) -> Quota:
             mins = w.get("windowDurationMins")
             name = fallback if not isinstance(mins, int) else "5h" if mins == 300 else "7d" if mins == 10080 \
                 else f"{mins}min"
-            windows[name] = float(w["usedPercent"])
-    limited = bool(limits.get("rateLimitReachedType")) or result.get("ordinaryUsageAllowed") is False
+            windows[name] = _Window(float(w["usedPercent"]), _epoch(w.get("resetsAt")), w["usedPercent"] >= 100)
+    limited = (bool(limits.get("rateLimitReachedType")) or result.get("ordinaryUsageAllowed") is False
+               or any(w.at_limit for w in windows.values()))
     return _quota(windows, limited)
 
 
@@ -166,9 +190,27 @@ def _stop(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
-def read(spec: str) -> Quota:
+FAKE_LIMIT_ENV = "FACTORY_FAKE_LIMIT"
+_readings: dict[str, int] = {}
+
+
+def _faked(role: str) -> bool:
+    """FACTORY_FAKE_LIMIT=<role>[:<n>]: that role's n-th reading (default 1) in this process. A coder
+    pause needs work on the branch, so attempt 1 can't show one: coder:2."""
+    name, _, n = (os.environ.get(FAKE_LIMIT_ENV) or "").partition(":")
+    if not role or name != role:
+        return False
+    _readings[role] = _readings.get(role, 0) + 1
+    return _readings[role] == (int(n) if n.isdigit() else 1)
+
+
+def read(spec: str, role: str = "") -> Quota:
     """The quota of the CLI a spec names (parse_spec's first part). Never raises: a reading is
-    telemetry, and a newer CLI's changed output must not fail a run with commits on the runner."""
+    telemetry, and a newer CLI's changed output must not fail a run with commits on the runner.
+    role (coder | reviewer): FACTORY_FAKE_LIMIT reports one of that role's readings at the limit,
+    resetting now, to test a pause on CI without a real outage (docs/operations.md)."""
+    if _faked(role):
+        return Quota(100.0, True, f"faked by {FAKE_LIMIT_ENV}", time.time())
     try:
         return claude_quota() if spec.split(":")[0] == "claude" else codex_quota()
     except Exception:  # noqa: BLE001

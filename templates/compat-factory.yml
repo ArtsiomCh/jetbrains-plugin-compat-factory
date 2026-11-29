@@ -4,6 +4,9 @@
 # has a PR from compat/<build>, or a compat PR for the same IDE version is still open.
 # A manual run with also_fix also removes deprecated (etc.) API usages; it ignores those checks
 # and skips only while its own compat-cleanup/<build> PR is open.
+# Work stopped by an AI's usage limit waits in a draft labelled compat-factory-paused; with no new
+# build to check, a nightly run continues it once the limit has reset, and a manual run without
+# inputs continues it at once.
 name: IDE compatibility factory
 
 on:
@@ -166,6 +169,8 @@ jobs:
           TARGET_BUILD: ${{ inputs.target_build }}
           # Manual runs only: scheduled runs keep compatibility-only blocking.
           ALSO_FIX: ${{ github.event_name == 'workflow_dispatch' && inputs.also_fix || '' }}
+          EVENT: ${{ github.event_name }}
+          VERIFY_ONLY_INPUT: ${{ inputs.verify_only }}
         run: |
           # Inputs end up in $GITHUB_ENV, where a line break would add variables.
           [[ "$CHANNEL" =~ ^(release|eap)$ ]] || { echo "::error::channel must be release or eap"; exit 1; }
@@ -187,6 +192,12 @@ jobs:
           if [ -n "$TARGET_BUILD" ]; then ARGS+=(--target-build "$TARGET_BUILD"); fi
           # One word with =, so a value starting with - can't read as an option.
           if [ -n "$ALSO_FIX" ]; then ARGS+=("--also-fix=$ALSO_FIX"); fi
+          # A paused draft, when there is no new build: nightly once its limit has reset, a manual run
+          # without inputs at once.
+          if [ "$EVENT" = schedule ]; then ARGS+=(--paused due)
+          elif [ -z "$TARGET_BUILD" ] && [ -z "$ALSO_FIX" ] && [ "$VERIFY_ONLY_INPUT" != true ]; then
+            ARGS+=(--paused any)
+          fi
           echo "FACTORY_ARGS=${ARGS[*]}" >> "$GITHUB_ENV"
           python .factory/run.py detect "${ARGS[@]}"
 
@@ -273,17 +284,30 @@ jobs:
           DETECTED_VERSION: ${{ steps.detect.outputs.target_version }}
           # The coder's session transcripts, known secret values redacted (factory/transcripts.py).
           FACTORY_TRANSCRIPTS: ${{ runner.temp }}/coder-transcripts
+          # The paused draft detect chose, with the head it saw there.
+          PAUSED_PR: ${{ steps.detect.outputs.paused_pr }}
+          PAUSED_HEAD: ${{ steps.detect.outputs.paused_head }}
+          # A test switch, normally unset: the repository variable FACTORY_FAKE_LIMIT=reviewer (or
+          # coder:2) makes one quota reading report that AI's limit, to try a pause (docs/operations.md).
+          FACTORY_FAKE_LIMIT: ${{ vars.FACTORY_FAKE_LIMIT }}
         run: |
           # FACTORY_ARGS (from the detect step) holds no spaces inside a value: a branch name,
           # a channel, a build number and a comma list of verifier kinds. The pinned target comes
           # last, so it wins over a --target-build in FACTORY_ARGS (the same value).
+          PAUSED=()
+          if [ -n "$PAUSED_PR" ]; then
+            [[ "$PAUSED_PR" =~ ^[0-9]+$ && "$PAUSED_HEAD" =~ ^[0-9a-f]{40}$ ]] || {
+              echo "::error::unexpected paused PR output: $PAUSED_PR $PAUSED_HEAD"; exit 1; }
+            PAUSED=(--paused-pr "$PAUSED_PR" --paused-head "$PAUSED_HEAD")
+          fi
           python .factory/run.py --db "$RUNNER_TEMP/factory.sqlite" start $FACTORY_ARGS \
             --target-build "$DETECTED_BUILD" --target-version "$DETECTED_VERSION" \
-            --auto-gate $VERIFY_ONLY
+            --auto-gate $VERIFY_ONLY "${PAUSED[@]}"
 
       # The PR is opened with FACTORY_GH_TOKEN, your PAT, and GitHub doesn't notify you of your own
-      # actions. A mention from github-actions[bot] does notify. One ping per PR: a run opens at most
-      # one, and detect skips a branch that already has an open PR. In an organization repo, replace
+      # actions. A mention from github-actions[bot] does notify. One ping per outcome: a run opens at
+      # most one PR, detect skips a branch that already has an open PR, and a paused PR gets one
+      # ping when it pauses and one when it's finished or handed over. In an organization repo, replace
       # the owner with a person's login. A failed factory step or comment fails the run, which GitHub
       # reports to whoever last changed the schedule.
       - name: Notify the maintainer
@@ -301,6 +325,10 @@ jobs:
           case "$STATUS" in
             pr_opened) MSG="the factory opened this PR for your review." ;;
             escalated) MSG="the factory couldn't finish this one; it needs you." ;;
+            paused) MSG="an AI hit its usage limit, so the work waits here; a nightly run continues it after the reset. Remove the compat-factory-paused label to take it over." ;;
+            handed_over) MSG="the factory won't continue this paused PR (see its last comment); it's yours." ;;
+            # Paused again: the first pause already said so.
+            still_paused) exit 0 ;;
             *) echo "::error::unexpected status: $STATUS"; exit 1 ;;
           esac
           gh api "repos/$GITHUB_REPOSITORY/issues/${BASH_REMATCH[1]}/comments" -f body="@$OWNER $MSG" --silent

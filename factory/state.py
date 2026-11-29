@@ -30,6 +30,9 @@ class FactoryState(TypedDict):
     auto_gate: NotRequired[bool]       # skip the interrupt; merging the PR is the gate
     verify_cmd: NotRequired[list[str]] # override the Gradle verification command
     also_fix: NotRequired[list[str]]   # manual cleanup run: verifier kinds to remove too (CLEANUP_KINDS)
+    resume_mode: NotRequired[str]      # due | any: with no new build, continue a paused draft (factory/pause.py)
+    resume_pr: NotRequired[int]        # the paused PR the workflow's detect step chose ...
+    resume_head: NotRequired[str]      # ... and the head it saw there
 
     # ---- working state -----------------------------------------------------
     branch: NotRequired[str]           # compat/<build>, or compat-cleanup/<build> with also_fix
@@ -53,10 +56,17 @@ class FactoryState(TypedDict):
     review_unavailable: NotRequired[str]  # why the latest review didn't run ("" once one does)
     agent_unavailable: NotRequired[str]   # why the coder can't continue (usage limit; "" after an attempt that ran)
     work_to_ship: NotRequired[bool]    # then: the branch holds more than the factory's bump
+    coder_limit: NotRequired[dict | None]     # {cli, resets_at}: the coder stopped at its usage limit
+    reviewer_limit: NotRequired[dict | None]  # {cli, resets_at}: the review didn't run for a usage limit
+    resume: NotRequired[dict]          # {number, url, head}: this run continues a paused draft
+    resume_heads: NotRequired[list[str]]  # heads the factory pushed or was about to push there
+    hand_over: NotRequired[str]        # why the paused draft goes to the maintainer instead
+    paused_at: NotRequired[float]      # the first pause of this work (epoch seconds)
+    base_merged: NotRequired[bool]     # the base was merged into the resumed branch
     decision: NotRequired[Decision]
     pr_url: NotRequired[str]
     # running | already_handled | already_compatible | pr_opened | escalated | rejected
-    # | nothing_to_fix | goal_not_met (also_fix runs) | agent_unavailable
+    # | nothing_to_fix | goal_not_met (also_fix runs) | agent_unavailable | paused | still_paused | handed_over
     status: NotRequired[str]
 
     # Append-only audit log; every node adds lines, the PR body includes it.

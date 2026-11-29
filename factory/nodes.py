@@ -11,6 +11,7 @@ from pathlib import Path
 
 from langgraph.types import interrupt
 
+from . import pause as pause_mod  # the `pause` node below would shadow the module
 from . import quota, transcripts
 from .agents import (LEFTOVERS_FILE, MAX_DIFF_CHARS, USAGE_LIMIT, PreviousReview, agent_message, agent_spec,
                      asks_for_cleanup, build_fix_prompt, build_wrap_up_prompt, goal_usages,
@@ -19,11 +20,12 @@ from .agents import (LEFTOVERS_FILE, MAX_DIFF_CHARS, USAGE_LIMIT, PreviousReview
                      summarize_agent_output, wrap_up_writes)
 from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
-from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TRANSCRIPTS_ENV, SetupError, build_scripts_changed,
-                       branch_prs, bump_gradle_properties, branch_of, build_tuple, commit_all, commits_ahead,
-                       discard_changes, get_prop, goal_texts, guard_checks, handles_build, has_blocking, head_sha,
-                       ignored, open_prs, parse_pr_url, parse_verifier_reports, remote_ref_exists, sh, sh_stdout,
-                       stage_all, tail, target_verified, untrusted_env, verified_builds, verified_ides)
+from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TRANSCRIPTS_ENV, SetupError, add_label,
+                       build_scripts_changed, branch_prs, bump_gradle_properties, branch_of, build_tuple, comment_pr,
+                       commit_all, commits_ahead, discard_changes, get_prop, goal_texts, guard_checks, handles_build,
+                       has_blocking, has_label, head_sha, ignored, labelled_prs, open_prs, parse_pr_url,
+                       parse_verifier_reports, pr_view, remote_ref_exists, remove_label, run, sh, sh_stdout,
+                       stage_all, tail, target_verified, untrusted_env, update_pr, verified_builds, verified_ides)
 
 WORK_ROOT = Path(os.environ.get("FACTORY_WORK_ROOT", "/tmp/compat-factory"))
 
@@ -62,6 +64,72 @@ def _same_ide_version(head_ref: str, build: str) -> bool:
 # ---------------------------------------------------------------- 1. what are we targeting?
 
 def detect_target(state):
+    """New work first; with none, a paused draft whose limit has reset (resume_mode, nightly and empty
+    manual CI runs). resume_pr: the paused PR the workflow's detect step chose, pinned with the head it
+    saw."""
+    if state.get("resume_pr"):
+        return _pinned_resume(state)
+    found = _detect_build(state)
+    if found["status"] == "running" or not state.get("resume_mode"):
+        return found
+    return _pick_paused(state) or found
+
+
+_PAUSED_BRANCH = re.compile(r"compat(?:-cleanup)?/(\d+(?:\.\d+)+)")
+
+
+def _resume_update(pr: dict, base: str, now: float, any_time: bool) -> dict | None:
+    """The run state for resuming `pr`, or for handing it over; None when it's not due yet."""
+    resume = {"number": pr["number"], "url": pr["url"], "head": pr["headRefOid"]}
+    if pr.get("baseRefName") != base:  # retargeted: the run would merge and review against the wrong branch
+        return {"status": "running", "resume": resume,
+                "hand_over": f"it now targets {pr.get('baseRefName')}, not {base}"}
+    m = _PAUSED_BRANCH.fullmatch(pr["headRefName"])
+    try:
+        p = pause_mod.parse(pr.get("body") or "")
+    except ValueError as e:
+        return {"status": "running", "resume": resume, "hand_over": f"its state block can't be read ({e})",
+                "history": [f"Paused PR {pr['url']}: {e}"]}
+    target = {"target_build": p.build, "target_version": p.version, "branch": pr["headRefName"]}
+    if not m or m.group(1) != p.build or pr["headRefName"].startswith("compat-cleanup/") != bool(p.also_fix):
+        return {"status": "running", "resume": resume, **target,
+                "hand_over": f"its branch {pr['headRefName']} doesn't match its state block"}
+    if pause_mod.expired(p, now):
+        return {"status": "running", "resume": resume, **target,
+                "hand_over": f"it has been paused for more than {pause_mod.MAX_PAUSE_DAYS} days"}
+    if not pause_mod.eligible(p, now, any_time):
+        return None
+    return {"status": "running", "resume": resume, "resume_heads": [h for h in (p.head, p.pending_head) if h],
+            **target, **pause_mod.restore(p),
+            "history": [f"Resuming paused PR {pr['url']} ({p.role} {p.cli} was at its usage limit until "
+                        f"{quota.utc(p.resets_at)}; {p.attempts} attempt(s) used)"]}
+
+
+def _pick_paused(state) -> dict | None:
+    """The oldest paused draft that is due (or due for a hand-over). Only drafts: one marked ready
+    was taken over."""
+    repo_url = state.get("repo_url")
+    cwd = None if repo_url else _repo(state)
+    any_time = state.get("resume_mode") == "any"
+    for pr in labelled_prs(pause_mod.LABEL, cwd, repo_url):
+        if pr.get("isDraft") and _PAUSED_BRANCH.fullmatch(pr["headRefName"]):
+            if update := _resume_update(pr, _base(state), pause_mod.now(), any_time):
+                return update
+    return None
+
+
+def _pinned_resume(state) -> dict:
+    """The PR the detect step chose, checked again: it may have changed hands since."""
+    repo_url = state.get("repo_url")
+    pr = pr_view(state["resume_pr"], None if repo_url else _repo(state), repo_url)
+    if (pr["state"] != "OPEN" or not pr.get("isDraft") or not has_label(pr, pause_mod.LABEL)
+            or pr["headRefOid"] != state.get("resume_head")):
+        return {"status": "already_handled", "history": [f"Paused PR {pr['url']} changed since detect; left as it is"]}
+    # any_time: the detect step decided it's due; it may have been seconds before the reset.
+    return _resume_update(pr, _base(state), pause_mod.now(), any_time=True)
+
+
+def _detect_build(state):
     """Every new build is checked, not just every new IDE version: bugfix and EAP builds can break
     APIs too. Skips a build already checked (tag), or shipped/rejected (a PR from its branch in any
     state), and waits while any compat PR for the same IDE version is still open."""
@@ -133,9 +201,35 @@ def prepare_worktree(state):
         sh(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
         shutil.rmtree(wt, ignore_errors=True)
     sh(["git", "worktree", "prune"], cwd=repo, check=True)
+    if state.get("resume"):
+        return _prepare_resume(state, repo, wt)
     sh(["git", "worktree", "add", "-B", state["branch"], str(wt), f"origin/{_base(state)}"],
        cwd=repo, check=True)
     return {"worktree": str(wt), "history": [f"Worktree {wt}"]}
+
+
+def _prepare_resume(state, repo: Path, wt: Path) -> dict:
+    """The paused PR's branch instead of the base. Its head must be the factory's last push (or the
+    push a crashed run had recorded as about to happen); anything else means someone pushed to it.
+    A base that moved meanwhile is merged in, not rebased: the reviewed commits stay as they were."""
+    branch, base = state["branch"], f"origin/{_base(state)}"
+    sh(["git", "worktree", "add", "-B", branch, str(wt), f"origin/{branch}"], cwd=repo, check=True)
+    head = head_sha(wt)
+    update = {"worktree": str(wt), "resume": {**state["resume"], "head": head}, "history": [f"Worktree {wt} at {branch}"]}
+    if head not in (state.get("resume_heads") or []):
+        return {**update, "hand_over": f"its head {head[:7]} isn't the factory's last push; someone pushed to it"}
+    if sh(["git", "merge-base", "--is-ancestor", base, "HEAD"], cwd=wt)[0] != 0:
+        # No hooks: the merge needs none, as in _codex_review's checkout.
+        rc, out = sh(["git", "-c", "core.hooksPath=/dev/null", "merge", "--no-edit", "-m",
+                      f"Merge {_base(state)} into {branch} before resuming\n\n{_base(state)} moved while the "
+                      "factory's work waited at a usage limit; merged, not rebased, so reviewed commits keep "
+                      "their hashes.", base], cwd=wt)
+        if rc != 0:
+            sh(["git", "merge", "--abort"], cwd=wt)
+            return {**update, "hand_over": f"merging {_base(state)} into it conflicts:\n{tail(out, 10)}"}
+        update["base_merged"] = True
+        update["history"].append(f"Merged {_base(state)} into {branch}")
+    return update
 
 
 # ---------------------------------------------------------------- 3. deterministic bump
@@ -332,13 +426,16 @@ def fix(state):
     history, spec = [], None
     if not os.environ.get("FACTORY_AGENT_CMD"):  # a custom coder's quota is its own business
         cli = parse_spec(agent_spec())[0]
-        reading = quota.read(agent_spec())
+        reading = quota.read(agent_spec(), "coder")
         spec, note = quota.choose(agent_spec(), os.environ.get("FACTORY_AGENT_FALLBACK"), reading)
         history.append(f"{cli.capitalize()} quota before agent attempt {attempt}: {reading.text}; coder {note}")
-        if reading.limited:  # a call would only fail; the maintainer's note stays for a later revise
+        if reading.limited:
+            # A call would only fail. Not an attempt: none was launched, and a resumed run gets the
+            # rest of the budget. The maintainer's note stays for a later revise.
             history.append(f"Agent attempt {attempt}: not started, {cli} is at its usage limit")
-            return {"attempts": attempt, "history": history, "work_to_ship": _work_to_ship(state),
-                    "agent_unavailable": f"{cli} usage limit: {reading.text}"}
+            return {"history": history, "work_to_ship": _work_to_ship(state),
+                    "agent_unavailable": f"{cli} usage limit: {reading.text}",
+                    "coder_limit": {"cli": cli, "resets_at": reading.resets_at}}
     sources = platform_sources(state)
     state = {**state, **sources}
     history += sources.get("history", [])
@@ -350,7 +447,8 @@ def fix(state):
         history.append(f"Committed edits found in the worktree before agent attempt {attempt}")
     # A new attempt makes a review outage stale: the next review (or the verify) decides again.
     update = {"attempts": attempt, "decision": {},  # the maintainer's note has been used
-              "history": history, "agent_unavailable": "", "review_unavailable": ""}
+              "history": history, "agent_unavailable": "", "review_unavailable": "",
+              "coder_limit": None, "reviewer_limit": None}
     update.update({k: v for k, v in sources.items() if k != "history"})
     if state.get("review_unavailable"):
         # A revise after a failed review: the last review that ran judged an older commit, whose
@@ -402,10 +500,12 @@ def fix(state):
     if agent.output.strip():
         history.append(summarize_agent_output(agent.output))
     if limited:
+        cli = parse_spec(spec or agent_spec())[0]
         said = next((ln.strip() for ln in agent.output.splitlines() if is_usage_limit(ln)), "")
-        update.update(agent_unavailable=f"{parse_spec(spec or agent_spec())[0]} usage limit"
-                                        f"{f': {said[:200]}' if said else ''}",
-                      work_to_ship=_work_to_ship(state))
+        update.update(agent_unavailable=f"{cli} usage limit{f': {said[:200]}' if said else ''}",
+                      work_to_ship=_work_to_ship(state),
+                      # The CLI's own message has a time without a zone; the reading has the reset.
+                      coder_limit={"cli": cli, "resets_at": quota.read(spec or agent_spec()).resets_at})
     if reasons:
         update["leftover_reasons"] = {**state.get("leftover_reasons", {}), **reasons}
     return update
@@ -491,7 +591,7 @@ def review(state):
     attempt = state.get("attempts", 0)
     if state.get("reviewed") == key and state.get("review"):
         # Nothing new since: a second look could approve the diff the last one rejected.
-        return {"review_unavailable": "",
+        return {"review_unavailable": "", "reviewer_limit": None,
                 "history": [f"Review of attempt {attempt}: nothing new since the last "
                             f"review, its verdict ({state['review']['verdict']}) stands"]}
     base = f"origin/{_base(state)}"
@@ -505,11 +605,12 @@ def review(state):
     # Not when the guards reject the diff: no model is called, and the coder gets their concerns.
     if llm and not guard_checks(diff):
         cli = parse_spec(reviewer_spec())[0]
-        reading = quota.read(reviewer_spec())
+        reading = quota.read(reviewer_spec(), "reviewer")
         spec, note = quota.choose(reviewer_spec(), os.environ.get("FACTORY_REVIEWER_FALLBACK"), reading)
         notes.append(f"{cli.capitalize()} quota before the review: {reading.text}; reviewer {note}")
         if reading.limited:
-            return _review_unavailable(attempt, notes, {}, f"{cli} is at its usage limit: {reading.text}")
+            return _review_unavailable(attempt, notes, {}, f"{cli} is at its usage limit: {reading.text}",
+                                       {"cli": cli, "resets_at": reading.resets_at})
     # Guard checks alone need no sources.
     sources = platform_sources(state) if llm else {}
     notes[:0] = sources.get("history", [])
@@ -528,8 +629,13 @@ def review(state):
             time.sleep(REVIEW_RETRY_WAIT)
             result = call()
     except REVIEWER_FAILURES as e:
-        return _review_unavailable(attempt, notes, sources, f"the reviewer failed: {_failure_reason(e)}")
+        limit = None
+        if is_usage_limit(str(e)):  # only a usage limit pauses; a login or a bad verdict needs a human
+            cli = parse_spec(spec or reviewer_spec())[0]
+            limit = {"cli": cli, "resets_at": quota.read(spec or reviewer_spec()).resets_at}
+        return _review_unavailable(attempt, notes, sources, f"the reviewer failed: {_failure_reason(e)}", limit)
     update = {"review": result, "reviewed": key, "reviewed_sha": head, "review_unavailable": "",
+              "reviewer_limit": None,
               # What the re-reviews since the last full review have asked for, so a later one checks
               # the fixes weren't undone.
               "earlier_concerns": [*previous.earlier, *previous.concerns] if previous else [],
@@ -544,12 +650,13 @@ REVIEWER_FAILURES = (RuntimeError, OSError, ValueError)
 REVIEW_RETRY_WAIT = 5.0
 
 
-def _review_unavailable(attempt: int, notes: list[str], sources: dict, reason: str) -> dict:
-    """The last review that ran stays in `review` (the next re-review builds on it); the run
-    escalates the commits as they are (routes.after_review), never loses them. ga_helper cleanup
-    (2026-11-28): Codex's usage limit at the second review crashed the run, and both attempts' commits
-    were lost with the runner."""
-    update = {"review_unavailable": reason,
+def _review_unavailable(attempt: int, notes: list[str], sources: dict, reason: str,
+                        limit: dict | None = None) -> dict:
+    """The last review that ran stays in `review` (the next re-review builds on it); the run pauses
+    (a usage limit, `limit`) or escalates the commits as they are (routes.after_review), never loses
+    them. ga_helper cleanup (2026-11-28): Codex's usage limit at the second review crashed the run, and
+    both attempts' commits were lost with the runner."""
+    update = {"review_unavailable": reason, "reviewer_limit": limit,
               "history": [*notes, f"Review of attempt {attempt}: not run, {reason}"]}
     update.update({k: v for k, v in sources.items() if k != "history"})
     return update
@@ -656,6 +763,75 @@ def _push_and_pr(state, title: str, body: str, draft: bool) -> str:
     return parse_pr_url(out)
 
 
+class _NotOurs(Exception):
+    """The resumed PR changed hands during the run: closed, merged, marked ready, unlabelled (the
+    maintainer took it) or pushed to. Nothing is published."""
+
+
+def _progress_block(state, prior: pause_mod.Paused, head: str, pending_head: str = "") -> str:
+    """The resumed PR's block with this run's progress (attempts, review, reasons) and the pause it
+    came from: what a run after a crash here restores."""
+    return pause_mod.render(pause_mod.from_state(
+        state, role=prior.role, cli=prior.cli, reason=prior.reason, resets_at=prior.resets_at,
+        paused_at=prior.paused_at, head=head, pending_head=pending_head))
+
+
+def _publish_resumed(state, title: str, body: str, block: str | None, ready: bool, unlabel: bool) -> str:
+    """Updates the resumed draft. Each step is safe to repeat (NET_RETRY, or the next night after a
+    crash): the commit about to be pushed and this run's progress are recorded first, so a later run
+    accepts the push as the factory's (prepare_worktree) and keeps the attempts it used; the block stays
+    until the PR is ready and unlabelled, and the label goes last, so a run that dies early leaves the
+    PR resumable. block None: finishing (ready or escalated), the block goes at the end."""
+    wt, resume = state["worktree"], state["resume"]
+    number = resume["number"]
+    pr = pr_view(number, wt)
+    local, remote = head_sha(wt), pr["headRefOid"]
+    if pr["state"] != "OPEN" or not has_label(pr, pause_mod.LABEL) or pr.get("baseRefName") != _base(state):
+        raise _NotOurs(f"PR {pr['url']} is no longer open, labelled {pause_mod.LABEL} and based on {_base(state)}")
+    if remote not in (resume["head"], local):  # local: this node's own push, before a retry
+        raise _NotOurs(f"PR {pr['url']} was pushed to during the run")
+    if not pr.get("isDraft") and not (ready and remote == local):  # ready: this node's, before a retry
+        raise _NotOurs(f"PR {pr['url']} was marked ready by someone")
+    try:
+        prior = pause_mod.parse(pr["body"])
+    except ValueError as e:  # prepare_worktree read it at the start: a hand edit since
+        raise _NotOurs(f"PR {pr['url']}'s state block was edited during the run ({e})") from e
+    if remote != local:
+        update_pr(number, wt, body=pause_mod.with_block(pr["body"], _progress_block(state, prior, resume["head"], local)))
+        # The lease: the PR head this run started from. A merge commit or new commits fast-forward it.
+        sh(["git", "push", f"--force-with-lease={state['branch']}:{resume['head']}", "origin",
+            f"HEAD:refs/heads/{state['branch']}"], cwd=wt, check=True)
+    update_pr(number, wt, title=title, body=pause_mod.with_block(body, block or _progress_block(state, prior, local)))
+    if ready and pr.get("isDraft"):
+        rc, out, err = run(["gh", "pr", "ready", str(number)], cwd=wt, timeout=300)
+        if rc != 0:  # unverified with a fine-grained PAT (2026-11-29); the maintainer can do it
+            comment_pr(number, wt, f"The factory couldn't mark this PR ready for review; please do: "
+                                   f"{tail(out + err, 3)}")
+    if unlabel:
+        remove_label(number, wt, pause_mod.LABEL)
+    if block is None:
+        update_pr(number, wt, body=pause_mod.with_block(body, None))
+    return pr["url"]
+
+
+def _resumed_end(state, title: str, body: str, ready: bool, status: str, done: str) -> dict:
+    try:
+        url = _publish_resumed(state, title, body, None, ready=ready, unlabel=True)
+    except _NotOurs as e:
+        return {"status": "already_handled", "history": [f"{e}; left as it is"]}
+    return {"pr_url": url, "status": status, "history": [f"{done}: {url}"]}
+
+
+def _header_notes(state) -> str:
+    notes = []
+    if state.get("resume"):
+        notes.append("Resumed after a pause; the earlier runs' logs are in their workflow runs.")
+    if state.get("base_merged"):
+        notes.append(f"{_base(state)} was merged in before resuming"
+                     + ("; usage counts are against the base of the first run." if state.get("also_fix") else "."))
+    return ("\n\n" + " ".join(notes)) if notes else ""
+
+
 def open_pr(state):
     v, kinds = state["target_version"], state.get("also_fix")
     if kinds:
@@ -664,15 +840,79 @@ def open_pr(state):
                   f"({state['target_build']}). Started manually with --also-fix.")
     else:
         title, header = f"Compatibility with {v}", f"Widens compatibility to {v} ({state['target_build']})."
+    body = _pr_body(state, header + _header_notes(state))
+    if state.get("resume"):
+        return _resumed_end(state, title, body, ready=True, status="pr_opened", done="Paused PR finished")
     # Not a draft even under auto_gate: merging is the maintainer's gate.
-    url = _push_and_pr(state, title, _pr_body(state, header), draft=False)
+    url = _push_and_pr(state, title, body, draft=False)
     return {"pr_url": url, "status": "pr_opened", "history": [f"PR opened: {url}"]}
+
+
+def _what(state) -> str:
+    v = state["target_version"]
+    return f"the {', '.join(state['also_fix'])} cleanup on {v}" if state.get("also_fix") else f"{v} compatibility"
+
+
+def _title(state, prefix: str) -> str:
+    v = state["target_version"]
+    return (f"{prefix}Remove {', '.join(state['also_fix'])} API usages ({v})" if state.get("also_fix")
+            else f"{prefix}Compatibility with {v}")
+
+
+def pause(state):
+    """An AI at its usage limit with work on the branch: the work waits in a labelled draft, and the
+    next nightly run after the reset picks it up (detect_target). A resumed run that hits a limit
+    again updates the same draft."""
+    reviewer = bool(state.get("review_unavailable") and state.get("reviewer_limit"))
+    limit = state["reviewer_limit"] if reviewer else state["coder_limit"]
+    role, reason = ("reviewer", state["review_unavailable"]) if reviewer else ("coder", state["agent_unavailable"])
+    resets = limit.get("resets_at")
+    first = state.get("paused_at") or pause_mod.now()
+    wt = state["worktree"]
+    block = pause_mod.render(pause_mod.from_state(state, role=role, cli=limit["cli"], reason=reason,
+                                                  resets_at=resets, paused_at=first, head=head_sha(wt)))
+    header = (f"Paused: the {role} ({limit['cli']}) is at its usage limit until {quota.utc(resets)}. The factory "
+              f"continues {_what(state)} on the first nightly run after that, or on a manual run without inputs, "
+              f"within {pause_mod.MAX_PAUSE_DAYS} days of the first pause. To take it over, remove the "
+              f"{pause_mod.LABEL} label.")
+    title, body = _title(state, "[paused] "), _pr_body(state, header + _header_notes(state))
+    if state.get("resume"):
+        try:
+            url = _publish_resumed(state, title, body, block, ready=False, unlabel=False)
+        except _NotOurs as e:
+            return {"status": "already_handled", "history": [f"{e}; left as it is"]}
+        return {"pr_url": url, "status": "still_paused", "paused_at": first,
+                "history": [f"Paused again: {url} ({reason})"]}
+    url = _push_and_pr(state, title, pause_mod.with_block(body, block), draft=True)
+    number = int(url.rstrip("/").rsplit("/", 1)[1])
+    # The label at once: unlabelled, the draft would only mark its build handled, and no run would
+    # pick it up. A crash between the two calls leaves a draft titled [paused] to label by hand.
+    add_label(number, wt, pause_mod.LABEL, "The factory continues this PR on a nightly run")
+    update_pr(number, wt, title=title, body=pause_mod.with_block(body, block))  # when _push_and_pr found it (a retry)
+    return {"pr_url": url, "status": "paused", "paused_at": first, "history": [f"Paused as draft PR: {url} ({reason})"]}
+
+
+def hand_over(state):
+    """A paused draft the factory won't continue: its base doesn't merge, someone pushed to it, its
+    state block is unreadable, or the pause outlived MAX_PAUSE_DAYS. The label goes, and the workflow
+    mentions the maintainer."""
+    resume = state["resume"]
+    # Routed here without a reason: a resumed run that would have ended without a PR (routes._ends).
+    reason = state.get("hand_over") or (
+        "the coder is still at its usage limit and the branch has nothing new to ship" if state.get("agent_unavailable")
+        else "the resumed run found nothing more to do (no changes left against the base, or no cleanup progress)")
+    cwd = state.get("worktree") or _repo(state)
+    # The label first: a retry after it then doesn't post the comment twice (a 404 on removal is fine).
+    remove_label(resume["number"], cwd, pause_mod.LABEL)
+    comment_pr(resume["number"], cwd, f"The factory handed this paused PR over and won't continue it: {reason}.")
+    return {"pr_url": resume["url"], "status": "handed_over",
+            "history": [f"Handed over {resume['url']}: {reason}"]}
 
 
 def escalate(state):
     v = state["target_version"]
     unverified = [p for p in state.get("problems", []) if p["kind"] == "unverified"]
-    what = f"the {', '.join(state['also_fix'])} cleanup on {v}" if state.get("also_fix") else f"{v} compatibility"
+    what = _what(state)
     if unverified:
         header = f"The factory could not verify {v}: {unverified[0]['text']}"
     elif state.get("review_unavailable"):
@@ -683,9 +923,10 @@ def escalate(state):
                   "they are there as attempt-N/edits.patch (the factory log says).")
     else:
         header = f"The factory could not finish {what} after {state.get('attempts', 0)} agent attempts."
-    title = (f"[needs human] Remove {', '.join(state['also_fix'])} API usages ({v})" if state.get("also_fix")
-             else f"[needs human] Compatibility with {v}")
-    url = _push_and_pr(state, title, _pr_body(state, header), draft=True)
+    title, body = _title(state, "[needs human] "), _pr_body(state, header + _header_notes(state))
+    if state.get("resume"):
+        return _resumed_end(state, title, body, ready=False, status="escalated", done="Paused PR escalated")
+    url = _push_and_pr(state, title, body, draft=True)
     return {"pr_url": url, "status": "escalated", "history": [f"Escalated as draft PR: {url}"]}
 
 

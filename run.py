@@ -7,9 +7,10 @@
   python run.py start  --repo ../terminalinker --base master --no-wait   # pause at the gate and exit
   python run.py start  --repo ../terminalinker --base master --also-fix deprecated   # manual cleanup run
   python run.py resume --thread <id> --action approve|revise|reject|retry_review [--note "..."]
+  python run.py start  --repo . --auto-gate --paused due   # CI: continue a paused draft when nothing is new
   python run.py detect --repo . --base master   # CI: is there a build to check? Prints work=true|false
 
-Exit codes: 0 done (including a PR or a draft escalation), 1 goal_not_met (--also-fix removed
+Exit codes: 0 done (including a PR, a draft escalation, a pause or a hand-over), 1 goal_not_met (--also-fix removed
 nothing), agent_unavailable (the coder hit its usage limit with nothing worth a PR) or
 verify_problems (--verify-only found a failed build, blocking problems or no report for the
 target), 2 setup_error.
@@ -104,8 +105,11 @@ def detect(inp: dict, attempts: int = 3, wait: float = 5.0) -> bool:
     for line in update.get("history", []):
         print(f"[detect_target] {line}")
     work = update.get("status") == "running"
+    resume = update.get("resume") or {}
     outputs = {"work": str(work).lower(), "target_build": update.get("target_build", ""),
-               "target_version": update.get("target_version", "")}
+               "target_version": update.get("target_version", ""),
+               # The paused PR to continue (or hand over), pinned with the head seen here.
+               "paused_pr": str(resume.get("number", "")), "paused_head": resume.get("head", "")}
     print(" ".join(f"{k}={v}" for k, v in outputs.items()))
     step_output(outputs)
     return work
@@ -129,6 +133,9 @@ def add_target_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--also-fix", type=also_fix_arg, default=[], metavar="KINDS",
                    help=f"manual cleanup: also remove these verifier kinds ({', '.join(CLEANUP_KINDS)}, "
                         "any combination, comma- or space-separated, or all) on branch compat-cleanup/<build>")
+    p.add_argument("--paused", choices=["due", "any"],
+                   help="with no new build to check, continue a draft labelled compat-factory-paused: one "
+                        "whose usage limit has reset (due), or the oldest regardless (any)")
 
 
 def target_input(args) -> dict:
@@ -139,6 +146,8 @@ def target_input(args) -> dict:
             inp[key] = getattr(args, key)
     if args.also_fix:
         inp["also_fix"] = args.also_fix
+    if args.paused:
+        inp["resume_mode"] = args.paused
     return inp
 
 
@@ -162,6 +171,8 @@ def main() -> int:
                    help="stop after verify and print the problems: no agent, no review, no push or PR")
     s.add_argument("--no-wait", action="store_true")
     s.add_argument("--thread")
+    s.add_argument("--paused-pr", type=int, help="CI: the paused PR `detect` chose (its paused_pr output)")
+    s.add_argument("--paused-head", help="CI: the head `detect` saw on it (its paused_head output)")
 
     r = sub.add_parser("resume")
     r.add_argument("--thread", required=True)
@@ -177,6 +188,12 @@ def main() -> int:
             parse_spec(os.environ.get(var) or "claude")
         except ValueError as e:
             ap.error(f"{var}: {e}")
+    if args.cmd == "start" and (args.paused or args.paused_pr):
+        # A paused PR is continued without a gate: merging it is the maintainer's.
+        if not args.auto_gate or args.verify_only:
+            ap.error("--paused and --paused-pr need --auto-gate and no --verify-only")
+        if bool(args.paused_pr) != bool(args.paused_head):
+            ap.error("--paused-pr and --paused-head go together")
     if args.cmd == "detect":
         detect(target_input(args))
         return 0
@@ -192,6 +209,8 @@ def main() -> int:
                 inp["platform_version"] = args.platform_version
             if args.verify_cmd:
                 inp["verify_cmd"] = shlex.split(args.verify_cmd, posix=os.name != "nt")
+            if args.paused_pr:
+                inp.update(resume_pr=args.paused_pr, resume_head=args.paused_head)
             config = {"configurable": {"thread_id": args.thread or f"compat-{uuid.uuid4().hex[:8]}"}}
             if thread_exists(saver, config):
                 ap.error(f"thread {args.thread} already has a run; use `resume`, or start without --thread")

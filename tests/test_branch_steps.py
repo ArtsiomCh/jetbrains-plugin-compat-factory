@@ -87,7 +87,8 @@ def test_review_verdict_stands_until_the_commits_or_reasons_change(branch_worktr
     monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits, **k: next(reviews))
     state = {**state, **nodes.review(state)}
     again = nodes.review(state)  # a second look must not approve the rejected diff
-    assert set(again) == {"history", "review_unavailable"} and "(request_changes) stands" in again["history"][0]
+    assert set(again) == {"history", "review_unavailable", "reviewer_limit"}
+    assert "(request_changes) stands" in again["history"][0]
     (wt / "src" / "A.kt").write_text("val a = 2\n")
     git(wt, "commit", "-qam", "change")
     state = {**state, **nodes.review(state)}
@@ -281,6 +282,10 @@ def test_a_failed_review_escalates_with_the_commits(branch_worktree, monkeypatch
     assert unavailable in update["review_unavailable"] and "review" not in update and "reviewed" not in update
     assert update["history"][-1].startswith(f"Review of attempt 2: not run, the reviewer failed: {unavailable}")
     state = {**state, **update}
+    if unavailable == LIMIT:  # a usage limit resets: the work waits in a paused draft
+        assert update["reviewer_limit"] == {"cli": "codex", "resets_at": None}
+        assert routes.after_review(state) == "pause"
+        state = {**state, "reviewer_limit": None}
     assert routes.after_review(state) == "escalate"  # never fix: nothing would check it
     assert routes.after_review({**state, "auto_gate": False}) == "human_gate"
     assert routes.after_gate({"decision": {"action": "retry_review"}}) == "review"
@@ -343,7 +348,8 @@ def test_a_coder_at_its_usage_limit_ends_the_fixing(branch_worktree, monkeypatch
     if earlier_work:
         assert routes.after_fix(state) == "verify"
         state["problems"] = [{"kind": "compatibility", "text": "x", "source": "s"}]
-        assert routes.after_verify({**state, "build_ok": True}) == "escalate"  # no attempt 3
+        assert routes.after_verify({**state, "build_ok": True}) == "pause"  # no attempt 3 now; later
+        assert routes.after_verify({**state, "build_ok": True, "auto_gate": False}) == "escalate"
     else:
         assert routes.after_fix(state) == "agent_unavailable"  # a bump-only draft would block later runs
         assert nodes.agent_unavailable(state)["status"] == "agent_unavailable"
@@ -355,7 +361,9 @@ def test_coder_quota_picks_the_model_or_skips_the_attempt(branch_worktree, monke
     monkeypatch.setattr(nodes, "run_coding_agent", lambda *a, **k: pytest.fail("no attempt at the limit"))
     monkeypatch.setattr(nodes, "platform_sources", lambda s: pytest.fail("no sources for an attempt that won't run"))
     update = nodes.fix({**state, "decision": {"action": "revise", "note": "keep me"}})
-    assert update["attempts"] == 1 and update["agent_unavailable"] == "claude usage limit: 5h 100%, at the limit"
+    assert "attempts" not in update  # none launched: a resumed run keeps the whole budget
+    assert update["agent_unavailable"] == "claude usage limit: 5h 100%, at the limit"
+    assert update["coder_limit"] == {"cli": "claude", "resets_at": None}
     assert "Agent attempt 1: not started, claude is at its usage limit" in update["history"]
     assert "decision" not in update  # the maintainer's note isn't used up
     monkeypatch.setattr(nodes, "platform_sources", lambda s: {})

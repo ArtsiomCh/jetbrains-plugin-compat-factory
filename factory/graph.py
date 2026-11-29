@@ -1,11 +1,14 @@
 """Wiring: nodes + edges (see README for the diagram).
 
 detect_target -> prepare_worktree -> bump_versions -> verify
+detect_target -> hand_over (a paused draft the factory gives up) | done (nothing to do)
+prepare_worktree -> hand_over (a paused draft someone pushed to, or whose base conflicts)
 verify  -> review | no_changes (clean, nothing committed) | fix (problems, attempts left)
            | escalate (out of attempts) | cleanup_done (also_fix: nothing to fix, or no progress)
+           | pause (CI: the coder at its usage limit) | hand_over (a resumed run ending without a PR)
 fix     -> verify | agent_unavailable (coder at its usage limit, nothing worth a PR)
-review  -> human_gate | fix (reviewer/guard concerns) | open_pr / escalate (auto_gate; escalate also
-           when the reviewer failed)
+review  -> human_gate | fix (reviewer/guard concerns) | open_pr / escalate / pause (auto_gate;
+           escalate when the reviewer failed, pause when it was at its usage limit)
 human_gate (interrupt) -> open_pr | fix (revise + note) | review (retry_review) | done (reject)
 """
 from __future__ import annotations
@@ -49,22 +52,26 @@ def build_graph() -> StateGraph:
     g.add_node("no_changes", nodes.no_changes, retry_policy=NET_RETRY)
     g.add_node("cleanup_done", nodes.cleanup_done)
     g.add_node("agent_unavailable", nodes.agent_unavailable)
+    g.add_node("pause", nodes.pause, retry_policy=NET_RETRY)
+    g.add_node("hand_over", nodes.hand_over, retry_policy=NET_RETRY)
     g.add_node("done", nodes.finish)
 
     g.add_edge(START, "detect_target")
-    g.add_conditional_edges("detect_target", routes.after_detect, ["prepare_worktree", "done"])
-    g.add_edge("prepare_worktree", "bump_versions")
+    g.add_conditional_edges("detect_target", routes.after_detect, ["prepare_worktree", "hand_over", "done"])
+    g.add_conditional_edges("prepare_worktree", routes.after_prepare, ["bump_versions", "hand_over"])
     g.add_edge("bump_versions", "verify")
     g.add_conditional_edges("verify", routes.after_verify,
-                            ["review", "no_changes", "fix", "escalate", "cleanup_done"])
-    g.add_conditional_edges("fix", routes.after_fix, ["verify", "agent_unavailable"])
-    g.add_conditional_edges("review", routes.after_review, ["fix", "human_gate", "open_pr", "escalate"])
+                            ["review", "no_changes", "fix", "escalate", "cleanup_done", "pause", "hand_over"])
+    g.add_conditional_edges("fix", routes.after_fix, ["verify", "agent_unavailable", "hand_over"])
+    g.add_conditional_edges("review", routes.after_review, ["fix", "human_gate", "open_pr", "escalate", "pause"])
     g.add_conditional_edges("human_gate", routes.after_gate, ["open_pr", "fix", "review", "done"])
     g.add_edge("open_pr", END)
     g.add_edge("escalate", END)
     g.add_edge("no_changes", END)
     g.add_edge("cleanup_done", END)
     g.add_edge("agent_unavailable", END)
+    g.add_edge("pause", END)
+    g.add_edge("hand_over", END)
     g.add_edge("done", END)
     return g
 

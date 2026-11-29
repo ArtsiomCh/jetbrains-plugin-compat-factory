@@ -390,6 +390,56 @@ def open_prs(cwd: str | Path | None, repo: str | None = None) -> list[dict]:
                        cwd, repo)
 
 
+_PR_FIELDS = "number,url,state,isDraft,labels,headRefName,headRefOid,baseRefName,body"
+
+
+def labelled_prs(label: str, cwd: str | Path | None, repo: str | None = None) -> list[dict]:
+    """Open PRs with `label`, oldest first."""
+    prs = _gh_pr_list(["--state", "open", "--label", label, "--limit", "100", "--json", _PR_FIELDS], cwd, repo)
+    return sorted(prs, key=lambda p: p["number"])
+
+
+def pr_view(number: int, cwd: str | Path | None, repo: str | None = None) -> dict:
+    out = sh_stdout(["gh", "pr", "view", str(number), "--json", _PR_FIELDS, *(["--repo", repo] if repo else [])],
+                    cwd=cwd, timeout=300)
+    return json.loads(out)
+
+
+def has_label(pr: dict, name: str) -> bool:
+    return any(label.get("name") == name for label in pr.get("labels") or [])
+
+
+def gh_api(path: str, cwd: str | Path, method: str = "GET", payload: dict | None = None) -> str:
+    """REST, not `gh pr edit`, which needs a read:project scope (docs/gotchas.md). The payload goes on
+    stdin: a PR body can exceed the Windows command-line limit. `{owner}/{repo}` in the path is the
+    repository of cwd's git remote."""
+    cmd = ["gh", "api", "-X", method, path] + (["--input", "-"] if payload is not None else [])
+    return sh_stdout(cmd, cwd=cwd, timeout=300, input=json.dumps(payload) if payload is not None else None)
+
+
+def update_pr(number: int, cwd: str | Path, **fields: str) -> None:
+    gh_api(f"repos/{{owner}}/{{repo}}/pulls/{number}", cwd, "PATCH", fields)
+
+
+def comment_pr(number: int, cwd: str | Path, body: str) -> None:
+    gh_api(f"repos/{{owner}}/{{repo}}/issues/{number}/comments", cwd, "POST", {"body": body})
+
+
+def add_label(number: int, cwd: str | Path, name: str, description: str = "") -> None:
+    rc, out, err = run(["gh", "api", "-X", "POST", "repos/{owner}/{repo}/labels", "--input", "-"], cwd=cwd,
+                       timeout=300, input=json.dumps({"name": name, "color": "c5def5", "description": description}))
+    if rc != 0 and "already_exists" not in out + err:  # 422 already_exists: created by an earlier run
+        raise RuntimeError(f"creating label {name} failed ({rc}):\n{tail(out + err)}")
+    gh_api(f"repos/{{owner}}/{{repo}}/issues/{number}/labels", cwd, "POST", {"labels": [name]})
+
+
+def remove_label(number: int, cwd: str | Path, name: str) -> None:
+    rc, out, err = run(["gh", "api", "-X", "DELETE", f"repos/{{owner}}/{{repo}}/issues/{number}/labels/{name}"],
+                       cwd=cwd, timeout=300)
+    if rc != 0 and "Label does not exist" not in out + err:  # 404: removed already (a retry)
+        raise RuntimeError(f"removing label {name} failed ({rc}):\n{tail(out + err)}")
+
+
 def parse_pr_url(text: str) -> str:
     urls = re.findall(r"https://\S+/pull/\d+", text)
     if not urls:
