@@ -101,9 +101,13 @@ def test_blocking_problems_keep_their_route():
 
 
 def test_goal_progress_counts_clean_verifies_only():
-    first = nodes.goal_progress({}, 2)
-    assert first == {"goal_count": 2, "goal_prev": None, "goal_baseline": 2}
-    assert nodes.goal_progress(first, 1) == {"goal_count": 1, "goal_prev": 2, "goal_baseline": 2}
+    first = nodes.goal_progress({}, 2, "a")
+    assert first == {"goal_count": 2, "goal_prev": None, "goal_baseline": 2, "goal_sha": "a", "keep_goal_prev": False}
+    second = nodes.goal_progress(first, 1, "b")
+    assert (second["goal_count"], second["goal_prev"], second["goal_sha"]) == (1, 2, "b")
+    # A resumed run re-verifying "b" (paused before the next attempt): 1 still compares with 2.
+    again = nodes.goal_progress({**second, "keep_goal_prev": True}, 1, "b")
+    assert (again["goal_count"], again["goal_prev"], again["keep_goal_prev"]) == (1, 2, False)
 
 
 # ---------------------------------------------------------------- detect_target
@@ -187,7 +191,7 @@ def agent_removing(*per_attempt: list[str], leftovers=None):
     commit message, also when it changed nothing."""
     attempt = iter(per_attempt)
 
-    def run(worktree, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(), spec=None):
+    def run(worktree, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(), spec=None, timeout=None):
         assert "Must address" in prompt
         remove = next(attempt, [])
         u = Path(worktree, "usages.txt")

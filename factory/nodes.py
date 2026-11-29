@@ -12,15 +12,16 @@ from pathlib import Path
 from langgraph.types import interrupt
 
 from . import pause as pause_mod  # the `pause` node below would shadow the module
-from . import quota, transcripts
-from .agents import (LEFTOVERS_FILE, MAX_DIFF_CHARS, USAGE_LIMIT, PreviousReview, agent_message, agent_spec,
+from . import budget, quota, transcripts
+from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_DIFF_CHARS, MESSAGE_TIMEOUT, USAGE_LIMIT, PreviousReview,
+                     agent_message, agent_spec,
                      asks_for_cleanup, build_fix_prompt, build_wrap_up_prompt, goal_usages,
                      is_usage_limit, new_commit_msg_file, parse_spec, read_leftovers, read_message_file,
                      recover_commit_message, review_diff, review_history, reviewer_spec, run_coding_agent,
                      summarize_agent_output, wrap_up_writes)
 from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
-from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TRANSCRIPTS_ENV, SetupError, add_label,
+from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError, add_label,
                        build_scripts_changed, branch_prs, bump_gradle_properties, branch_of, build_tuple, comment_pr,
                        commit_all, commits_ahead, discard_changes, get_prop, goal_texts, guard_checks, handles_build,
                        has_blocking, has_label, head_sha, ignored, labelled_prs, open_prs, parse_pr_url,
@@ -101,8 +102,10 @@ def _resume_update(pr: dict, base: str, now: float, any_time: bool) -> dict | No
         return None
     return {"status": "running", "resume": resume, "resume_heads": [h for h in (p.head, p.pending_head) if h],
             **target, **pause_mod.restore(p),
-            "history": [f"Resuming paused PR {pr['url']} ({p.role} {p.cli} was at its usage limit until "
-                        f"{quota.utc(p.resets_at)}; {p.attempts} attempt(s) used)"]}
+            "history": [f"Resuming paused PR {pr['url']} ("
+                        + ("the job ran out of time" if p.role == "time" else
+                           f"{p.role} {p.cli} was at its usage limit until {quota.utc(p.resets_at)}")
+                        + f"; {p.attempts} attempt(s) used)"]}
 
 
 def _pick_paused(state) -> dict | None:
@@ -215,15 +218,17 @@ def _prepare_resume(state, repo: Path, wt: Path) -> dict:
     branch, base = state["branch"], f"origin/{_base(state)}"
     sh(["git", "worktree", "add", "-B", branch, str(wt), f"origin/{branch}"], cwd=repo, check=True)
     head = head_sha(wt)
-    update = {"worktree": str(wt), "resume": {**state["resume"], "head": head}, "history": [f"Worktree {wt} at {branch}"]}
+    update = {"worktree": str(wt), "resume": {**state["resume"], "head": head}, "history": [f"Worktree {wt} at {branch}"],
+              # The PR head before any base merge: no attempt ran since its counts (goal_progress).
+              "keep_goal_prev": bool(state.get("goal_sha")) and head == state.get("goal_sha")}
     if head not in (state.get("resume_heads") or []):
         return {**update, "hand_over": f"its head {head[:7]} isn't the factory's last push; someone pushed to it"}
     if sh(["git", "merge-base", "--is-ancestor", base, "HEAD"], cwd=wt)[0] != 0:
         # No hooks: the merge needs none, as in _codex_review's checkout.
         rc, out = sh(["git", "-c", "core.hooksPath=/dev/null", "merge", "--no-edit", "-m",
                       f"Merge {_base(state)} into {branch} before resuming\n\n{_base(state)} moved while the "
-                      "factory's work waited at a usage limit; merged, not rebased, so reviewed commits keep "
-                      "their hashes.", base], cwd=wt)
+                      "factory's work was paused; merged, not rebased, so reviewed commits keep their hashes.",
+                      base], cwd=wt)
         if rc != 0:
             sh(["git", "merge", "--abort"], cwd=wt)
             return {**update, "hand_over": f"merging {_base(state)} into it conflicts:\n{tail(out, 10)}"}
@@ -286,10 +291,18 @@ def verify(state):
     cmd = state.get("verify_cmd") or verify_command(wt)
     if not Path(cmd[0]).is_absolute() and (wt / cmd[0]).exists():  # see verify_command
         cmd = [str(wt / cmd[0]), *cmd[1:]]
+    # The publish, and a quota probe the next phase may run before its own check.
+    timeout = budget.cap(VERIFY_TIMEOUT, budget.PUBLISH + quota.PROBE_TIMEOUT)
+    if timeout < budget.MIN_VERIFY:
+        return _out_of_time(state, "before the verify")
     # Gradle runs build code the agent may have edited: no GitHub or AI credentials.
     started = time.monotonic()
-    rc, out = sh(cmd, cwd=wt, timeout=2 * 3600, env=untrusted_env(target_ide=target_ide(state)))
+    rc, out = sh(cmd, cwd=wt, timeout=timeout, env=untrusted_env(target_ide=target_ide(state)))
     minutes = (time.monotonic() - started) / 60
+    # Cut short by the job's deadline, not the plugin's fault. The marker, not the code alone: a
+    # verify command may exit 124 itself (repo_ops.run).
+    if rc == TIMEOUT_RC and timeout < VERIFY_TIMEOUT and "[timed out after" in out:
+        return _out_of_time(state, f"during the verify ({minutes:.0f} min)")
     # Only for the default command: a custom verify_cmd needn't print Gradle's markers.
     if rc != 0 and not state.get("verify_cmd") and not GRADLE_RAN.search(out):
         raise SetupError(f"Gradle didn't start (exit {rc}). Fix the environment (e.g. JAVA_HOME) "
@@ -325,7 +338,7 @@ def verify(state):
                f"{minutes:.0f} min"]
     if any(p["kind"] == "build" for p in problems):
         history.append(build_failure_excerpt(out))  # the run log is often all a CI run leaves
-    update = {"build_ok": rc == 0, "problems": problems,
+    update = {"build_ok": rc == 0, "problems": problems, "verified_sha": head_sha(wt), "keep_goal_prev": False,
               "has_changes": commits_ahead(wt, f"origin/{_base(state)}") > 0}
     # What the fixes answer, for the reviewer: the first verify, plus the first verifier notices when
     # the build failed before the verifier ran (a cleanup's deprecations only show up then).
@@ -336,16 +349,30 @@ def verify(state):
           and (notices := [p for p in problems if p["kind"] != "build"])):
         update["start_problems"] = start + notices
     if goal_kinds and rc == 0 and not has_blocking(problems):
-        update.update(goal_progress(state, len(goal_texts(problems, goal_kinds))))
+        update.update(goal_progress(state, len(goal_texts(problems, goal_kinds)), update["verified_sha"]))
         history.append(f"Goal usages ({', '.join(sorted(goal_kinds))}): {update['goal_count']}, "
                        f"{update['goal_baseline']} at the start")
     return {**update, "history": history}
 
 
-def goal_progress(state, count: int) -> dict:
-    """Only clean verifies count: a failed build leaves no reports, which would read as zero."""
-    return {"goal_count": count, "goal_prev": state.get("goal_count"),
+def goal_progress(state, count: int, head: str = "") -> dict:
+    """Only clean verifies count: a failed build leaves no reports, which would read as zero.
+    keep_goal_prev: a resumed run re-verifying the commit its counts came from (a pause before the next
+    attempt) compares as that verify did; shifting would read the pending fix as a stall."""
+    prev = state.get("goal_prev") if state.get("keep_goal_prev") else state.get("goal_count")
+    return {"goal_count": count, "goal_prev": prev, "goal_sha": head, "keep_goal_prev": False,
             "goal_baseline": state.get("goal_baseline", count)}
+
+
+VERIFY_TIMEOUT = 2 * 3600
+
+
+def _out_of_time(state, where: str) -> dict:
+    """Not enough of the job left for the next phase: the run parks its work (routes: pause) instead of
+    being killed with it. Checked where each phase starts, after anything slow before it."""
+    left = budget.left() or 0
+    return {"out_of_time": True, "work_to_ship": _work_to_ship(state),
+            "history": [f"Out of job time {where}: {left / 60:.0f} min left"]}
 
 
 def build_failure_excerpt(out: str, max_lines: int = 25) -> str:
@@ -424,6 +451,9 @@ def fix(state):
     msg_file = new_commit_msg_file()
     wt = state["worktree"]
     history, spec = [], None
+    after = MESSAGE_TIMEOUT + budget.VERIFY + budget.REVIEW + budget.PUBLISH  # what an attempt leaves room for
+    if not budget.enough(budget.MIN_ATTEMPT + after):  # before the probe and the download spend more
+        return _out_of_time(state, f"before agent attempt {attempt}")
     if not os.environ.get("FACTORY_AGENT_CMD"):  # a custom coder's quota is its own business
         cli = parse_spec(agent_spec())[0]
         reading = quota.read(agent_spec(), "coder")
@@ -454,15 +484,32 @@ def fix(state):
         # A revise after a failed review: the last review that ran judged an older commit, whose
         # concerns the attempt since has answered. The maintainer's note leads instead.
         state = {**state, "review": {}}
+    # Again after the quota probe and the sources download: what's left now.
+    timeout = budget.cap(AGENT_TIMEOUT, after)
+    if timeout < budget.MIN_ATTEMPT:
+        # Not an attempt: none was launched. The maintainer's note stays for the resumed run.
+        out = _out_of_time(state, f"before agent attempt {attempt}")
+        return {**out, "history": history + out["history"],
+                **{k: v for k, v in sources.items() if k != "history"}}
     start = head_sha(wt)
     agent = run_coding_agent(wt, build_fix_prompt(state, msg_file),
                              read_dirs=list((state.get("platform_sources") or {}).values()),
                              target_ide=target_ide(state), wrap_up=build_wrap_up_prompt(state, msg_file),
-                             wrap_up_writes=wrap_up_writes(state, msg_file), spec=spec)
+                             wrap_up_writes=wrap_up_writes(state, msg_file), spec=spec, timeout=timeout)
     # A coder that commits itself (codex --full-auto, a custom one) goes through the same checks:
     # its commits become staged changes again.
     if head_sha(wt) != start:
         sh(["git", "reset", "-q", "--soft", start], cwd=wt, check=True)
+    if agent.stopped == "timeout" and timeout < AGENT_TIMEOUT:
+        # Cut short by the job's deadline, not the coder's own 70 minutes: time's, not an attempt (as a
+        # verify cut short). Its edits are kept for the maintainer; the resumed run starts it afresh.
+        saved = _save_edits(wt, attempt)
+        discard_changes(wt)
+        transcripts.keep(agent.session, attempt)
+        out = _out_of_time(state, f"during agent attempt {attempt} ({timeout // 60} min)")
+        return {**out, "history": [*history, f"Agent attempt {attempt}: cut at the job's deadline, edits "
+                                              f"discarded{saved}", *out["history"]],
+                **{k: v for k, v in sources.items() if k != "history"}}
     # Before staging, and only when the prompt asked for the file: a plugin could track one.
     reasons = (read_leftovers(Path(wt) / LEFTOVERS_FILE, goal_usages(state))
                if asks_for_cleanup(state) else {})
@@ -603,7 +650,10 @@ def review(state):
     previous = _previous_review(state, base)
     notes, spec = [], None
     # Not when the guards reject the diff: no model is called, and the coder gets their concerns.
-    if llm and not guard_checks(diff):
+    model_call = llm and not guard_checks(diff)
+    if model_call and not budget.enough(budget.REVIEW + budget.PUBLISH):  # before the probe and the download
+        return _out_of_time(state, "before the review")
+    if model_call:
         cli = parse_spec(reviewer_spec())[0]
         reading = quota.read(reviewer_spec(), "reviewer")
         spec, note = quota.choose(reviewer_spec(), os.environ.get("FACTORY_REVIEWER_FALLBACK"), reading)
@@ -611,10 +661,17 @@ def review(state):
         if reading.limited:
             return _review_unavailable(attempt, notes, {}, f"{cli} is at its usage limit: {reading.text}",
                                        {"cli": cli, "resets_at": reading.resets_at})
-    # Guard checks alone need no sources.
-    sources = platform_sources(state) if llm else {}
+    # Guard checks alone need no sources, nor a diff the guards reject.
+    sources = platform_sources(state) if model_call else {}
     notes[:0] = sources.get("history", [])
     state = {**state, **sources}
+
+    def no_time(where: str) -> dict:
+        out = _out_of_time(state, where)
+        return {**out, "history": [*notes, *out["history"]], **{k: v for k, v in sources.items() if k != "history"}}
+
+    if model_call and not budget.enough(budget.REVIEW + budget.PUBLISH):
+        return no_time("before the review")
 
     def call():
         return review_diff(diff, state, commits.strip(), bump_only=bump_only, previous=previous, reviewer=spec)
@@ -626,6 +683,8 @@ def review(state):
             # Caught, not left to LangGraph's retry, whose last failure would crash the run with its commits.
             if isinstance(e, SetupError) or is_usage_limit(str(e)):  # fails the same way again
                 raise
+            if not budget.enough(budget.REVIEW + budget.PUBLISH):
+                return no_time(f"before retrying the review ({_failure_reason(e)})")
             time.sleep(REVIEW_RETRY_WAIT)
             result = call()
     except REVIEWER_FAILURES as e:
@@ -754,7 +813,8 @@ def _push_and_pr(state, title: str, body: str, draft: bool) -> str:
     # --force-with-lease: a branch left by a run that died before opening its PR is factory-owned
     # (detect_target found no PR for it) and is replaced; the lease still refuses if the branch
     # moved since prepare_worktree's fetch.
-    sh(["git", "push", "--force-with-lease", "-u", "origin", state["branch"]], cwd=wt, check=True)
+    # 5 min, not sh's hour: the job's time guard leaves budget.PUBLISH for the push and the PR calls.
+    sh(["git", "push", "--force-with-lease", "-u", "origin", state["branch"]], cwd=wt, check=True, timeout=300)
     existing = [p for p in open_prs(wt) if p["headRefName"] == state["branch"]]
     if existing:
         return existing[0]["url"]
@@ -800,7 +860,7 @@ def _publish_resumed(state, title: str, body: str, block: str | None, ready: boo
         update_pr(number, wt, body=pause_mod.with_block(pr["body"], _progress_block(state, prior, resume["head"], local)))
         # The lease: the PR head this run started from. A merge commit or new commits fast-forward it.
         sh(["git", "push", f"--force-with-lease={state['branch']}:{resume['head']}", "origin",
-            f"HEAD:refs/heads/{state['branch']}"], cwd=wt, check=True)
+            f"HEAD:refs/heads/{state['branch']}"], cwd=wt, check=True, timeout=300)
     update_pr(number, wt, title=title, body=pause_mod.with_block(body, block or _progress_block(state, prior, local)))
     if ready and pr.get("isDraft"):
         rc, out, err = run(["gh", "pr", "ready", str(number)], cwd=wt, timeout=300)
@@ -829,6 +889,9 @@ def _header_notes(state) -> str:
     if state.get("base_merged"):
         notes.append(f"{_base(state)} was merged in before resuming"
                      + ("; usage counts are against the base of the first run." if state.get("also_fix") else "."))
+    if (sha := state.get("verified_sha")) and sha != head_sha(state["worktree"]):
+        notes.append(f"The latest commit isn't verified (the job ran out of time); the findings below are "
+                     f"from {sha[:7]}.")
     return ("\n\n" + " ".join(notes)) if notes else ""
 
 
@@ -860,19 +923,25 @@ def _title(state, prefix: str) -> str:
 
 
 def pause(state):
-    """An AI at its usage limit with work on the branch: the work waits in a labelled draft, and the
-    next nightly run after the reset picks it up (detect_target). A resumed run that hits a limit
-    again updates the same draft."""
+    """An AI at its usage limit, or the job out of time, with work on the branch: the work waits in a
+    labelled draft, and a later nightly run picks it up (detect_target). A resumed run that stops
+    again updates the same draft. A usage limit's reset wins over time's "now": a resume before it
+    would only stop again."""
     reviewer = bool(state.get("review_unavailable") and state.get("reviewer_limit"))
-    limit = state["reviewer_limit"] if reviewer else state["coder_limit"]
-    role, reason = ("reviewer", state["review_unavailable"]) if reviewer else ("coder", state["agent_unavailable"])
-    resets = limit.get("resets_at")
+    limit = state.get("reviewer_limit") if reviewer else state.get("coder_limit")
+    if limit:
+        role, reason = ("reviewer", state["review_unavailable"]) if reviewer else ("coder", state["agent_unavailable"])
+        cli, resets = limit["cli"], limit.get("resets_at")
+        why = f"the {role} ({cli}) is at its usage limit until {quota.utc(resets)}"
+        when = "on the first nightly run after that"
+    else:
+        role, reason, cli, resets = "time", budget.REASON, "", pause_mod.now()
+        why, when = budget.REASON, "on the next nightly run"
     first = state.get("paused_at") or pause_mod.now()
     wt = state["worktree"]
-    block = pause_mod.render(pause_mod.from_state(state, role=role, cli=limit["cli"], reason=reason,
+    block = pause_mod.render(pause_mod.from_state(state, role=role, cli=cli, reason=reason,
                                                   resets_at=resets, paused_at=first, head=head_sha(wt)))
-    header = (f"Paused: the {role} ({limit['cli']}) is at its usage limit until {quota.utc(resets)}. The factory "
-              f"continues {_what(state)} on the first nightly run after that, or on a manual run without inputs, "
+    header = (f"Paused: {why}. The factory continues {_what(state)} {when}, or on a manual run without inputs, "
               f"within {pause_mod.MAX_PAUSE_DAYS} days of the first pause. To take it over, remove the "
               f"{pause_mod.LABEL} label.")
     title, body = _title(state, "[paused] "), _pr_body(state, header + _header_notes(state))
@@ -899,7 +968,8 @@ def hand_over(state):
     resume = state["resume"]
     # Routed here without a reason: a resumed run that would have ended without a PR (routes._ends).
     reason = state.get("hand_over") or (
-        "the coder is still at its usage limit and the branch has nothing new to ship" if state.get("agent_unavailable")
+        f"{budget.REASON} and the branch has nothing to ship" if state.get("out_of_time")
+        else "the coder is still at its usage limit and the branch has nothing new to ship" if state.get("agent_unavailable")
         else "the resumed run found nothing more to do (no changes left against the base, or no cleanup progress)")
     cwd = state.get("worktree") or _repo(state)
     # The label first: a retry after it then doesn't post the comment twice (a 404 on removal is fine).
@@ -939,6 +1009,11 @@ def cleanup_done(state):
         return agent_unavailable(state)
     return {"status": "goal_not_met", "history": [
         f"No {kinds} usage removed after {state.get('attempts', 0)} agent attempt(s); no PR"]}
+
+
+def out_of_time(state):
+    """The job's time ran out with nothing worth a PR: no draft, no tag, so a later run starts over."""
+    return {"status": "out_of_time", "history": [f"Stopped: {budget.REASON}; nothing worth a PR yet, so no PR or tag"]}
 
 
 def agent_unavailable(state):

@@ -4,7 +4,7 @@
 # has a PR from compat/<build>, or a compat PR for the same IDE version is still open.
 # A manual run with also_fix also removes deprecated (etc.) API usages; it ignores those checks
 # and skips only while its own compat-cleanup/<build> PR is open.
-# Work stopped by an AI's usage limit waits in a draft labelled compat-factory-paused; with no new
+# Work stopped by an AI's usage limit or the job's time waits in a draft labelled compat-factory-paused; with no new
 # build to check, a nightly run continues it once the limit has reset, and a manual run without
 # inputs continues it at once.
 name: IDE compatibility factory
@@ -119,8 +119,8 @@ jobs:
     needs: codex-login
     if: ${{ !cancelled() && (needs.codex-login.result == 'success' || needs.codex-login.result == 'skipped') }}
     runs-on: ubuntu-latest
-    # Fix loop: up to 4 verifies (3-12 min), 3 agent attempts (70 min each, wrap-up included) and
-    # their reviews. GitHub's cap.
+    # Fix loop: up to 6 verifies (2-12 min), 5 agent attempts (70 min each at most, wrap-up included)
+    # and their reviews; what doesn't fit is paused (the job clock below). GitHub's cap.
     timeout-minutes: 360
     # All secrets live in this environment, which only the default branch may use, so a workflow
     # run from any other branch (a compat PR's) can't read them. A run waiting in the concurrency
@@ -130,6 +130,12 @@ jobs:
       name: compat-factory
       deployment: false
     steps:
+      # The factory doesn't start a phase it can't finish before timeout-minutes above (a killed job loses
+      # its commits): it parks the work in a paused draft instead (factory/budget.py). 355: a margin for
+      # the runner's start before this step. Keep it 5 under timeout-minutes.
+      - name: Start the job clock
+        run: echo "FACTORY_JOB_DEADLINE=$(( $(date +%s) + 355 * 60 ))" >> "$GITHUB_ENV"
+
       # persist-credentials: false on both checkouts: no token is written into .git/config, where
       # the agent and the build code it edits could read it. Pushes authenticate through
       # `gh auth setup-git` below instead, with the PAT, so they also trigger the PR's CI
@@ -325,7 +331,7 @@ jobs:
           case "$STATUS" in
             pr_opened) MSG="the factory opened this PR for your review." ;;
             escalated) MSG="the factory couldn't finish this one; it needs you." ;;
-            paused) MSG="an AI hit its usage limit, so the work waits here; a nightly run continues it after the reset. Remove the compat-factory-paused label to take it over." ;;
+            paused) MSG="the work waits here (its first line says why); a nightly run continues it. Remove the compat-factory-paused label to take it over." ;;
             handed_over) MSG="the factory won't continue this paused PR (see its last comment); it's yours." ;;
             # Paused again: the first pause already said so.
             still_paused) exit 0 ;;

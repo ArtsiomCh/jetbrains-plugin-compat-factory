@@ -73,7 +73,7 @@ The run log gives each attempt's usage and tool counts. The full sessions (what 
 
 ## Paused PRs
 
-A draft labelled `compat-factory-paused` holds work an AI's usage limit stopped; its first line says which AI and until when (UTC).
+A draft labelled `compat-factory-paused` holds work an AI's usage limit stopped (its first line says which AI and until when, UTC), or work the CI job's 6 hours didn't leave time for.
 - **It continues itself:** the first nightly run after the reset with no new build to check picks it up, merges a moved default branch in, and finishes it (marked ready), escalates it, or pauses it again. To continue it now, run the workflow by hand with no inputs.
 - **To take it over:** remove the label (or close it, or mark it ready). The factory leaves it alone from then on. It also hands it over itself, with a comment and a mention, on a merge conflict, a push it didn't make, or after 7 days.
 - **Don't edit the hidden `compat-factory-state` block** at the end of the body; an unreadable one hands the PR over.

@@ -11,7 +11,8 @@
   python run.py detect --repo . --base master   # CI: is there a build to check? Prints work=true|false
 
 Exit codes: 0 done (including a PR, a draft escalation, a pause or a hand-over), 1 goal_not_met (--also-fix removed
-nothing), agent_unavailable (the coder hit its usage limit with nothing worth a PR) or
+nothing), agent_unavailable or out_of_time (the coder's usage limit or the CI job's time ran out
+with nothing worth a PR) or
 verify_problems (--verify-only found a failed build, blocking problems or no report for the
 target), 2 setup_error.
 """
@@ -32,8 +33,9 @@ from factory.agents import parse_spec
 from factory.graph import build_graph, transient
 from factory.nodes import detect_target
 from factory.repo_ops import CLEANUP_KINDS, SetupError, has_blocking, parse_also_fix
+from factory.routes import DEFAULT_MAX_FIX_ATTEMPTS
 
-FAILED_STATUSES = {"goal_not_met", "verify_problems", "agent_unavailable"}
+FAILED_STATUSES = {"goal_not_met", "verify_problems", "agent_unavailable", "out_of_time"}
 GATE_ACTIONS = ["approve", "revise", "reject", "retry_review"]
 
 
@@ -162,7 +164,7 @@ def main() -> int:
     s = sub.add_parser("start")
     add_target_args(s)
     s.add_argument("--platform-version")
-    s.add_argument("--max-fix-attempts", type=int, default=3)
+    s.add_argument("--max-fix-attempts", type=int, default=DEFAULT_MAX_FIX_ATTEMPTS)
     s.add_argument("--auto-gate", action="store_true")
     s.add_argument("--verify-cmd",
                    help="replaces `gradlew --no-daemon --console=plain buildPlugin test verifyPlugin`; "

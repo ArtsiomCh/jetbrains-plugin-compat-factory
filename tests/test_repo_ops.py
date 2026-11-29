@@ -104,14 +104,15 @@ def test_routes():
     assert routes.after_verify({"build_ok": False, "problems": [], "has_changes": False}) == "fix"
     broken = {"build_ok": False, "problems": [], "attempts": 1}
     assert routes.after_verify(broken) == "fix"
-    assert routes.after_verify({**broken, "attempts": 3}) == "escalate"
+    assert routes.after_verify({**broken, "attempts": 4}) == "fix"  # 5 by default
+    assert routes.after_verify({**broken, "attempts": 5}) == "escalate"
     unverified = {"build_ok": True, "problems": [{"kind": "unverified", "text": "", "source": ""}]}
     assert routes.after_verify(unverified) == "escalate"  # attempts left, but none spent on it
 
     assert routes.after_review({"review": {"verdict": "request_changes"}, "attempts": 1}) == "fix"
-    assert routes.after_review({"review": {"verdict": "request_changes"}, "attempts": 3}) == "human_gate"
+    assert routes.after_review({"review": {"verdict": "request_changes"}, "attempts": 5}) == "human_gate"
     assert routes.after_review({"review": {"verdict": "approve"}, "auto_gate": True}) == "open_pr"
-    assert routes.after_review({"review": {"verdict": "request_changes"}, "attempts": 3,
+    assert routes.after_review({"review": {"verdict": "request_changes"}, "attempts": 5,
                                 "auto_gate": True}) == "escalate"
 
     assert routes.after_gate({"decision": {"action": "approve"}}) == "open_pr"

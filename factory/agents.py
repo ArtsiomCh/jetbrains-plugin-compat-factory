@@ -116,8 +116,8 @@ def raise_if_login_failed(message: str, who: str) -> None:
                          f"CLAUDE_CODE_OAUTH_TOKEN secret; locally run `claude /login`:\n{tail(message, 5)}")
 
 
-# Sized so three attempts, their verifies and reviews usually fit the workflow's 360-minute job; the
-# former 2 hours each couldn't. A wrap-up comes out of the attempt's time; the commit-message
+# An attempt's ceiling; on CI the job's clock cuts it further (budget.cap), so what doesn't fit the
+# 360-minute job waits for the next run. A wrap-up comes out of the attempt's time; the commit-message
 # recovery gets its own few minutes on top.
 AGENT_TIMEOUT = 70 * 60
 WRAP_UP_TIMEOUT = 15 * 60
@@ -215,23 +215,25 @@ def _codex_failure(jsonl: str, err: str) -> str:
 
 
 def run_coding_agent(worktree: str, prompt: str, read_dirs=(), target_ide: str | None = None,
-                     wrap_up: str = "", wrap_up_writes: tuple[str, ...] = (), spec: str | None = None) -> AgentRun:
+                     wrap_up: str = "", wrap_up_writes: tuple[str, ...] = (), spec: str | None = None,
+                     timeout: int = AGENT_TIMEOUT) -> AgentRun:
     """wrap_up: the prompt for one resumed session after the built-in claude hits the turn limit, so
     the attempt's work isn't discarded (ga_helper cleanup, 2026-11-28). A resume counts its own
     turns and cost (2.1.332) and keeps the session id. wrap_up_writes: worktree files the wrap-up is
     asked to write, deleted first, so a message or reasons written before the cap can't stand for
-    what the wrap-up kept or undid. spec: replaces FACTORY_AGENT (agent_command)."""
+    what the wrap-up kept or undid. spec: replaces FACTORY_AGENT (agent_command). timeout: the
+    attempt's, wrap-up included (less than AGENT_TIMEOUT near the job's end, budget.cap)."""
     cmd, stdin = agent_command(prompt, read_dirs, spec)
     builtin = builtin_claude(spec)
     session = str(uuid.uuid4()) if builtin else ""
     env = untrusted_env(keep_ai_login=True, target_ide=target_ide)
     started = time.monotonic()
     rc, out, err = run([*cmd, "--session-id", session] if builtin else cmd, cwd=worktree,
-                       timeout=AGENT_TIMEOUT, input=stdin, env=env)
+                       timeout=timeout, input=stdin, env=env)
     if rc == LAUNCH_FAILED_RC:  # a missing CLI would otherwise burn every fix attempt, then escalate
         raise SetupError(f"The coding agent didn't start: {(out + err).strip()}")
     agent = _agent_run(cmd, rc, out, err, session)
-    left = AGENT_TIMEOUT - (time.monotonic() - started)
+    left = timeout - (time.monotonic() - started)
     if agent.stopped != "turn limit" or not builtin or not wrap_up or left < MIN_WRAP_UP:
         return agent
     for name in wrap_up_writes:

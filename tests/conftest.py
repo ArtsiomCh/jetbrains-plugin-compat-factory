@@ -47,6 +47,7 @@ def no_real_transcripts(monkeypatch, tmp_path_factory):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / "claude"))
     monkeypatch.setenv("CODEX_HOME", str(home / "codex"))
     monkeypatch.delenv("FACTORY_TRANSCRIPTS", raising=False)
+    monkeypatch.delenv("FACTORY_JOB_DEADLINE", raising=False)  # a CI job's clock would limit the tests
 
 
 @pytest.fixture(autouse=True)

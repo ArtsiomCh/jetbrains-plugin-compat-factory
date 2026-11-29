@@ -65,7 +65,7 @@ def test_only_ci_usage_limits_pause():
     coder = {"auto_gate": True, "agent_unavailable": "claude usage limit", "coder_limit": {"cli": "claude"},
              "attempts": 1, "build_ok": False, "problems": [{"kind": "compatibility", "text": "x", "source": "s"}]}
     assert routes.after_verify(coder) == "pause"
-    assert routes.after_verify({**coder, "attempts": 3}) == "escalate"  # no attempts left to resume with
+    assert routes.after_verify({**coder, "attempts": 5}) == "escalate"  # no attempts left to resume with
     assert routes.after_verify({**coder, "auto_gate": False}) == "escalate"
     reviewer = {"auto_gate": True, "review_unavailable": "x", "reviewer_limit": {"cli": "codex"}}
     assert routes.after_review(reviewer) == "pause"
@@ -335,6 +335,24 @@ def test_a_review_of_other_reasons_isnt_kept():
     restored = pause.restore(p)
     assert "reviewed" not in restored and restored["review"]["verdict"] == "request_changes"
     assert restored["goal_count"] == 3 and restored["start_problems"][0]["text"] == "gone"
+
+
+def test_a_resume_on_the_counted_commit_keeps_that_comparison(paused_branch):
+    """A time pause before the next attempt (counts 5 -> 3 at the last clean verify, of the PR head):
+    the resumed verify must compare 3 with 5 again, not read the pending fix as a stall; after a base
+    merge too, since no attempt ran between."""
+    state, checkout, head = paused_branch
+    assert nodes.prepare_worktree({**state, "goal_sha": head})["keep_goal_prev"] is True
+    assert nodes.prepare_worktree({**state, "goal_sha": SHA_C})["keep_goal_prev"] is False  # an attempt since
+
+
+def test_a_time_pause_round_trips():
+    p = block(role="time", cli="", resets_at=NOW)
+    assert pause.parse(body_with(p)).role == "time"
+    with pytest.raises(ValueError):
+        pause.parse(body_with(block(role="time", cli="claude")))
+    with pytest.raises(ValueError):
+        pause.parse(body_with(block(role="coder", cli="")))
 
 
 # ---------------------------------------------------------------- quota

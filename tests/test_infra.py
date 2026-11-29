@@ -165,10 +165,11 @@ def test_timeout_keeps_the_factorys_session_id(monkeypatch):
 
 def test_no_wrap_up_without_time_left(monkeypatch):
     monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(), spec=None: (["claude", "-p"], prompt))
-    monkeypatch.setattr(agents, "AGENT_TIMEOUT", agents.MIN_WRAP_UP - 1)
     calls = []
-    monkeypatch.setattr(agents, "run", lambda cmd, **k: calls.append(cmd) or (1, CAPPED, ""))
-    assert run_coding_agent(".", "fix it", wrap_up="finish up").stopped == "turn limit" and len(calls) == 1
+    monkeypatch.setattr(agents, "run", lambda cmd, **k: calls.append((cmd, k["timeout"])) or (1, CAPPED, ""))
+    # The attempt's timeout, as the job's clock cut it (budget.cap): no room left for a wrap-up.
+    assert run_coding_agent(".", "fix it", wrap_up="finish up", timeout=agents.MIN_WRAP_UP - 1).stopped == "turn limit"
+    assert len(calls) == 1 and calls[0][1] == agents.MIN_WRAP_UP - 1
 
 
 def test_wrap_up_prompt_asks_for_leftovers_only_in_a_cleanup():

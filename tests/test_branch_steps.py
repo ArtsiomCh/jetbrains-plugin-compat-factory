@@ -152,7 +152,7 @@ def test_a_re_review_falls_back_to_a_full_one(branch_worktree, monkeypatch):
 
 
 def _agent(write=None, stopped="", session="", commit=False, wrapped=False):
-    def run(worktree, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(), spec=None):
+    def run(worktree, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(), spec=None, timeout=None):
         msg_file = next(w for w in prompt.split() if w.startswith(".factory-commit-msg-"))
         (Path(worktree) / "src" / "A.kt").write_text("val a = 2\n")
         (Path(worktree) / "src" / "New.kt").write_text("class New\n")

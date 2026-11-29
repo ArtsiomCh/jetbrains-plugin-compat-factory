@@ -26,7 +26,7 @@ class FactoryState(TypedDict):
     target_build: NotRequired[str]     # e.g. "253.28294.334"; detected when absent
     target_version: NotRequired[str]   # e.g. "2025.3"
     platform_version: NotRequired[str] # also compile against this platform (optional)
-    max_fix_attempts: NotRequired[int] # default 3
+    max_fix_attempts: NotRequired[int] # default 5
     auto_gate: NotRequired[bool]       # skip the interrupt; merging the PR is the gate
     verify_cmd: NotRequired[list[str]] # override the Gradle verification command
     also_fix: NotRequired[list[str]]   # manual cleanup run: verifier kinds to remove too (CLEANUP_KINDS)
@@ -63,10 +63,15 @@ class FactoryState(TypedDict):
     hand_over: NotRequired[str]        # why the paused draft goes to the maintainer instead
     paused_at: NotRequired[float]      # the first pause of this work (epoch seconds)
     base_merged: NotRequired[bool]     # the base was merged into the resumed branch
+    out_of_time: NotRequired[bool]     # the CI job's time ran out before a phase (factory/budget.py)
+    verified_sha: NotRequired[str]     # HEAD at the latest verify
+    goal_sha: NotRequired[str]         # HEAD at the latest clean verify (goal_count's)
+    keep_goal_prev: NotRequired[bool]  # a resumed run's first clean verify keeps goal_prev (nodes.goal_progress)
     decision: NotRequired[Decision]
     pr_url: NotRequired[str]
     # running | already_handled | already_compatible | pr_opened | escalated | rejected
-    # | nothing_to_fix | goal_not_met (also_fix runs) | agent_unavailable | paused | still_paused | handed_over
+    # | nothing_to_fix | goal_not_met (also_fix runs) | agent_unavailable | out_of_time | paused | still_paused
+    # | handed_over
     status: NotRequired[str]
 
     # Append-only audit log; every node adds lines, the PR body includes it.

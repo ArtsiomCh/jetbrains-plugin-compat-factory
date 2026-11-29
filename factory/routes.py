@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from .repo_ops import goal_texts, has_blocking
 
-DEFAULT_MAX_FIX_ATTEMPTS = 3
+# 3 ran out on ga_helper's deprecated cleanup with real concerns left (PR 3, 2026-11-29); the job's
+# time guard (budget.py) keeps 5 within its 6 hours by pausing what doesn't fit.
+DEFAULT_MAX_FIX_ATTEMPTS = 5
 
 
 def _within_budget(state) -> bool:
@@ -12,7 +14,20 @@ def _within_budget(state) -> bool:
 
 def _attempts_left(state) -> bool:
     # A coder at its usage limit would fail every attempt the same way: the run ships what it has.
-    return not state.get("agent_unavailable") and _within_budget(state)
+    return not state.get("agent_unavailable") and not state.get("out_of_time") and _within_budget(state)
+
+
+def _time_up(state) -> str | None:
+    """The job's time ran out before a phase (budget.py): park the work for the next run, or end
+    when there is none. Before the other checks: no phase may start."""
+    if not state.get("out_of_time"):
+        return None
+    # Attempts spent on a branch with any commit (even just the bump) pause too: starting over each night
+    # would repeat a build too hard for one job forever, at the maintainer's quota.
+    spent = state.get("attempts", 0) and state.get("has_changes")
+    if state.get("auto_gate") and (state.get("work_to_ship") or spent):
+        return "pause"
+    return _ends(state, "out_of_time")
 
 
 def _can_pause(state) -> bool:
@@ -44,6 +59,8 @@ def after_prepare(state) -> str:
 
 def after_fix(state) -> str:
     """The coder at its usage limit with nothing worth a PR (nodes._work_to_ship): no verify, no draft."""
+    if stop := _time_up(state):
+        return stop
     if state.get("agent_unavailable") and not state.get("work_to_ship"):
         return _ends(state, "agent_unavailable")
     return "verify"
@@ -67,6 +84,8 @@ def _after_clean_cleanup_verify(state) -> str:
 
 
 def after_verify(state) -> str:
+    if stop := _time_up(state):
+        return stop
     problems = state.get("problems", [])
     if state.get("build_ok") and not has_blocking(problems):
         if state.get("also_fix"):
@@ -82,6 +101,8 @@ def after_verify(state) -> str:
 
 
 def after_review(state) -> str:
+    if stop := _time_up(state):
+        return stop
     if state.get("review_unavailable"):
         # Never fix: nothing would check the result. The maintainer can retry_review at the gate.
         if not state.get("auto_gate"):

@@ -229,7 +229,7 @@ def test_fix_hands_the_sources_to_the_agent(tmp_path, monkeypatch):
     seen = {}
     monkeypatch.setattr(nodes, "platform_sources", lambda s: {
         "platform_sources": SOURCES, "sources_resolved": {"target": {}}, "history": ["Platform sources: 263.1, 253.1"]})
-    monkeypatch.setattr(nodes, "run_coding_agent", lambda wt, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(), spec=None: seen.update(
+    monkeypatch.setattr(nodes, "run_coding_agent", lambda wt, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(), spec=None, timeout=None: seen.update(
         prompt=prompt, read_dirs=read_dirs, target_ide=target_ide) or agents.AgentRun(0, ""))
     monkeypatch.setattr(nodes, "stage_all", lambda wt: False)
     monkeypatch.setattr(nodes, "commit_all", lambda wt, msg: False)

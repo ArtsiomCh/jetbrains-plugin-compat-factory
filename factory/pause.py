@@ -30,7 +30,7 @@ class Paused:
     channel: str
     also_fix: list[str]
     attempts: int           # launched, discarded ones included: not all leave a Factory-Attempt commit
-    role: str               # coder | reviewer: the AI at its limit
+    role: str               # coder | reviewer: the AI at its limit; time: the CI job ran out (cli "")
     cli: str
     reason: str
     resets_at: float | None
@@ -38,7 +38,9 @@ class Paused:
     head: str               # the commit the factory pushed
     pending_head: str = ""  # the commit a resumed run is about to push (a crash after the push)
     goal_baseline: int | None = None
-    goal_count: int | None = None  # at the last clean verify: the stall rule holds across the pause
+    goal_count: int | None = None  # at the last clean verify: the stall rule holds across the pause ...
+    goal_prev: int | None = None   # ... and the one before, for a resume on the same commit
+    goal_sha: str = ""             # HEAD at that clean verify (nodes.goal_progress)
     leftover_reasons: dict[str, str] = field(default_factory=dict)
     # The review that ran last, so a resumed run on an unchanged head keeps its verdict.
     review: dict | None = None
@@ -123,8 +125,8 @@ def parse(body: str) -> Paused:
         (p.channel in ("release", "eap"), "channel"),
         (set(_str_list(p.also_fix, "also_fix")) <= set(CLEANUP_KINDS), "also_fix"),
         (type(p.attempts) is int and 0 <= p.attempts <= 20, "attempts"),
-        (p.role in ("coder", "reviewer"), "role"),
-        (p.cli in ("claude", "codex"), "cli"),
+        (p.role in ("coder", "reviewer", "time"), "role"),
+        ((p.cli == "") if p.role == "time" else p.cli in ("claude", "codex"), "cli"),
         (isinstance(p.reason, str), "reason"),
         (p.resets_at is None or isinstance(p.resets_at, (int, float)), "resets_at"),
         (isinstance(p.paused_at, (int, float)), "paused_at"),
@@ -132,6 +134,8 @@ def parse(body: str) -> Paused:
         (p.pending_head == "" or (isinstance(p.pending_head, str) and _SHA.fullmatch(p.pending_head)), "pending_head"),
         (p.goal_baseline is None or (type(p.goal_baseline) is int and p.goal_baseline >= 0), "goal_baseline"),
         (p.goal_count is None or (type(p.goal_count) is int and p.goal_count >= 0), "goal_count"),
+        (p.goal_prev is None or (type(p.goal_prev) is int and p.goal_prev >= 0), "goal_prev"),
+        (p.goal_sha == "" or (isinstance(p.goal_sha, str) and _SHA.fullmatch(p.goal_sha)), "goal_sha"),
         (isinstance(p.review_current, bool), "review_current"),
         (isinstance(p.start_problems, list) and all(
             isinstance(q, dict) and all(isinstance(q.get(k), str) for k in ("kind", "text", "source"))
@@ -167,14 +171,14 @@ def expired(p: Paused, now: float) -> bool:
 
 
 def restore(p: Paused) -> dict:
-    """The graph state a resumed run starts from."""
+    """The graph state a resumed run starts from. The goal counts come back as they were; whether the
+    first verify keeps goal_prev waits for the worktree's head (nodes._prepare_resume, goal_progress)."""
     reasons = p.leftover_reasons
     update = {"attempts": p.attempts, "also_fix": p.also_fix, "channel": p.channel, "paused_at": p.paused_at,
-              "leftover_reasons": reasons, "earlier_concerns": p.earlier_concerns}
-    if p.goal_baseline is not None:
-        update["goal_baseline"] = p.goal_baseline
-    if p.goal_count is not None:
-        update["goal_count"] = p.goal_count  # verify makes it goal_prev
+              "leftover_reasons": reasons, "earlier_concerns": p.earlier_concerns, "goal_sha": p.goal_sha}
+    for key in ("goal_baseline", "goal_count", "goal_prev"):
+        if getattr(p, key) is not None:
+            update[key] = getattr(p, key)
     if p.start_problems:
         update["start_problems"] = p.start_problems
     if p.review and p.reviewed_sha:
@@ -201,6 +205,7 @@ def from_state(state: dict, *, role: str, cli: str, reason: str, resets_at: floa
                   also_fix=list(state.get("also_fix") or []), attempts=state.get("attempts", 0), role=role, cli=cli,
                   reason=reason, resets_at=resets_at, paused_at=paused_at, head=head, pending_head=pending_head,
                   goal_baseline=state.get("goal_baseline"), goal_count=state.get("goal_count"),
+                  goal_prev=state.get("goal_prev"), goal_sha=state.get("goal_sha", ""),
                   leftover_reasons=reasons, review=review, reviewed_sha=sha if review else "",
                   review_current=current, earlier_concerns=state.get("earlier_concerns") or [],
                   start_problems=answered)
