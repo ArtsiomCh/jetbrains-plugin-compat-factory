@@ -4,17 +4,15 @@ A LangGraph "software factory" that keeps a JetBrains plugin compatible with eac
 When a new build ships, it widens `pluginUntilBuild`, builds, runs tests and the Plugin Verifier,
 has a coding agent fix whatever broke, reviews the change independently, and opens a PR that you merge.
 
-**Status (2026-11-27):** live in TerminaLinker's and ga_helper's CI, daily at 22:17 UTC; a day with no new build ends
-after a ~30 s detect step. Claude codes and Codex reviews, on a ChatGPT login of CI's own. A manual
-`also_fix=deprecated` run opened TerminaLinker PR 1, merged only after a human rework (c2aa83e): the
-agent had swapped a deprecated API for the same behaviour under another name. Since then both agents read
-the IntelliJ sources and are judged on the platform's intent; a CI replay of PR 1 with the Codex reviewer
-matched the rework where earlier replays fell short, but escalated (item W). ga_helper's first full
-run fixed its 2023.3 break in one attempt, then strayed into unrequested cleanup and escalated; since runs
-stay on their task, its rerun opened ga_helper PR 2, a 6-line fix approved in 35 minutes (2026-11-27).
-Runs log their token usage, and a new PR mentions the repo owner. Not yet exercised: CI's first login
-refresh. Open items:
-[docs/decisions.md](docs/decisions.md#open-items-2026-11-20).
+**Status (2026-11-30):** live in TerminaLinker's and ga_helper's CI, daily at 22:17 UTC; a day with no new build ends
+after a ~30 s detect step. Claude codes and Codex reviews, on a ChatGPT login of CI's own. Both agents read
+the IntelliJ sources and are judged on the platform's intent. Merged so far: TerminaLinker PR 1 (after a
+human rework, c2aa83e) and ga_helper PR 2, a 6-line compatibility fix. ga_helper PR 3, a deprecated-API
+cleanup, escalated after 5 attempts as the reviews kept raising new concerns, and waits for the maintainer.
+Work stopped by a usage limit or the job's clock waits in a labelled draft that a nightly run resumes;
+near a limit (the reviewer also ahead of the weekly pace) the factory switches to cheaper models. Not yet
+exercised on CI: the 2026-11-30 quota changes (stall rule, notes between attempts, Sol re-reviews) and
+CI's first login refresh. Open items: [docs/decisions.md](docs/decisions.md#open-items-2026-11-20).
 
 ```mermaid
 flowchart LR
@@ -32,6 +30,7 @@ flowchart LR
     V -->|CI: coder at its usage limit| Z([pause<br/>labelled draft; a nightly run resumes it])
     R -->|concerns, attempts left| F
     R -->|CI: reviewer failed| E
+    R -->|CI: concerns and no attempts left, or the review stalled| E
     R -->|CI: reviewer at its usage limit| Z
     R --> H{{human_gate<br/>interrupt; CI skips it}}
     H -->|approve| P[open_pr]
