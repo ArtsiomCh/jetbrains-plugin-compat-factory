@@ -22,7 +22,9 @@ CODEX_RESULT = {"ordinaryUsageAllowed": True, "rateLimits": {
 
 def test_claude_probe_reads_both_windows():
     out = "\n".join(['{"type":"system"}', json.dumps(CLAUDE_EVENT), "not json", '{"type":"result"}'])
-    assert quota.parse_claude_probe(out) == Quota(23.0, False, "5h 7%, 7d 23%")
+    reading = quota.parse_claude_probe(out)
+    assert (reading.used, reading.limited, reading.text) == (23.0, False, "5h 7%, 7d 23%")
+    assert [(name, w.used, w.resets_at, w.minutes) for name, w in reading.long] == [("7d", 23.0, 1796058000, 10080)]
     rejected = json.loads(json.dumps(CLAUDE_EVENT))
     rejected["rate_limit_info"]["unifiedWindows"]["five_hour"].update(utilization=1.0, status="rejected")
     assert quota.parse_claude_probe(json.dumps(rejected)).limited
@@ -37,7 +39,9 @@ def test_a_failing_probe_is_unknown(monkeypatch):
 
 
 def test_codex_limits_read_both_windows():
-    assert quota.parse_codex_limits(CODEX_RESULT) == Quota(47.0, False, "5h 15%, 7d 47%")
+    reading = quota.parse_codex_limits(CODEX_RESULT)
+    assert (reading.used, reading.limited, reading.text) == (47.0, False, "5h 15%, 7d 47%")
+    assert [(name, w.used, w.resets_at, w.minutes) for name, w in reading.long] == [("7d", 47.0, 1796322095, 10080)]
     reached = {**CODEX_RESULT, "rateLimits": {**CODEX_RESULT["rateLimits"], "rateLimitReachedType": "primary"}}
     assert quota.parse_codex_limits(reached).limited
     assert quota.parse_codex_limits({**CODEX_RESULT, "ordinaryUsageAllowed": False}).limited
@@ -59,6 +63,39 @@ def test_choose_switches_at_the_threshold(monkeypatch, reading, fallback, thresh
     assert spec == expected and (expected in note)
 
 
+WEEK = 7 * 24 * 60
+
+
+def _weekly(used: float, elapsed_pct: float, now: float = 1_800_000_000) -> Quota:
+    resets = now + (1 - elapsed_pct / 100) * WEEK * 60
+    return Quota(used, False, f"7d {used}%", long=(("7d", quota._Window(used, resets, False, WEEK)),))
+
+
+@pytest.mark.parametrize("used, elapsed, slack, expected", [
+    (64, 53, None, "codex:sol"),    # 11 points ahead of an even spend
+    (63, 53, None, "codex:astra"),  # within the default 10
+    (40, 20, "25", "codex:astra"),
+    (20, 5, None, "codex:sol"),     # early in the week too
+])
+def test_choose_switches_ahead_of_pace(monkeypatch, used, elapsed, slack, expected):
+    if slack:
+        monkeypatch.setenv("FACTORY_QUOTA_PACE_SLACK", slack)
+    spec, note = quota.choose("codex:astra", "codex:sol", _weekly(used, elapsed), paced=True, now=1_800_000_000)
+    assert spec == expected
+    assert ("ahead of pace" in note) == (expected == "codex:sol")
+    # The coder isn't paced (quota.choose).
+    assert quota.choose("codex:astra", "codex:sol", _weekly(used, elapsed), now=1_800_000_000)[0] == "codex:astra"
+
+
+def test_pace_needs_a_reset_time_and_a_long_window():
+    no_reset = Quota(60, False, "7d 60%", long=(("7d", quota._Window(60, None, False, WEEK)),))
+    assert quota.ahead_of_pace(no_reset) == ""
+    # A 5-hour window isn't paced: it refills before the next nightly run.
+    out = json.dumps({**CLAUDE_EVENT, "rate_limit_info": {"unifiedWindows": {
+        "five_hour": {"utilization": 0.6, "resetsAt": 1_800_000_000 + 4 * 3600, "status": "allowed"}}}})
+    assert quota.parse_claude_probe(out).long == ()
+
+
 FAKE_APP_SERVER = """
 import json, sys
 for line in sys.stdin:
@@ -74,7 +111,7 @@ for line in sys.stdin:
 def test_codex_quota_asks_the_app_server(tmp_path):
     server = tmp_path / "server.py"
     server.write_text(FAKE_APP_SERVER.replace("RESULT", repr(CODEX_RESULT)))
-    assert real_codex_quota((sys.executable, str(server))) == Quota(47.0, False, "5h 15%, 7d 47%")
+    assert real_codex_quota((sys.executable, str(server))) == quota.parse_codex_limits(CODEX_RESULT)
     exits = tmp_path / "exits.py"
     exits.write_text("import sys; sys.exit(3)")
     assert real_codex_quota((sys.executable, str(exits))) == Quota()  # no answer: unknown

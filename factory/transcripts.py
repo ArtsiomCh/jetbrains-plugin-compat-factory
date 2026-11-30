@@ -1,6 +1,6 @@
-"""The coder's Claude session transcripts: copied for the workflow's artifact, and summarised in the run
-log. The factory starts each coder session with its own --session-id, so it finds the files even after
-a timeout. Best effort throughout: a missing or odd transcript never fails an attempt."""
+"""The coder's Claude session transcripts and the Codex reviewer's event streams: copied for the
+workflow's artifact, and summarised in the run log. The factory starts each coder session with its own
+--session-id, so it finds the files even after a timeout. Best effort throughout: a missing or odd transcript never fails an attempt."""
 from __future__ import annotations
 
 import json
@@ -117,6 +117,56 @@ def keep_patch(attempt: int, patch: str) -> bool:
         return True
     except OSError:
         return False
+
+
+MAX_EVENTS_BYTES = 20_000_000
+REVIEW_EVENTS = "codex-events.jsonl"
+
+
+def _command_summary(events: str) -> str:
+    """'<n> commands, <chars> chars of output' from `codex exec --json` (0.166: item.completed events
+    whose item is a command_execution with its aggregated_output)."""
+    n = chars = 0
+    for line in events.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        item = event.get("item") if isinstance(event, dict) and event.get("type") == "item.completed" else None
+        if isinstance(item, dict) and item.get("type") == "command_execution":
+            n += 1
+            chars += len(str(item.get("aggregated_output") or ""))
+    return f"{n} command{'s' if n != 1 else ''}, {chars:,} chars of output" if n else ""
+
+
+def keep_review(attempt: int, events: str) -> str:
+    """The Codex reviewer's event stream (it runs --ephemeral: nothing else is left of it), secrets
+    redacted, as $FACTORY_TRANSCRIPTS/review-<attempt>[-<n>]/codex-events.jsonl: what it read, to tune
+    its prompt. Returns the command summary for the log. Best effort, like keep."""
+    try:
+        summary = _command_summary(events)
+        out = os.environ.get(TRANSCRIPTS_ENV)
+        if not out or not events.strip() or len(events.encode("utf-8", "replace")) > MAX_EVENTS_BYTES:
+            return summary
+        # Whole records only, as _copy_redacted: a timed-out run's last line can end inside a secret.
+        lines = []
+        for line in events.splitlines():
+            try:
+                json.loads(line)
+            except ValueError:
+                continue
+            lines.append(line)
+        events = "".join(f"{line}\n" for line in lines)
+        for s in secret_values():
+            events = events.replace(s, REDACTED)
+        n = 1
+        while (dest := Path(out) / (f"review-{attempt}" + (f"-{n}" if n > 1 else "")) / REVIEW_EVENTS).exists():
+            n += 1  # a retried or repeated review of the same attempt
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(events, encoding="utf-8", newline="")
+        return summary
+    except (OSError, ValueError, TypeError, AttributeError):
+        return ""
 
 
 def keep(session: str, attempt: int) -> str:

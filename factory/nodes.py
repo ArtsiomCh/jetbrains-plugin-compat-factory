@@ -12,12 +12,13 @@ from pathlib import Path
 from langgraph.types import interrupt
 
 from . import pause as pause_mod  # the `pause` node below would shadow the module
-from . import budget, quota, transcripts
-from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_DIFF_CHARS, MESSAGE_TIMEOUT, USAGE_LIMIT, PreviousReview,
-                     agent_message, agent_spec,
+from . import budget, quota, routes, transcripts
+from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_DIFF_CHARS, MAX_NOTES_BYTES, MESSAGE_TIMEOUT, USAGE_LIMIT,
+                     PreviousReview, agent_message, agent_spec,
                      asks_for_cleanup, build_fix_prompt, build_wrap_up_prompt, goal_usages,
-                     is_usage_limit, new_commit_msg_file, parse_spec, read_leftovers, read_message_file,
-                     recover_commit_message, review_diff, review_history, reviewer_spec, run_coding_agent,
+                     is_usage_limit, new_commit_msg_file, new_notes_file, parse_spec, read_leftovers, read_message_file,
+                     recover_commit_message, rereviewer_spec, review_diff, review_history, reviewer_spec,
+                     run_coding_agent,
                      summarize_agent_output, wrap_up_writes)
 from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
@@ -480,6 +481,9 @@ def fix(state):
               "history": history, "agent_unavailable": "", "review_unavailable": "",
               "coder_limit": None, "reviewer_limit": None}
     update.update({k: v for k, v in sources.items() if k != "history"})
+    if (state.get("decision") or {}).get("action") == "revise":
+        # The maintainer chose another round: the stall rule counts from here.
+        update["concern_counts"] = []
     if state.get("review_unavailable"):
         # A revise after a failed review: the last review that ran judged an older commit, whose
         # concerns the attempt since has answered. The maintainer's note leads instead.
@@ -492,14 +496,17 @@ def fix(state):
         return {**out, "history": history + out["history"],
                 **{k: v for k, v in sources.items() if k != "history"}}
     start = head_sha(wt)
-    agent = run_coding_agent(wt, build_fix_prompt(state, msg_file),
+    notes_file = new_notes_file()
+    agent = run_coding_agent(wt, build_fix_prompt(state, msg_file, notes_file),
                              read_dirs=list((state.get("platform_sources") or {}).values()),
-                             target_ide=target_ide(state), wrap_up=build_wrap_up_prompt(state, msg_file),
+                             target_ide=target_ide(state), wrap_up=build_wrap_up_prompt(state, msg_file, notes_file),
                              wrap_up_writes=wrap_up_writes(state, msg_file), spec=spec, timeout=timeout)
     # A coder that commits itself (codex --full-auto, a custom one) goes through the same checks:
     # its commits become staged changes again.
     if head_sha(wt) != start:
         sh(["git", "reset", "-q", "--soft", start], cwd=wt, check=True)
+    # First: every path below stages or saves the worktree, and the notes must reach neither.
+    notes = read_message_file(Path(wt) / notes_file, MAX_NOTES_BYTES).strip()
     if agent.stopped == "timeout" and timeout < AGENT_TIMEOUT:
         # Cut short by the job's deadline, not the coder's own 70 minutes: time's, not an attempt (as a
         # verify cut short). Its edits are kept for the maintainer; the resumed run starts it afresh.
@@ -509,6 +516,7 @@ def fix(state):
         out = _out_of_time(state, f"during agent attempt {attempt} ({timeout // 60} min)")
         return {**out, "history": [*history, f"Agent attempt {attempt}: cut at the job's deadline, edits "
                                               f"discarded{saved}", *out["history"]],
+                **_notes_update(attempt, notes, discarded=True),
                 **{k: v for k, v in sources.items() if k != "history"}}
     # Before staging, and only when the prompt asked for the file: a plugin could track one.
     reasons = (read_leftovers(Path(wt) / LEFTOVERS_FILE, goal_usages(state))
@@ -517,6 +525,7 @@ def fix(state):
     trailer = f"Factory-Attempt: {attempt}"
     wrapped = " after a turn-limit wrap-up" if agent.wrapped_up else ""
     limited = agent.stopped == USAGE_LIMIT
+    discarded = True
     if agent.stopped:
         # ga_helper nightly (2026-11-27): a capped attempt's half-done edits were committed.
         saved = _save_edits(wt, attempt)
@@ -524,7 +533,7 @@ def fix(state):
         why = f"turn limit, then the wrap-up: {agent.stopped}" if agent.wrapped_up else agent.stopped
         outcome, reasons = f"unfinished ({why}), edits discarded{saved}", {}
     elif not stage_all(wt):
-        outcome = f"no changes{wrapped}"
+        outcome, discarded = f"no changes{wrapped}", False
     else:
         message, recovered = agent_message(text, trailer), ""
         if message is None and agent.session:
@@ -538,7 +547,7 @@ def fix(state):
             outcome, reasons = f"no commit message saying what and why{wrapped}, edits discarded{saved}", {}
         else:
             commit_all(wt, message)
-            outcome = f"committed{wrapped}{recovered}: {message.splitlines()[0]}"
+            outcome, discarded = f"committed{wrapped}{recovered}: {message.splitlines()[0]}", False
     # After the wrap-up and the message recovery, which add to the same session.
     tools = transcripts.keep(agent.session, attempt)
     # Usage below the first line: the PR body's factory log takes only first lines.
@@ -555,7 +564,18 @@ def fix(state):
                       coder_limit={"cli": cli, "resets_at": quota.read(spec or agent_spec()).resets_at})
     if reasons:
         update["leftover_reasons"] = {**state.get("leftover_reasons", {}), **reasons}
+    update.update(_notes_update(attempt, notes, discarded))
     return update
+
+
+def _notes_update(attempt: int, notes: str, discarded: bool) -> dict:
+    """The attempt's notes replace the earlier ones (it was given those to build on); none written, the
+    earlier ones stay. Kept in the run's state only, not in a paused PR's state block: the PR body is
+    as readable as the repository."""
+    if not notes:
+        return {}
+    edits = ", whose edits were discarded" if discarded else ""
+    return {"coder_notes": f"From attempt {attempt}{edits}:\n{notes}"}
 
 
 def _save_edits(wt: str, attempt: int) -> str:
@@ -651,14 +671,14 @@ def review(state):
     notes, spec = [], None
     # Not when the guards reject the diff: no model is called, and the coder gets their concerns.
     model_call = llm and not guard_checks(diff)
+    # A focused re-review may run on a cheaper model; its approval is confirmed by the main one below.
+    wanted = (previous and rereviewer_spec()) or reviewer_spec()
     if model_call and not budget.enough(budget.REVIEW + budget.PUBLISH):  # before the probe and the download
         return _out_of_time(state, "before the review")
     if model_call:
-        cli = parse_spec(reviewer_spec())[0]
-        reading = quota.read(reviewer_spec(), "reviewer")
-        spec, note = quota.choose(reviewer_spec(), os.environ.get("FACTORY_REVIEWER_FALLBACK"), reading)
-        notes.append(f"{cli.capitalize()} quota before the review: {reading.text}; reviewer {note}")
+        spec, reading = _pick_reviewer(wanted, notes, "the review")
         if reading.limited:
+            cli = parse_spec(wanted)[0]
             return _review_unavailable(attempt, notes, {}, f"{cli} is at its usage limit: {reading.text}",
                                        {"cli": cli, "resets_at": reading.resets_at})
     # Guard checks alone need no sources, nor a diff the guards reject.
@@ -673,12 +693,12 @@ def review(state):
     if model_call and not budget.enough(budget.REVIEW + budget.PUBLISH):
         return no_time("before the review")
 
-    def call():
-        return review_diff(diff, state, commits.strip(), bump_only=bump_only, previous=previous, reviewer=spec)
+    def call(who: str | None, prev: PreviousReview | None = previous):
+        return review_diff(diff, state, commits.strip(), bump_only=bump_only, previous=prev, reviewer=who)
 
     try:
         try:
-            result = call()
+            result = call(spec)
         except REVIEWER_FAILURES as e:
             # Caught, not left to LangGraph's retry, whose last failure would crash the run with its commits.
             if isinstance(e, SetupError) or is_usage_limit(str(e)):  # fails the same way again
@@ -686,21 +706,76 @@ def review(state):
             if not budget.enough(budget.REVIEW + budget.PUBLISH):
                 return no_time(f"before retrying the review ({_failure_reason(e)})")
             time.sleep(REVIEW_RETRY_WAIT)
-            result = call()
+            result = call(spec)
     except REVIEWER_FAILURES as e:
         limit = None
         if is_usage_limit(str(e)):  # only a usage limit pauses; a login or a bad verdict needs a human
-            cli = parse_spec(spec or reviewer_spec())[0]
-            limit = {"cli": cli, "resets_at": quota.read(spec or reviewer_spec()).resets_at}
+            cli = parse_spec(spec or wanted)[0]
+            limit = {"cli": cli, "resets_at": quota.read(spec or wanted).resets_at}
         return _review_unavailable(attempt, notes, sources, f"the reviewer failed: {_failure_reason(e)}", limit)
+    if spec:
+        result["reviewer"] = spec
+    full = previous is None
+    if spec and wanted != reviewer_spec() and result["verdict"] == "approve" and result.get("model_reviewed"):
+        # Focused only on what changed since the main model's own rejection: changes since a cheaper
+        # model's rejection leave out the rounds that only it saw.
+        main_saw_rest = (state.get("review") or {}).get("reviewer") == reviewer_spec()
+        result, full = _confirm_approval(result, lambda who: call(who, previous if main_saw_rest else None),
+                                         attempt, notes, full_review=not main_saw_rest)
+    counts = state.get("concern_counts") or []
+    if result["verdict"] == "approve":
+        counts = []
+    elif result.get("model_reviewed") and result["concerns"]:  # guard-only rejections aren't the reviewer's
+        # A full review starts a new series: it raises more than a focused one, which isn't a stall
+        # (a base merged in on resume, a re-review too large to focus).
+        counts = [*([] if full else counts), len(result["concerns"])]
     update = {"review": result, "reviewed": key, "reviewed_sha": head, "review_unavailable": "",
-              "reviewer_limit": None,
+              "reviewer_limit": None, "concern_counts": counts,
               # What the re-reviews since the last full review have asked for, so a later one checks
               # the fixes weren't undone.
-              "earlier_concerns": [*previous.earlier, *previous.concerns] if previous else [],
+              "earlier_concerns": [*previous.earlier, *previous.concerns] if previous and not full else [],
               "history": [*notes, review_history(result, attempt)]}
     update.update({k: v for k, v in sources.items() if k != "history"})
     return update
+
+
+def _pick_reviewer(wanted: str, notes: list[str], what: str) -> tuple[str, quota.Quota]:
+    """The spec to review with after the quota probe, which is logged in `notes`. Paced: a reviewer
+    falls back once the weekly window runs ahead of an even spend, not only at the threshold."""
+    reading = quota.read(wanted, "reviewer")
+    spec, note = quota.choose(wanted, os.environ.get("FACTORY_REVIEWER_FALLBACK"), reading, paced=True)
+    notes.append(f"{parse_spec(wanted)[0].capitalize()} quota before {what}: {reading.text}; reviewer {note}")
+    return spec, reading
+
+
+def _confirm_approval(cheap: dict, call, attempt: int, notes: list[str], full_review: bool) -> tuple[dict, bool]:
+    """FACTORY_REREVIEWER approved a focused re-review: FACTORY_REVIEWER reviews again (`call`, the
+    whole branch when full_review), so every approval comes from the main model while the rounds that
+    request changes cost less. When it can't run (its quota, the job's time, failing twice), the
+    cheaper approval stands, logged. Returns the verdict and whether it came from a full review."""
+    main = reviewer_spec()
+    notes.append(review_history(cheap, attempt))
+    spec, reading = _pick_reviewer(main, notes, "confirming the approval")
+    why = ("its quota is at the limit" if reading.limited
+           else f"the quota fallback is {spec}" if spec == cheap.get("reviewer") else "")
+    for retry in (False, True):
+        if why:
+            break
+        if not budget.enough(budget.REVIEW + budget.PUBLISH):
+            why = "the job is short of time"
+            break
+        try:
+            confirmed = call(spec)
+            confirmed["reviewer"] = spec
+            return confirmed, full_review
+        except REVIEWER_FAILURES as e:
+            why = f"it failed: {_failure_reason(e)}"
+            if retry or isinstance(e, SetupError) or is_usage_limit(str(e)):  # as review's own retry
+                break
+            why = ""
+            time.sleep(REVIEW_RETRY_WAIT)
+    notes.append(f"The approval stands unconfirmed by {main}: {why}")
+    return cheap, False
 
 
 # A failed CLI call, a missing verdict file, an invalid verdict (pydantic's ValidationError is a
@@ -747,6 +822,7 @@ def human_gate(state):
         "diffstat": stat,
         "review": state.get("review"),
         "review_unavailable": state.get("review_unavailable") or None,
+        "review_stalled": _stall_note(state) or None,
         "non_blocking": sorted({p["kind"] for p in state.get("problems", [])}),
         "resume_with": {"action": "approve | revise | reject | retry_review", "note": "optional, used by revise"},
     })
@@ -765,7 +841,8 @@ def _pr_body(state, header: str) -> str:
                           f"{review.get('summary', '')}"]
             lines += [f"- {c}" for c in review.get("concerns", [])]
     else:
-        lines = [header, "", f"**Review:** {review.get('verdict', 'n/a')} - {review.get('summary', '')}"]
+        by = f" ({review['reviewer']})" if review.get("reviewer") else ""
+        lines = [header, "", f"**Review{by}:** {review.get('verdict', 'n/a')} - {review.get('summary', '')}"]
         lines += [f"- {c}" for c in review.get("concerns", [])]
     if (kinds := state.get("also_fix")) and "goal_baseline" in state:
         baseline, problems = state["goal_baseline"], state.get("problems", [])
@@ -979,6 +1056,16 @@ def hand_over(state):
             "history": [f"Handed over {resume['url']}: {reason}"]}
 
 
+def _stall_note(state) -> str:
+    """Why a run with attempts left stopped asking the coder (routes.stalled)."""
+    review = state.get("review") or {}
+    counts = routes.stalled(state)
+    if not counts or review.get("verdict") != "request_changes" or not routes.attempts_left(state):
+        return ""
+    return (f"the review didn't converge (the last reviews raised {counts} concerns, never fewer than the "
+            "round before), so the remaining attempts were left unused")
+
+
 def escalate(state):
     v = state["target_version"]
     unverified = [p for p in state.get("problems", []) if p["kind"] == "unverified"]
@@ -991,6 +1078,8 @@ def escalate(state):
         header = (f"The coder stopped on {what} ({state['agent_unavailable']}). This is the work from before it "
                   "stopped. If the stopped attempt had edits and the run keeps a coder-transcripts artifact, "
                   "they are there as attempt-N/edits.patch (the factory log says).")
+    elif stall := _stall_note(state):
+        header = f"The factory stopped {what} after {state.get('attempts', 0)} agent attempts: {stall}."
     else:
         header = f"The factory could not finish {what} after {state.get('attempts', 0)} agent attempts."
     title, body = _title(state, "[needs human] "), _pr_body(state, header + _header_notes(state))

@@ -8,11 +8,27 @@ from .repo_ops import goal_texts, has_blocking
 DEFAULT_MAX_FIX_ATTEMPTS = 5
 
 
+STALL_REVIEWS = 3
+
+
+def stalled(state) -> str:
+    """The reviews stopped converging: the last two re-reviews raised no fewer concerns than the review
+    before each. ga_helper PR 3 (2026-11-28..30) raised 3, 3, 3, 4 as the coder rewrote the same
+    searcher each round, mostly new concerns each time, and used all 5 attempts and as many Astra reviews.
+    Counts, not concern identity: a reviewer rewords what it repeats. Returns the counts for the
+    maintainer ("3, 3, 3"), "" while the reviews converge."""
+    counts = state.get("concern_counts") or []
+    last = counts[-STALL_REVIEWS:]
+    if len(last) == STALL_REVIEWS and all(b >= a for a, b in zip(last, last[1:])):
+        return ", ".join(map(str, last))
+    return ""
+
+
 def _within_budget(state) -> bool:
     return state.get("attempts", 0) < state.get("max_fix_attempts", DEFAULT_MAX_FIX_ATTEMPTS)
 
 
-def _attempts_left(state) -> bool:
+def attempts_left(state) -> bool:
     # A coder at its usage limit would fail every attempt the same way: the run ships what it has.
     return not state.get("agent_unavailable") and not state.get("out_of_time") and _within_budget(state)
 
@@ -76,7 +92,7 @@ def _after_clean_cleanup_verify(state) -> str:
     reasons = state.get("leftover_reasons") or {}
     left = goal_texts(state.get("problems", []), state.get("also_fix", []))
     explained = bool(left) and all(reasons.get(t) for t in left)
-    if count and not explained and _attempts_left(state) and (prev is None or count < prev):
+    if count and not explained and attempts_left(state) and (prev is None or count < prev):
         return "fix"
     if count < baseline:
         return "review"
@@ -95,7 +111,7 @@ def after_verify(state) -> str:
     # change, so don't spend fix attempts on it.
     if any(p["kind"] == "unverified" for p in problems):
         return "escalate"
-    if _attempts_left(state):
+    if attempts_left(state):
         return "fix"
     return "pause" if _can_pause(state) else "escalate"
 
@@ -109,7 +125,8 @@ def after_review(state) -> str:
             return "human_gate"
         return "pause" if _can_pause(state) else "escalate"
     review = state.get("review") or {}
-    if review.get("verdict") == "request_changes" and _attempts_left(state):
+    # A stalled loop goes to the maintainer like spent attempts: more rounds only buy new concerns.
+    if review.get("verdict") == "request_changes" and attempts_left(state) and not stalled(state):
         return "fix"
     if state.get("auto_gate"):
         # No interactive gate: merging the PR is the maintainer's gate.

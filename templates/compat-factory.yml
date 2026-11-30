@@ -280,15 +280,20 @@ jobs:
           FACTORY_AGENT: claude:opus:high
           # Another vendor than the coder.
           FACTORY_REVIEWER: codex:gpt-6.2-astra:high
+          # A re-review of what changed since a rejection; an approval from it is confirmed by
+          # FACTORY_REVIEWER (factory/nodes.py, review).
+          FACTORY_REREVIEWER: codex:gpt-6.2-sol:high
           # Used instead once a subscription window is at FACTORY_QUOTA_THRESHOLD percent (default
-          # 75), read before each attempt and review (factory/quota.py).
+          # 75), read before each attempt and review (factory/quota.py); the reviewer's also once the
+          # weekly window runs FACTORY_QUOTA_PACE_SLACK points (default 10) ahead of an even spend.
           FACTORY_AGENT_FALLBACK: claude:sonnet:high
           FACTORY_REVIEWER_FALLBACK: codex:gpt-6.2-sol:high
           VERIFY_ONLY: ${{ inputs.verify_only && '--verify-only' || '' }}
           # The build detect found: a release shipped during the setup mustn't replace it unchecked.
           DETECTED_BUILD: ${{ steps.detect.outputs.target_build }}
           DETECTED_VERSION: ${{ steps.detect.outputs.target_version }}
-          # The coder's session transcripts, known secret values redacted (factory/transcripts.py).
+          # The coder's session transcripts and the reviewer's event streams, known secret values
+          # redacted (factory/transcripts.py).
           FACTORY_TRANSCRIPTS: ${{ runner.temp }}/coder-transcripts
           # The paused draft detect chose, with the head it saw there.
           PAUSED_PR: ${{ steps.detect.outputs.paused_pr }}

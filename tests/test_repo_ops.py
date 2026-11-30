@@ -115,6 +115,13 @@ def test_routes():
     assert routes.after_review({"review": {"verdict": "request_changes"}, "attempts": 5,
                                 "auto_gate": True}) == "escalate"
 
+    rejected = {"review": {"verdict": "request_changes"}, "attempts": 3, "auto_gate": True}
+    for counts, route in [([3, 3, 3], "escalate"), ([3, 4, 5], "escalate"), ([3, 3, 2], "fix"),
+                          ([5, 3, 3], "fix"), ([3, 3], "fix"), ([9, 3, 3, 3], "escalate")]:
+        assert routes.after_review({**rejected, "concern_counts": counts}) == route, counts
+    assert routes.after_review({**rejected, "concern_counts": [3, 3, 3], "auto_gate": False}) == "human_gate"
+    assert routes.stalled({"concern_counts": [2, 2, 3]}) == "2, 2, 3"
+
     assert routes.after_gate({"decision": {"action": "approve"}}) == "open_pr"
     assert routes.after_gate({"decision": {"action": "revise", "note": "x"}}) == "fix"
     assert routes.after_gate({"decision": {}}) == "done"

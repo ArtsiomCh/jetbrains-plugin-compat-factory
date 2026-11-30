@@ -52,6 +52,7 @@ class Paused:
     # What the fixes answer (verify's first problems), for the resumed reviewer: the resumed run's
     # first verify comes after the fixes.
     start_problems: list[dict] = field(default_factory=list)
+    concern_counts: list[int] = field(default_factory=list)  # the stall rule holds across the pause
 
 
 def _cut(items: list, n: int) -> list[str]:
@@ -147,6 +148,8 @@ def parse(body: str) -> Paused:
                               and _str_list(p.review.get("concerns", []), "concerns") is not None), "review"),
         (p.reviewed_sha == "" or (isinstance(p.reviewed_sha, str) and _SHA.fullmatch(p.reviewed_sha)), "reviewed_sha"),
         (_str_list(p.earlier_concerns, "earlier_concerns") is not None, "earlier_concerns"),
+        (isinstance(p.concern_counts, list) and len(p.concern_counts) <= 20
+         and all(type(n) is int and n >= 0 for n in p.concern_counts), "concern_counts"),
     ]
     if bad := [name for ok, name in checks if not ok]:
         raise ValueError(f"bad state block field(s): {', '.join(bad)}")
@@ -175,7 +178,8 @@ def restore(p: Paused) -> dict:
     first verify keeps goal_prev waits for the worktree's head (nodes._prepare_resume, goal_progress)."""
     reasons = p.leftover_reasons
     update = {"attempts": p.attempts, "also_fix": p.also_fix, "channel": p.channel, "paused_at": p.paused_at,
-              "leftover_reasons": reasons, "earlier_concerns": p.earlier_concerns, "goal_sha": p.goal_sha}
+              "leftover_reasons": reasons, "earlier_concerns": p.earlier_concerns, "goal_sha": p.goal_sha,
+              "concern_counts": p.concern_counts}
     for key in ("goal_baseline", "goal_count", "goal_prev"):
         if getattr(p, key) is not None:
             update[key] = getattr(p, key)
@@ -208,7 +212,7 @@ def from_state(state: dict, *, role: str, cli: str, reason: str, resets_at: floa
                   goal_prev=state.get("goal_prev"), goal_sha=state.get("goal_sha", ""),
                   leftover_reasons=reasons, review=review, reviewed_sha=sha if review else "",
                   review_current=current, earlier_concerns=state.get("earlier_concerns") or [],
-                  start_problems=answered)
+                  start_problems=answered, concern_counts=list(state.get("concern_counts") or [])[-20:])
 
 
 def now() -> float:

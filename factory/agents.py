@@ -21,6 +21,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from . import transcripts
 from .repo_ops import (BLOCKING_KINDS, LAUNCH_FAILED_RC, TIMEOUT_RC, SetupError, goal_texts, guard_checks,
                        has_blocking, run, sh, tail, untrusted_env, verified_ides)
 
@@ -339,7 +340,12 @@ RULES = (
     "problems usually come from another build, so before finishing a fix for one run "
     "`./gradlew -q --console=plain verifyPlugin` once and read just the reports for that problem under "
     "build/reports/pluginVerifier/<IDE>/. The factory runs the full build, tests and Plugin Verifier "
-    "after you finish."
+    "after you finish.\n"
+    # Each turn re-sends the whole context: a whole file or a content grep over the platform tree stays
+    # in it for the rest of the attempt (ga_helper PR 3: up to 17k chars per grep, 2k tokens a turn).
+    "- Search before reading: Grep in files_with_matches mode or with a head_limit first, then Read only "
+    "the lines you need (offset and limit). Don't read a file again that you have already read, and make "
+    "independent searches and reads in the same turn."
 )
 
 # TerminaLinker PR 1 (2026-11-22): told only to make verifyPlugin pass, the coder replaced the
@@ -382,6 +388,28 @@ def new_commit_msg_file() -> str:
     return f"{COMMIT_MSG_FILE}-{uuid.uuid4().hex[:12]}"
 
 
+# The coder's working notes, for the next attempt: each started cold and searched the same plugin and
+# platform sources again (ga_helper PR 3, 2026-11-28: the same plugin file read whole in both
+# attempts). Read and deleted like the message file, a fresh name per attempt for the same reason.
+NOTES_FILE = ".factory-notes"
+MAX_NOTES_BYTES = 16_384
+
+
+def new_notes_file() -> str:
+    return f"{NOTES_FILE}-{uuid.uuid4().hex[:12]}.md"
+
+
+def notes_rule(notes_file: str, previous: str) -> str:
+    rule = (f"Keep working notes in {notes_file} in the repository root as you go, for the next attempt "
+            "if this one isn't accepted: platform facts you checked (file:line, on which build), the "
+            "callers you traced with their thread and lock, and approaches you tried and why they failed. "
+            f"At most 150 lines; facts, not a diary. It is never committed.")
+    if previous:
+        rule += ("\n\nNotes from an earlier attempt (its claims, not checked by the factory; where the code "
+                 f"changed since, check a fact again before relying on it):\n{previous}")
+    return rule
+
+
 # No example subject: the old one named a fix (ReadAction.compute) that is deprecated on 263.
 MESSAGE_FORMAT = (
     f"an imperative subject line of at most {MAX_SUBJECT} characters saying what the change does, "
@@ -403,14 +431,14 @@ _TRAILER = re.compile(r"(?i)^(co-authored-by|signed-off-by|factory-[a-z-]+):")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")  # keeps \t and \n; a NUL breaks `git commit -m`
 
 
-def read_message_file(path: Path) -> str:
+def read_message_file(path: Path, limit: int = MAX_MSG_BYTES) -> str:
     """Deleted, so it's never committed. Never raises: a missing message is handled by the caller.
-    Only a regular file is read."""
+    Only a regular file is read, at most `limit` bytes."""
     try:
         if path.is_symlink() or not path.is_file():
             return ""
         with path.open("rb") as f:
-            return f.read(MAX_MSG_BYTES).decode("utf-8-sig", errors="replace")
+            return f.read(limit).decode("utf-8-sig", errors="replace")
     except OSError:
         return ""
     finally:
@@ -475,7 +503,7 @@ SCOPE = ("Scope: fix only the {what} below. Change only what that needs; editing
          "{note}.")
 
 
-def build_fix_prompt(state, msg_file: str = COMMIT_MSG_FILE) -> str:
+def build_fix_prompt(state, msg_file: str = COMMIT_MSG_FILE, notes_file: str = "") -> str:
     problems = state.get("problems", [])
     kinds = state.get("also_fix", [])
     blocking = [p for p in problems if p["kind"] in BLOCKING_KINDS]
@@ -496,6 +524,8 @@ def build_fix_prompt(state, msg_file: str = COMMIT_MSG_FILE) -> str:
         sources_note(state.get("platform_sources") or {}),
         commit_rule(msg_file),
     ]
+    if notes_file:
+        parts.append(notes_rule(notes_file, state.get("coder_notes") or ""))
     if blocking:
         parts.append("Blocking problems:\n" + "\n".join(f"- [{p['kind']}] {p['text']}" for p in blocking))
     if usages:
@@ -508,22 +538,26 @@ def build_fix_prompt(state, msg_file: str = COMMIT_MSG_FILE) -> str:
             '{"usage": <number>, "reason": "<one sentence>"}.\n'
             + "\n".join(f"{i}. {t}" for i, t in enumerate(usages, 1)))
     if review.get("concerns"):
+        # ga_helper PR 3: rewriting the searcher for each round's concerns drew new ones every review.
         parts.append("Reviewer concerns to address (about this branch's diff; fix a defect an earlier "
-                     "attempt introduced even though the build passes):\n"
+                     "attempt introduced even though the build passes). Answer each with the smallest change "
+                     "that resolves it and keep the rest of the code as it is: rewritten code is reviewed "
+                     "again as new code and draws new concerns.\n"
                      + "\n".join(f"- {c}" for c in review["concerns"]))
     if note:
         parts.append(f"Note from the maintainer: {note}")
     return "\n\n".join(parts)
 
 
-def build_wrap_up_prompt(state, msg_file: str) -> str:
+def build_wrap_up_prompt(state, msg_file: str, notes_file: str = "") -> str:
     """The resumed session's prompt after the turn limit (run_coding_agent)."""
     cleanup = asks_for_cleanup(state)
     written = f"{msg_file} and {LEFTOVERS_FILE}" if cleanup else msg_file
+    notes = f" Bring {notes_file} up to date for the next attempt." if notes_file else ""
     parts = [f"You reached the turn limit and have at most {WRAP_UP_TURNS} more turns. Stop exploring. "
              "Finish the change you are in the middle of if a few edits do it; otherwise undo it, so that "
              "what remains is complete and compiles. Run `./gradlew --console=plain test` again only if "
-             "you changed code since its last passing run.",
+             f"you changed code since its last passing run.{notes}",
              # run_coding_agent deletes them: written before the cap, they may describe undone work.
              f"Any {written} you wrote earlier has been deleted; write it again for what remains.",
              commit_rule(msg_file)]
@@ -588,8 +622,11 @@ Request changes if any of these hold:
 - tests were weakened, or errors are swallowed to make the build pass.
 Scope: judge only what the diff below adds, removes or alters, and what that breaks, including
 unchanged callers or behaviour it affects. Each concern names a changed line and the concrete problem
-it causes. Code the diff doesn't touch and verifier notices it didn't cause are out of scope: don't
-raise them, even if they look wrong.
+it causes: an input or sequence of events that a real caller can produce, and what then goes wrong.
+Concerns are what must change before merging; put lesser observations (style, small inefficiencies,
+cases no caller reaches) in the summary instead.
+Code the diff doesn't touch and verifier notices it didn't cause are out of scope: don't raise them,
+even if they look wrong.
 Check claims against the code and the platform sources instead of trusting the commit messages: find
 the callers yourself before accepting a claim about who calls a function. Don't recommend an API you
 haven't checked on the oldest supported build and on the target.
@@ -764,12 +801,13 @@ def _codex_review(diff: str, state, model: str, effort: str, commits: str = "",
             rc, events, err = run(reviewer_command(model, schema, out, effort), cwd=tree, timeout=1800,
                                   input=_review_prompt(diff, state, commits, previous),
                                   env=untrusted_env(keep_ai_login=True))
+            commands = transcripts.keep_review(state.get("attempts", 0), events)
             if rc != 0:
                 raise RuntimeError(f"codex reviewer failed ({rc}):\n{_codex_failure(events, err)}")
         finally:
             sh(git + ["worktree", "remove", "--force", str(tree)], cwd=state["worktree"], env=untrusted_env())
         review = Review.model_validate_json(out.read_text(encoding="utf-8"))
-        review.stats = _codex_stats(events)
+        review.stats = ", ".join(s for s in (_codex_stats(events), commands) if s)
         return review
 
 
@@ -798,6 +836,11 @@ def _claude_review(diff: str, state, model: str, effort: str, commits: str = "",
 
 def reviewer_spec() -> str:
     return os.environ.get("FACTORY_REVIEWER", "codex")
+
+
+def rereviewer_spec() -> str:
+    """FACTORY_REREVIEWER: the spec for a focused re-review (nodes.review), "" for FACTORY_REVIEWER's."""
+    return os.environ.get("FACTORY_REREVIEWER", "")
 
 
 def review_diff(diff: str, state, commits: str = "", bump_only: bool = False,
@@ -841,7 +884,8 @@ def review_history(review: dict, attempt: int) -> str:
     """Every review's concerns in the run log: only the last review's reach the PR body, and the
     ones that drove earlier attempts were lost (ga_helper nightly, 2026-11-27)."""
     concerns = review.get("concerns") or []
+    by = f" by {review['reviewer']}" if review.get("reviewer") else ""
     # Usage below the first line: the PR body's factory log takes only first lines.
-    return "\n".join([f"Review of attempt {attempt}: {review.get('verdict')} ({len(concerns)} concerns)",
+    return "\n".join([f"Review of attempt {attempt}{by}: {review.get('verdict')} ({len(concerns)} concerns)",
                       *([f"Usage: {review['stats']}"] if review.get("stats") else []),
                       *(f"- {c}" for c in concerns)])

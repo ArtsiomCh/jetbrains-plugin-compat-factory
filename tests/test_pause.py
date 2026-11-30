@@ -17,7 +17,7 @@ def block(**over) -> pause.Paused:
                      cli="codex", reason="codex is at its usage limit", resets_at=NOW - 60, paused_at=NOW - 3600,
                      head=SHA_A, review={"verdict": "request_changes", "summary": "s", "concerns": ["A.kt:1 -->x"],
                                          "model_reviewed": True}, reviewed_sha=SHA_B,
-                     leftover_reasons={"use B": "none on 233"})
+                     leftover_reasons={"use B": "none on 233"}, concern_counts=[3, 3])
     for k, v in over.items():
         setattr(p, k, v)
     return p
@@ -39,7 +39,8 @@ def test_the_block_round_trips_and_survives_a_comment_end():
 
 
 @pytest.mark.parametrize("bad", [{"build": "x"}, {"attempts": "2"}, {"also_fix": ["nonsense"]}, {"head": "short"},
-                                 {"role": "pm"}, {"review": {"verdict": "maybe"}}, {"leftover_reasons": {"a": 1}}])
+                                 {"role": "pm"}, {"review": {"verdict": "maybe"}}, {"leftover_reasons": {"a": 1}},
+                                 {"concern_counts": [1, "2"]}, {"concern_counts": [-1]}])
 def test_a_bad_block_is_refused(bad):
     data = {**json.loads(pause.render(block())[len("<!-- compat-factory-state "):-len(" -->")]), **bad}
     with pytest.raises(ValueError):  # as hand-edited: render itself only writes valid blocks
@@ -56,6 +57,10 @@ def test_a_long_body_is_cut_but_keeps_its_block():
 def test_restore_keys_the_review_as_the_review_node_does():
     restored = pause.restore(block(review_current=True))
     assert restored["attempts"] == 1 and restored["review"]["verdict"] == "request_changes"
+    assert restored["concern_counts"] == [3, 3]  # the stall rule holds across the pause
+    old = json.loads(pause.render(block())[len("<!-- compat-factory-state "):-len(" -->")])
+    del old["concern_counts"]  # a block written before the field
+    assert pause.parse(f"<!-- compat-factory-state {json.dumps(old)} -->").concern_counts == []
     assert restored["reviewed"] == SHA_B + json.dumps({"use B": "none on 233"}, sort_keys=True)
 
 

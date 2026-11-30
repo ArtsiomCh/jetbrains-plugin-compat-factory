@@ -81,3 +81,26 @@ def test_only_a_factory_session_id_is_looked_up(tmp_path):
     assert transcripts.keep(S1, 1) == "Read 1"  # FACTORY_TRANSCRIPTS unset (conftest): nothing copied
     assert transcripts.keep("*", 1) == "" and transcripts.keep("s1", 1) == "" and transcripts.keep("", 1) == ""
     assert transcripts.keep("1" * 8 + "-1111-4111-8111-" + "1" * 12, 1) == ""  # no such session
+
+
+def test_the_reviewers_events_are_kept_redacted_and_summarised(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+    events = "\n".join([
+        json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "rg x",
+                                                         "aggregated_output": f"abc {TOKEN}"}}),
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "hi"}}),
+        "not json",
+        json.dumps({"type": "turn.completed", "usage": {}}),
+    ])
+    summary = f"1 command, {len('abc ' + TOKEN)} chars of output"
+    assert transcripts.keep_review(2, events) == summary  # FACTORY_TRANSCRIPTS unset: nothing copied
+    monkeypatch.setenv("FACTORY_TRANSCRIPTS", str(tmp_path))
+    assert transcripts.keep_review(2, events) == summary
+    transcripts.keep_review(2, events)  # a retried review of the same attempt goes beside it
+    first = (tmp_path / "review-2" / "codex-events.jsonl").read_text(encoding="utf-8")
+    assert TOKEN not in first and transcripts.REDACTED in first and "not json" not in first
+    cut = events + '\n{"type": "item.started", "item": {"aggregated_output": "' + TOKEN[:20]  # timed out mid-record
+    transcripts.keep_review(4, cut)
+    assert TOKEN[:20] not in (tmp_path / "review-4" / "codex-events.jsonl").read_text(encoding="utf-8")
+    assert (tmp_path / "review-2-2" / "codex-events.jsonl").is_file()
+    assert transcripts.keep_review(3, "") == "" and not (tmp_path / "review-3").exists()

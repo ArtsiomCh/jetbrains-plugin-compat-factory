@@ -184,8 +184,9 @@ def main() -> int:
     add_target_args(sub.add_parser("detect"))
 
     args = ap.parse_args()
-    # Used only once a window reaches the threshold, hours into a run: a typo would then crash it.
-    for var in ("FACTORY_AGENT_FALLBACK", "FACTORY_REVIEWER_FALLBACK"):
+    # Used only once a window reaches the threshold or a re-review comes, hours into a run: a typo
+    # would then crash it.
+    for var in ("FACTORY_AGENT_FALLBACK", "FACTORY_REVIEWER_FALLBACK", "FACTORY_REREVIEWER"):
         try:
             parse_spec(os.environ.get(var) or "claude")
         except ValueError as e:

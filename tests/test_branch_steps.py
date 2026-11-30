@@ -63,7 +63,8 @@ def test_a_bump_only_change_skips_the_model_review(branch_worktree, monkeypatch)
     git(wt, "commit", "-qam", "more than the bump, in the same file")
     update = nodes.review(state)
     assert len(reviewed) == 2
-    assert update["history"][-1].splitlines()[:2] == ["Review of attempt 0: approve (0 concerns)", "Usage: 1k in"]
+    assert update["history"][-1].splitlines()[:2] == ["Review of attempt 0 by codex:gpt-6.2-astra:high: approve "
+                                                      "(0 concerns)", "Usage: 1k in"]
 
 
 def test_a_failed_first_build_keeps_the_first_verifier_notices(branch_worktree):
@@ -141,6 +142,7 @@ def test_a_re_review_falls_back_to_a_full_one(branch_worktree, monkeypatch):
     git(wt, "commit", "-qm", "big")
     state = {**state, **nodes.review(state)}
     assert seen[-1] is None
+    assert state["concern_counts"] == [1]  # a full review starts a new stall series
     git(wt, "checkout", "-q", "-b", "side", "main")  # a merge brings in commits that aren't the coder's
     (wt / "src" / "Other.kt").write_text("class Other\n")
     git(wt, "add", "-A")
@@ -151,15 +153,68 @@ def test_a_re_review_falls_back_to_a_full_one(branch_worktree, monkeypatch):
     assert seen[-1] is None and len(seen) == 3
 
 
-def _agent(write=None, stopped="", session="", commit=False, wrapped=False):
+def test_a_cheaper_re_reviewers_approval_is_confirmed(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex:astra")
+    monkeypatch.setenv("FACTORY_REREVIEWER", "codex:sol")
+    monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
+    calls, verdicts = [], iter([
+        ("request_changes", ["A.kt:1 wrong"]),  # the first, full review: astra
+        ("approve", []), ("request_changes", ["A.kt:1 still"]),  # sol approves, astra doesn't
+        ("approve", []), ("approve", []),  # both approve
+        ("approve", []), RuntimeError("codex reviewer failed (1):\nboom"), RuntimeError("again"),
+    ])
+
+    def review_diff(diff, st, commits, previous=None, reviewer=None, **k):
+        calls.append((reviewer, previous is not None))
+        v = next(verdicts)
+        if isinstance(v, Exception):
+            raise v
+        return {"verdict": v[0], "concerns": v[1], "summary": "", "model_reviewed": True}
+
+    monkeypatch.setattr(nodes, "review_diff", review_diff)
+
+    def commit(text):
+        (wt / "src" / "A.kt").write_text(text)
+        git(wt, "commit", "-qam", text)
+
+    state = {**state, "attempts": 1, **nodes.review({**state, "attempts": 1})}
+    assert calls == [("codex:astra", False)] and state["concern_counts"] == [1]
+    commit("val a = 2\n")
+    state = {**state, **nodes.review(state)}
+    assert calls[1:] == [("codex:sol", True), ("codex:astra", True)]
+    assert state["review"]["reviewer"] == "codex:astra" and state["review"]["verdict"] == "request_changes"
+    assert state["concern_counts"] == [1, 1]
+    assert any("by codex:sol: approve" in h for h in state["history"])
+    commit("val a = 3\n")
+    state = {**state, **nodes.review(state)}
+    assert state["review"]["verdict"] == "approve" and state["concern_counts"] == []
+    # After a rejection the main model didn't make, it confirms on the whole branch; failing twice,
+    # the cheaper approval stands, logged.
+    state["review"] = {"verdict": "request_changes", "concerns": ["x"], "model_reviewed": True,
+                       "reviewer": "codex:sol"}
+    commit("val a = 4\n")
+    monkeypatch.setattr(nodes, "REVIEW_RETRY_WAIT", 0)
+    update = nodes.review(state)
+    assert calls[-3:] == [("codex:sol", True), ("codex:astra", False), ("codex:astra", False)]
+    assert update["review"]["reviewer"] == "codex:sol" and update["review"]["verdict"] == "approve"
+    assert any("stands unconfirmed by codex:astra: it failed: again" in h for h in update["history"])
+
+
+def _agent(write=None, stopped="", session="", commit=False, wrapped=False, notes=None, prompts=None):
     def run(worktree, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(), spec=None, timeout=None):
         msg_file = next(w for w in prompt.split() if w.startswith(".factory-commit-msg-"))
+        if prompts is not None:
+            prompts.append(prompt)
         (Path(worktree) / "src" / "A.kt").write_text("val a = 2\n")
         (Path(worktree) / "src" / "New.kt").write_text("class New\n")
         if write is not None:
             (Path(worktree) / msg_file).write_text(write)
+        notes_file = next(w for w in prompt.split() if w.startswith(".factory-notes-"))
+        if notes is not None:
+            (Path(worktree) / notes_file).write_text(notes)
         if commit:  # a coder with git access, as codex --full-auto has
-            git(worktree, "add", "src")
+            git(worktree, "add", "src", *([notes_file] if notes is not None else []))
             git(worktree, "commit", "-qm", "wip")
         return agents.AgentRun(1 if stopped else 0, "summary", stopped, session, "12 turns", wrapped)
     return run
@@ -211,6 +266,25 @@ def test_fix_logs_a_wrap_up(branch_worktree, monkeypatch, stopped, outcome):
     monkeypatch.setattr(nodes, "run_coding_agent", _agent("Guard the read\n\nwhy", stopped=stopped, wrapped=True))
     update = nodes.fix(state)
     assert any(h.startswith(f"Agent attempt 1: exit {1 if stopped else 0}, {outcome}") for h in update["history"])
+
+
+@pytest.mark.parametrize("stopped, commit", [("", False), ("", True), ("turn limit", False)])
+def test_the_coders_notes_reach_the_next_attempt_but_never_the_branch(branch_worktree, monkeypatch, stopped, commit):
+    state, wt = branch_worktree
+    before = git(wt, "rev-parse", "HEAD").strip()
+    prompts = []
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent("Guard the read\n\nwhy", stopped=stopped, commit=commit,
+                                                          notes="Utils.kt:12 runs on the EDT\n", prompts=prompts))
+    update = nodes.fix(state)
+    discarded = ", whose edits were discarded" if stopped else ""
+    assert update["coder_notes"] == f"From attempt 1{discarded}:\nUtils.kt:12 runs on the EDT"
+    assert "factory-notes" not in git(wt, "log", "--name-only", "--format=", f"{before}..HEAD")
+    assert not list(wt.glob(".factory-notes-*")) and "factory-notes" not in git(wt, "status", "--porcelain")
+    state = {**state, **update}
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent("x\n\ny", prompts=prompts))  # writes no notes
+    update = nodes.fix(state)
+    assert "Notes from an earlier attempt" in prompts[1] and "Utils.kt:12 runs on the EDT" in prompts[1]
+    assert "coder_notes" not in update  # the earlier notes stay
 
 
 def test_fix_logs_the_coders_tool_use(branch_worktree, monkeypatch, tmp_path):
