@@ -318,7 +318,7 @@ def test_reviewer_quota_picks_the_model_or_skips_the_call(branch_worktree, monke
     update = nodes.review(state)
     assert seen["reviewer"] == "codex:gpt-6.2-sol:high"
     assert ("Codex quota before the review: 5h 93%, 7d 40%; reviewer codex:gpt-6.2-sol:high instead of "
-            "codex:gpt-6.2-astra:high (at 90% of a window)") in update["history"]
+            "codex:gpt-6.2-astra:high (at 75% of a window)") in update["history"]
 
 
 @pytest.mark.parametrize("earlier_work", [False, True])

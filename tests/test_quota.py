@@ -45,8 +45,8 @@ def test_codex_limits_read_both_windows():
 
 
 @pytest.mark.parametrize("reading, fallback, threshold, expected", [
-    (Quota(91, False, "5h 91%"), "codex:sol", None, "codex:sol"),
-    (Quota(89, False, "5h 89%"), "codex:sol", None, "codex:astra"),
+    (Quota(76, False, "5h 76%"), "codex:sol", None, "codex:sol"),
+    (Quota(74, False, "5h 74%"), "codex:sol", None, "codex:astra"),
     (Quota(75, False, "5h 75%"), "codex:sol", "70", "codex:sol"),
     (Quota(91, False, "5h 91%"), None, None, "codex:astra"),  # no fallback set
     (Quota(), "codex:sol", None, "codex:astra"),               # unknown

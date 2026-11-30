@@ -281,7 +281,7 @@ jobs:
           # Another vendor than the coder.
           FACTORY_REVIEWER: codex:gpt-6.2-astra:high
           # Used instead once a subscription window is at FACTORY_QUOTA_THRESHOLD percent (default
-          # 90), read before each attempt and review (factory/quota.py).
+          # 75), read before each attempt and review (factory/quota.py).
           FACTORY_AGENT_FALLBACK: claude:sonnet:high
           FACTORY_REVIEWER_FALLBACK: codex:gpt-6.2-sol:high
           VERIFY_ONLY: ${{ inputs.verify_only && '--verify-only' || '' }}

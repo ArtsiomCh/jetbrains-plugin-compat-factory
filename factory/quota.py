@@ -16,7 +16,9 @@ from dataclasses import dataclass
 
 from .repo_ops import run, untrusted_env
 
-DEFAULT_THRESHOLD = 90
+# ga_helper run 46297617329 (2026-11-29): one Astra review took ~25 points of Codex's 5-hour window
+# (49 -> 75 -> 100) and one Opus attempt ~20 of Claude's (56 -> 75), so at 90 the switch came too late.
+DEFAULT_THRESHOLD = 75
 PROBE_TIMEOUT = 120
 
 
