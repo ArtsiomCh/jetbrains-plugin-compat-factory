@@ -1,8 +1,8 @@
 # Design
 
 How the factory works now and why, by topic. Edit it in place when behaviour changes: this page states the
-current rules, not their history. How the code is laid out: [architecture.md](architecture.md). Running
-it: [operations.md](operations.md).
+current rules, not their history. How the code is laid out: [architecture.md](architecture.md). The
+prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
 
 ## Principles
 

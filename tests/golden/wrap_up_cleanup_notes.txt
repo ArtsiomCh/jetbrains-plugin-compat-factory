@@ -1,0 +1,7 @@
+You reached the turn limit and have at most 20 more turns. Stop exploring. Finish the change you are in the middle of if a few edits do it; otherwise undo it, so that what remains is complete and compiles. Run `./gradlew --console=plain test` again only if you changed code since its last passing run. Bring .factory-notes-0123456789ab.md up to date for the next attempt.
+
+Any .factory-commit-msg-0123456789ab and .cleanup-leftovers.json you wrote earlier has been deleted; write it again for what remains.
+
+If you changed files, write the commit message to .factory-commit-msg-0123456789ab in the repository root (UTF-8 plain text): an imperative subject line of at most 72 characters saying what the change does, a blank line, then what was changed and why, in short lines: for each call site you changed, its callers, the thread and lock they run under, and why the replacement fits there; for a build-script change, why it restores compatibility. At most 40 body lines; longer is cut. The reviewer checks these claims against the code. No file lists. Changes without a subject and a body aren't committed.
+
+For every listed usage you leave, write .cleanup-leftovers.json as the task described.

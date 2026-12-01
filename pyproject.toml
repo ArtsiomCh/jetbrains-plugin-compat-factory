@@ -15,5 +15,8 @@ dev = ["pytest", "langgraph-cli[inmem]"]
 [tool.setuptools]
 packages = ["factory"]
 
+[tool.setuptools.package-data]
+factory = ["prompts/*.md"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]

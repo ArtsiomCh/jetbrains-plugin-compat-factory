@@ -36,6 +36,7 @@ Read in this order; each page links to the next level of detail.
 
 - [docs/architecture.md](docs/architecture.md): the graph, how a run flows through it, what each module does, where the tests are.
 - [docs/design.md](docs/design.md): how the factory behaves and why, by topic: scope, fixes, review, loops, pausing, CI security.
+- [docs/prompts.md](docs/prompts.md): what the agents are told, where each prompt section lives, and how to change one safely.
 - [docs/operations.md](docs/operations.md): local runs, setting up a plugin repo, replays, paused PRs, setup checks.
 - [docs/gotchas.md](docs/gotchas.md): problems found the hard way, with the fixes.
 

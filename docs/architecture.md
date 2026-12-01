@@ -83,7 +83,8 @@ draft the factory can't continue goes to `hand_over`.
 | [routes.py](../factory/routes.py) | Edge routing as pure functions of state; attempt budget, stall rule | none |
 | [state.py](../factory/state.py) | `FactoryState`: inputs, working state, `history` (append-only) | none |
 | [nodes.py](../factory/nodes.py) | The graph's nodes, in flow order; PR bodies, titles and publishing | git, gh, Gradle, agents |
-| [agents.py](../factory/agents.py) | Coder and reviewer CLI commands, their prompts, commit-message handling, the review verdict | runs `claude` / `codex` |
+| [agents.py](../factory/agents.py) | Coder and reviewer CLI commands, prompt assembly, commit-message handling, the review verdict | runs `claude` / `codex` |
+| [prompts/](../factory/prompts/) | The prompts' long sections as text files ([prompts.md](prompts.md)) | none |
 | [repo_ops.py](../factory/repo_ops.py) | Deterministic helpers: version bump, verifier report parsing, guards, git and gh wrappers, `untrusted_env` | git, gh |
 | [quota.py](../factory/quota.py) | Reads each CLI's usage windows; picks the main or fallback model | one Haiku turn (claude), app-server call (codex) |
 | [budget.py](../factory/budget.py) | The CI job's remaining time and per-phase reserves | none |
@@ -116,6 +117,7 @@ faked.
 | test_branch_steps.py | verify, fix and review on a real branch |
 | test_cleanup.py | `--also-fix` runs end to end, their prompts |
 | test_agents_codex.py | agent commands, reviewer prompts and verdicts |
+| test_prompt_golden.py | every prompt, byte for byte against tests/golden/ |
 | test_pause.py | state block, routes, pick-up, resumed worktree, publishing |
 | test_budget.py, test_quota.py | job time guard, quota readings and fallback |
 | test_platform_sources.py | source roles, download, cache |

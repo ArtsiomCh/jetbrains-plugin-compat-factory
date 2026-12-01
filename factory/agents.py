@@ -16,7 +16,9 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
+from importlib.resources import files
 from pathlib import Path
+from string import Template
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -25,6 +27,18 @@ from . import transcripts
 from .repo_ops import (BLOCKING_KINDS, LAUNCH_FAILED_RC, TIMEOUT_RC, SetupError, branch_of, build_tuple,
                        goal_texts, guard_checks, has_blocking, reason_for, run, sh, tail, untrusted_env,
                        verified_ides)
+
+
+def _prompt(name: str, *placeholders: str) -> Template:
+    """A prompt section from factory/prompts/ (docs/prompts.md), read and checked at import: a missing
+    file or a mistyped placeholder would otherwise fail only when its branch renders, mid-run. The
+    file's final newline isn't the prompt's; line breaks inside are."""
+    text = files(__package__).joinpath("prompts", f"{name}.md").read_text(encoding="utf-8")
+    template = Template(text.removesuffix("\n"))
+    if not template.is_valid() or set(template.get_identifiers()) != set(placeholders):
+        raise ValueError(f"factory/prompts/{name}.md has placeholders {template.get_identifiers()}, "
+                         f"expected {sorted(placeholders)}")
+    return template
 
 
 def parse_spec(spec: str) -> tuple[str, str, str]:
@@ -323,59 +337,15 @@ MAX_SUBJECT = 72
 MAX_MSG_BYTES = 8192
 MAX_BODY_LINES = 40
 
-RULES = (
-    "Rules:\n"
-    "- Do not change pluginSinceBuild, CI files under .github/, or delete/disable tests.\n"
-    "- If an API you need only exists in newer builds, keep the old path working "
-    "(version check or a small compat shim).\n"
-    "- Never switch to an API that is deprecated, internal or experimental on the target build.\n"
-    # ga_helper nightly (2026-11-27): an unrequested cleanup looked up ActionUtil methods by
-    # reflection "so that neither build's bytecode references" them.
-    "- Never hide an API usage from Plugin Verifier (reflection, string-based lookups, "
-    "suppressions).\n"
-    # The verifier's console output (every notice, per IDE) filled the coder's context, and the factory
-    # verifies again after every attempt anyway. No -q for test: it hides which tests failed. Whether
-    # -q quiets the verifier's own output is unchecked; the reports are what the coder should read.
-    "- Check your change with `./gradlew --console=plain test` (use `sh ./gradlew` if ./gradlew isn't "
-    "executable). It compiles and tests against the build in `platformVersion` only, and the verifier's "
-    "problems usually come from another build, so before finishing a fix for one run "
-    "`./gradlew -q --console=plain verifyPlugin` once and read just the reports for that problem under "
-    "build/reports/pluginVerifier/<IDE>/. The factory runs the full build, tests and Plugin Verifier "
-    "after you finish.\n"
-    # Each turn re-sends the whole context: a whole file or a content grep over the platform tree stays
-    # in it for the rest of the attempt (ga_helper PR 3: up to 17k chars per grep, 2k tokens a turn).
-    "- Search before reading: Grep in files_with_matches mode or with a head_limit first, then Read only "
-    "the lines you need (offset and limit). Don't read a file again that you have already read, and make "
-    "independent searches and reads in the same turn."
-)
-
-# TerminaLinker PR 1 (2026-11-22): told only to make verifyPlugin pass, the coder replaced the
-# deprecated runReadAction helper with Application.runReadAction(Computable), the same blocking read
-# that 263's Javadoc tells plugins to avoid. The exception in step 3: docs/design.md, "Bridging sibling".
-METHOD = (
-    "Plugin Verifier finds the problems. A clean run is required, but it doesn't make a fix right. "
-    "For each API usage you change:\n"
-    "1. Read the flagged API's declaration and docs, and its replacement's, on the oldest supported "
-    "build and on the target (platform sources below): why it is deprecated, and what the "
-    "replacement expects of its caller.\n"
-    # The PR 1 replay claimed runReadActionSafely's "only callers" were console filters; a link click
-    # reached it on the EDT too.
-    "2. Search for every caller of the code you change, including indirect ones (the helpers it is "
-    "reached through, click and navigation handlers, tests). For each: which thread it runs on, which "
-    "lock it holds (read, write-intent or none), and whether it may be cancelled. Follow the callers "
-    "into the platform when the plugin code doesn't show it.\n"
-    "3. Choose per call site. Code that does what the deprecated API did under another name (its "
-    "body inlined, an older overload, a sibling the docs discourage) doesn't fix it. Keep that "
-    "behaviour only where the notice or the docs allow it at that call site, and say why in the "
-    "commit message. One exception, decided per call site: when a caller of that call site needs "
-    "exactly the old behaviour (e.g. one blocking read around a callback with side effects, which a "
-    "restartable read would run again) and no replacement the notice names that keeps it exists on the "
-    "oldest supported build, a public, non-deprecated sibling that keeps it may bridge the supported "
-    "builds. The commit message then cites the sibling on both builds, names that caller and what it "
-    "relies on, and says why each named replacement doesn't keep it; being on the EDT alone isn't enough.\n"
-    # A capped attempt is wrapped up from where it stopped (run_coding_agent): finished usages survive.
-    "Take the problems one at a time: finish one, with the build compiling, before starting the next."
-)
+# The coder's prompt sections; why each rule is there: docs/prompts.md.
+TASK = _prompt("coder_task", "version", "build")
+SCOPE = _prompt("coder_scope", "what", "note")
+METHOD = _prompt("coder_method").substitute()
+RULES = _prompt("coder_rules").substitute()
+NOTES_RULE = _prompt("coder_notes", "notes_file")
+CLEANUP = _prompt("coder_cleanup", "kinds", "marks", "leftovers_file", "usages")
+CONCERNS = _prompt("coder_concerns", "revert", "concerns")
+WRAP_UP = _prompt("wrap_up", "turns", "notes", "written")
 
 
 def sources_note(sources: dict[str, str], reviewer: bool = False) -> str:
@@ -406,10 +376,7 @@ def new_notes_file() -> str:
 
 
 def notes_rule(notes_file: str, previous: str) -> str:
-    rule = (f"Keep working notes in {notes_file} in the repository root as you go, for the next attempt "
-            "if this one isn't accepted: platform facts you checked (file:line, on which build), the "
-            "callers you traced with their thread and lock, and approaches you tried and why they failed. "
-            f"At most 150 lines; facts, not a diary. It is never committed.")
+    rule = NOTES_RULE.substitute(notes_file=notes_file)
     if previous:
         rule += ("\n\nNotes from an earlier attempt (its claims, not checked by the factory; where the code "
                  f"changed since, check a fact again before relying on it):\n{previous}")
@@ -534,15 +501,6 @@ def asks_for_cleanup(state) -> bool:
     return bool(state.get("also_fix")) and not has_blocking(state.get("problems", []))
 
 
-# ga_helper nightly (2026-11-27): offered the non-blocking notices "if small and safe", the coder
-# fixed the 233 break in attempt 1, then spent two capped attempts on unrequested cleanup (reflection
-# to hide usages, lost accessible colours) that the reviewer kept rejecting.
-SCOPE = ("Scope: fix only the {what} below. Change only what that needs; editing a deprecated or "
-         "experimental call site is fine when the fix requires it. Leave other Plugin Verifier notices "
-         "and unrelated code as they are, even if they look wrong: they are out of scope for this run"
-         "{note}.")
-
-
 def build_fix_prompt(state, msg_file: str = COMMIT_MSG_FILE, notes_file: str = "") -> str:
     problems = state.get("problems", [])
     kinds = state.get("also_fix", [])
@@ -554,11 +512,9 @@ def build_fix_prompt(state, msg_file: str = COMMIT_MSG_FILE, notes_file: str = "
     what = [w for w, on in (("blocking problems", blocking), (f"{', '.join(kinds)} usages", usages),
                             ("reviewer concerns", review.get("concerns")), ("maintainer's note", note)) if on]
     parts = [
-        f"This IntelliJ Platform plugin must also work on {state.get('target_version')} "
-        f"(build {state.get('target_build')}), without dropping support for the builds it "
-        "supports today. The Gradle build, tests and `verifyPlugin` must pass.",
-        SCOPE.format(what=", ".join(what) or "blocking problems",
-                     note=", unless the maintainer's note asks for more" if note else ""),
+        TASK.substitute(version=state.get("target_version"), build=state.get("target_build")),
+        SCOPE.substitute(what=", ".join(what) or "blocking problems",
+                         note=", unless the maintainer's note asks for more" if note else ""),
         METHOD,
         RULES,
         sources_note(state.get("platform_sources") or {}),
@@ -578,34 +534,15 @@ def build_fix_prompt(state, msg_file: str = COMMIT_MSG_FILE, notes_file: str = "
                          "so, unless a reviewer concern below makes you revert one; then give it a reason too.\n"
                          ) if replaced else ""
         mark = lambda t: (" (old)" if t in old else "") + (" (replaced)" if t in replaced else "")
-        # ga_helper PR 3 (docs/design.md, "Cleanup runs"): a restartable read and fallback color keys changed
-        # what callers and users got, and four attempts added machinery to restore it.
-        parts.append(
-            f"Must address: remove these {', '.join(kinds)} API usages. Use the replacement the "
-            "notice names, chosen per call site as above. If it doesn't exist in the oldest build the "
-            "plugin supports, call it behind a version check, bridge with a sibling as step 3 allows, "
-            "or leave the usage. Never raise the supported build range to get rid of it.\n"
-            "Before replacing a usage, work out what its callers and users rely on: that it runs once, "
-            "how it is cancelled, which lock its results are delivered under, the defaults every color "
-            "scheme gets. A replacement that changes one of these fits only where nothing depends on it. "
-            "If keeping it would take new machinery (delivery bookkeeping, retries, per-scheme resource "
-            "files), leave the usage and give that reason: a usage left with a reason is an accepted "
-            "outcome, a rewrite that changes behaviour isn't.\n"
-            + old_note + replaced_note
-            + f"For every usage you leave, write {LEFTOVERS_FILE} in the repository root: a JSON array of "
-            '{"usage": <number>, "reason": "<one sentence>"}.\n'
-            + "\n".join(f"{i}. {t}{mark(t)}" for i, t in enumerate(usages, 1)))
+        parts.append(CLEANUP.substitute(
+            kinds=", ".join(kinds), marks=old_note + replaced_note, leftovers_file=LEFTOVERS_FILE,
+            usages="\n".join(f"{i}. {t}{mark(t)}" for i, t in enumerate(usages, 1))))
     if review.get("concerns"):
-        # ga_helper PR 3: rewriting the searcher for each round's concerns drew new ones every review.
         revert = (" When a concern comes from what the replacement of a listed usage itself changes and no "
                   "small change restores it, revert that call site and leave the usage with a reason instead. "
                   "Never revert a fix for a blocking problem: correct it."
                   if usages else "")
-        parts.append("Reviewer concerns to address (about this branch's diff; fix a defect an earlier "
-                     "attempt introduced even though the build passes). Answer each with the smallest change "
-                     "that resolves it and keep the rest of the code as it is: rewritten code is reviewed "
-                     f"again as new code and draws new concerns.{revert}\n"
-                     + "\n".join(f"- {c}" for c in review["concerns"]))
+        parts.append(CONCERNS.substitute(revert=revert, concerns="\n".join(f"- {c}" for c in review["concerns"])))
     if note:
         parts.append(f"Note from the maintainer: {note}")
     return "\n\n".join(parts)
@@ -616,13 +553,8 @@ def build_wrap_up_prompt(state, msg_file: str, notes_file: str = "") -> str:
     cleanup = asks_for_cleanup(state)
     written = f"{msg_file} and {LEFTOVERS_FILE}" if cleanup else msg_file
     notes = f" Bring {notes_file} up to date for the next attempt." if notes_file else ""
-    parts = [f"You reached the turn limit and have at most {WRAP_UP_TURNS} more turns. Stop exploring. "
-             "Finish the change you are in the middle of if a few edits do it; otherwise undo it, so that "
-             "what remains is complete and compiles. Run `./gradlew --console=plain test` again only if "
-             f"you changed code since its last passing run.{notes}",
-             # run_coding_agent deletes them: written before the cap, they may describe undone work.
-             f"Any {written} you wrote earlier has been deleted; write it again for what remains.",
-             commit_rule(msg_file)]
+    # The files written before the cap are deleted (run_coding_agent): they may describe undone work.
+    parts = [WRAP_UP.substitute(turns=WRAP_UP_TURNS, notes=notes, written=written), commit_rule(msg_file)]
     if cleanup:
         parts.append(f"For every listed usage you leave, write {LEFTOVERS_FILE} as the task described.")
     return "\n\n".join(parts)
@@ -663,43 +595,12 @@ class Review(BaseModel):
     stats: str = ""  # the reviewer's token usage, filled in by the factory (not in REVIEW_SCHEMA)
 
 
-# The intent criteria come from TerminaLinker PR 1 (see METHOD): this reviewer approved the renamed
-# blocking read as "behaviour unchanged" and suggested ReadAction.compute, deprecated on 263. The
-# bridging-sibling exception: docs/design.md, "Bridging sibling".
-REVIEW_SYSTEM = """You review a change to a JetBrains IDE plugin, made by a coding agent to fix what
-Plugin Verifier reported. A clean verifier run is required but proves little: judge whether each fix
-is the one the platform intends.
-Request changes if any of these hold:
-- the change narrows supported builds, or uses APIs missing in older supported builds without a guard;
-- a deprecated, discouraged or internal API is replaced by code that does the same under another
-  name (the deprecated function's body, an older overload, a sibling its docs discourage), unless
-  the commit message gives a reason for that call site that the notice or the platform docs allow,
-  or it bridges: a public, non-deprecated sibling may stand in at a call site where a caller of that
-  call site, which you traced yourself, needs exactly the old behaviour and no replacement the notice
-  names keeps it on the oldest supported build (being on the EDT alone isn't enough). Judge every
-  bridged call site on its own: one that qualifies doesn't excuse the others;
-- a replacement is itself deprecated, internal, experimental or documented as one to avoid on the
-  target build, other than such a bridging sibling;
-- the latest commit message about a call site claims something about its callers, threads, locks or
-  platform behaviour that the code or the platform sources contradict (commits are listed newest
-  first, and a later one supersedes what an earlier one said);
-- behaviour changes beyond what the fix needs (unrelated refactors, removed features);
-- a usage is hidden from Plugin Verifier (reflection, string-based lookups, suppressions) instead
-  of replaced or guarded;
-- tests were weakened, or errors are swallowed to make the build pass.
-Scope: judge only what the diff below adds, removes or alters, and what that breaks, including
-unchanged callers or behaviour it affects. Each concern names a changed line and the concrete problem
-it causes: an input or sequence of events that a real caller can produce, and what then goes wrong.
-Concerns are what must change before merging; put lesser observations (style, small inefficiencies,
-cases no caller reaches) in the summary instead.
-Code the diff doesn't touch and verifier notices it didn't cause are out of scope: don't raise them,
-even if they look wrong.
-Check claims against the code and the platform sources instead of trusting the commit messages: find
-the callers yourself before accepting a claim about who calls a function. Don't recommend an API you
-haven't checked on the oldest supported build and on the target.
-Be concrete: name files and lines in each concern.
-The working directory is the plugin checkout with the change applied; read files there when the
-diff alone is not enough context."""
+# The reviewer's prompt sections; why each rule is there: docs/prompts.md.
+REVIEW_SYSTEM = _prompt("reviewer").substitute()
+REVIEW_CLEANUP = _prompt("reviewer_cleanup", "kinds")
+REREVIEW = _prompt("rereview", "sha", "concerns", "earlier", "base")
+REREVIEW_EARLIER = _prompt("rereview_earlier", "concerns")
+REREVIEW_REASONS = _prompt("rereview_reasons").substitute()
 
 MAX_NOTICES = 60
 MAX_BUILD_LINES = 30
@@ -738,20 +639,6 @@ def claude_reviewer_command(model: str, effort: str, read_dirs=()) -> list[str]:
     return ["claude", "-p", "--safe-mode", "--output-format", "json",
             "--json-schema", json.dumps(REVIEW_SCHEMA), "--tools", "Read,Glob,Grep",
             *_add_dirs(read_dirs), "--max-turns", "50", *_claude_model_flags(model, effort)]
-
-
-# The leftover sentence: in the PR 1 replay this reviewer, not shown the coder's reason for keeping
-# a blocking read on the EDT, requested changes and got the click handler rewritten as async.
-# The revert sentence: on ga_helper PR 3 its concerns about a restartable read and lost scheme
-# defaults were each answered with new machinery, which drew new concerns (docs/design.md, "Cleanup runs").
-REVIEW_CLEANUP = """This run also removes {kinds} API usages. A usage left in place is fine when the
-coder's reason for it holds up against the code and the platform sources. Removing them is optional
-cleanup: when a concern comes from what the replacement of one of these usages itself changes (the
-code runs again or is cancelled differently, results arrive outside the lock they had, defaults some
-color schemes had are gone) and no small change restores that, ask in the concern to revert that call
-site and leave the usage with a reason; don't propose a new mechanism. Never ask to revert a fix for a
-blocking problem. A usage marked as reported on the oldest verified IDE too isn't new on the target:
-replacing it is fine only if nothing callers or users rely on changes."""
 
 
 def _report_branch(source: str) -> int:
@@ -807,23 +694,6 @@ def _verified_note(state) -> str:
             "code against the target's platform sources yourself.")
 
 
-# Why and when: docs/design.md, "Review" (focused re-reviews).
-REREVIEW = """This is a re-review. The previous review of this branch (at {sha}) requested changes:
-{concerns}
-{earlier}Decide for each concern whether it is resolved. Repeat each unresolved one in concerns and
-request changes: it stays in scope even where the changes since don't touch its line. Judge the changes
-since that review by the rules above; the parts of the branch the earlier reviews saw and didn't flag
-are out of scope unless the changes since make them wrong. Below are the changes since, and the
-branch's whole change (from {base}) to the files they touch; the checkout is HEAD, read files there for
-more context. Write the summary about the whole branch as it now stands: the maintainer reads only it."""
-REREVIEW_EARLIER = """Earlier reviews of this branch raised these, judged resolved since; check the changes
-since haven't undone them:
-{concerns}
-"""
-REREVIEW_REASONS = """The coder may have changed any reason for a usage it left, not only those the
-concerns name: check every reason listed above again."""
-
-
 @dataclass
 class PreviousReview:
     concerns: list[str]
@@ -835,15 +705,16 @@ class PreviousReview:
 
 
 def _review_prompt(diff: str, state, commits: str = "", previous: PreviousReview | None = None) -> str:
-    cleanup = (f"\n{REVIEW_CLEANUP.format(kinds=', '.join(state['also_fix']))}"
+    cleanup = (f"\n{REVIEW_CLEANUP.substitute(kinds=', '.join(state['also_fix']))}"
                if state.get("also_fix") else "")
     if len(commits) > MAX_COMMITS_CHARS:
         commits = commits[:MAX_COMMITS_CHARS] + "\n... older commits cut"
     if previous:
         bullets = lambda cs: "\n".join(f"- {c}" for c in cs)
-        earlier = REREVIEW_EARLIER.format(concerns=bullets(previous.earlier)) if previous.earlier else ""
-        changes = [REREVIEW.format(sha=previous.sha[:12], concerns=bullets(previous.concerns), earlier=earlier,
-                                   base=f"origin/{state.get('base_branch', 'main')}"),
+        # Its own line before the text that follows it in REREVIEW.
+        earlier = REREVIEW_EARLIER.substitute(concerns=bullets(previous.earlier)) + "\n" if previous.earlier else ""
+        changes = [REREVIEW.substitute(sha=previous.sha[:12], concerns=bullets(previous.concerns), earlier=earlier,
+                                       base=f"origin/{state.get('base_branch', 'main')}"),
                    REREVIEW_REASONS if state.get("also_fix") else "",
                    f"Files the branch changes:\n{previous.files}",
                    "Changes since the previous review:\n"

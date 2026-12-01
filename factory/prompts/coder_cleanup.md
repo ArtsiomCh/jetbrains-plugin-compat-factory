@@ -1,0 +1,4 @@
+Must address: remove these $kinds API usages. Use the replacement the notice names, chosen per call site as above. If it doesn't exist in the oldest build the plugin supports, call it behind a version check, bridge with a sibling as step 3 allows, or leave the usage. Never raise the supported build range to get rid of it.
+Before replacing a usage, work out what its callers and users rely on: that it runs once, how it is cancelled, which lock its results are delivered under, the defaults every color scheme gets. A replacement that changes one of these fits only where nothing depends on it. If keeping it would take new machinery (delivery bookkeeping, retries, per-scheme resource files), leave the usage and give that reason: a usage left with a reason is an accepted outcome, a rewrite that changes behaviour isn't.
+${marks}For every usage you leave, write $leftovers_file in the repository root: a JSON array of {"usage": <number>, "reason": "<one sentence>"}.
+$usages

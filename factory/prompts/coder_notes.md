@@ -1,0 +1,1 @@
+Keep working notes in $notes_file in the repository root as you go, for the next attempt if this one isn't accepted: platform facts you checked (file:line, on which build), the callers you traced with their thread and lock, and approaches you tried and why they failed. At most 150 lines; facts, not a diary. It is never committed.

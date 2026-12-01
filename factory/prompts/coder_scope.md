@@ -1,0 +1,1 @@
+Scope: fix only the $what below. Change only what that needs; editing a deprecated or experimental call site is fine when the fix requires it. Leave other Plugin Verifier notices and unrelated code as they are, even if they look wrong: they are out of scope for this run$note.

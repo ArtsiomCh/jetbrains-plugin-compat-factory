@@ -1,0 +1,5 @@
+You finished without writing the commit message. Reply with only the commit message for your staged changes below, as plain text: an imperative subject line of at most 72 characters saying what the change does, a blank line, then what was changed and why, in short lines: for each call site you changed, its callers, the thread and lock they run under, and why the replacement fits there; for a build-script change, why it restores compatibility. At most 40 body lines; longer is cut. The reviewer checks these claims against the code. No file lists.
+
+Staged changes:
+diff --git a/src/Foo.kt
++    bar()

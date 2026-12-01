@@ -1,0 +1,24 @@
+This IntelliJ Platform plugin must also work on 2026.3 (build 263.7307.200), without dropping support for the builds it supports today. The Gradle build, tests and `verifyPlugin` must pass.
+
+Scope: fix only the blocking problems below. Change only what that needs; editing a deprecated or experimental call site is fine when the fix requires it. Leave other Plugin Verifier notices and unrelated code as they are, even if they look wrong: they are out of scope for this run.
+
+Plugin Verifier finds the problems. A clean run is required, but it doesn't make a fix right. For each API usage you change:
+1. Read the flagged API's declaration and docs, and its replacement's, on the oldest supported build and on the target (platform sources below): why it is deprecated, and what the replacement expects of its caller.
+2. Search for every caller of the code you change, including indirect ones (the helpers it is reached through, click and navigation handlers, tests). For each: which thread it runs on, which lock it holds (read, write-intent or none), and whether it may be cancelled. Follow the callers into the platform when the plugin code doesn't show it.
+3. Choose per call site. Code that does what the deprecated API did under another name (its body inlined, an older overload, a sibling the docs discourage) doesn't fix it. Keep that behaviour only where the notice or the docs allow it at that call site, and say why in the commit message. One exception, decided per call site: when a caller of that call site needs exactly the old behaviour (e.g. one blocking read around a callback with side effects, which a restartable read would run again) and no replacement the notice names that keeps it exists on the oldest supported build, a public, non-deprecated sibling that keeps it may bridge the supported builds. The commit message then cites the sibling on both builds, names that caller and what it relies on, and says why each named replacement doesn't keep it; being on the EDT alone isn't enough.
+Take the problems one at a time: finish one, with the build compiling, before starting the next.
+
+Rules:
+- Do not change pluginSinceBuild, CI files under .github/, or delete/disable tests.
+- If an API you need only exists in newer builds, keep the old path working (version check or a small compat shim).
+- Never switch to an API that is deprecated, internal or experimental on the target build.
+- Never hide an API usage from Plugin Verifier (reflection, string-based lookups, suppressions).
+- Check your change with `./gradlew --console=plain test` (use `sh ./gradlew` if ./gradlew isn't executable). It compiles and tests against the build in `platformVersion` only, and the verifier's problems usually come from another build, so before finishing a fix for one run `./gradlew -q --console=plain verifyPlugin` once and read just the reports for that problem under build/reports/pluginVerifier/<IDE>/. The factory runs the full build, tests and Plugin Verifier after you finish.
+- Search before reading: Grep in files_with_matches mode or with a head_limit first, then Read only the lines you need (offset and limit). Don't read a file again that you have already read, and make independent searches and reads in the same turn.
+
+IntelliJ Platform sources aren't available in this run. Say in the commit message which platform behaviour you relied on without checking it in source.
+
+If you changed files, write the commit message to .factory-commit-msg in the repository root (UTF-8 plain text): an imperative subject line of at most 72 characters saying what the change does, a blank line, then what was changed and why, in short lines: for each call site you changed, its callers, the thread and lock they run under, and why the replacement fits there; for a build-script change, why it restores compatibility. At most 40 body lines; longer is cut. The reviewer checks these claims against the code. No file lists. Changes without a subject and a body aren't committed.
+
+Blocking problems:
+- [compatibility] Method EditorTabTitleProvider.getEditorTabTitle(Project, VirtualFile) is not found
