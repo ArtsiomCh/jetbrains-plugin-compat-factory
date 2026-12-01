@@ -4,14 +4,16 @@ A LangGraph "software factory" that keeps a JetBrains plugin compatible with eac
 When a new build ships, it widens `pluginUntilBuild`, builds, runs tests and the Plugin Verifier,
 has a coding agent fix whatever broke, reviews the change independently, and opens a PR that you merge.
 
-**Status (2026-11-30):** live in TerminaLinker's and ga_helper's CI, daily at 22:17 UTC; a day with no new build ends
+**Status (2026-12-01):** live in TerminaLinker's and ga_helper's CI, daily at 22:17 UTC; a day with no new build ends
 after a ~30 s detect step. Claude codes and Codex reviews, on a ChatGPT login of CI's own. Both agents read
 the IntelliJ sources and are judged on the platform's intent. Merged so far: TerminaLinker PR 1 (after a
 human rework, c2aa83e) and ga_helper PR 2, a 6-line compatibility fix. ga_helper PR 3, a deprecated-API
-cleanup, escalated after 5 attempts as the reviews kept raising new concerns, and waits for the maintainer.
+cleanup, escalated after 5 attempts that patched a behaviour-changing replacement; the maintainer reworked it,
+and the prompts now keep callers' contracts or leave the usage (2026-12-01 log).
 Work stopped by a usage limit or the job's clock waits in a labelled draft that a nightly run resumes;
 near a limit (the reviewer also ahead of the weekly pace) the factory switches to cheaper models. Not yet
-exercised on CI: the 2026-11-30 quota changes (stall rule, notes between attempts, Sol re-reviews) and
+exercised on CI: the 2026-11-30 quota changes (stall rule, notes between attempts, Sol re-reviews), the
+2026-12-01 cleanup rules and
 CI's first login refresh. Open items: [docs/decisions.md](docs/decisions.md#open-items-2026-11-20).
 
 ```mermaid

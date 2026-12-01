@@ -22,8 +22,9 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from . import transcripts
-from .repo_ops import (BLOCKING_KINDS, LAUNCH_FAILED_RC, TIMEOUT_RC, SetupError, goal_texts, guard_checks,
-                       has_blocking, run, sh, tail, untrusted_env, verified_ides)
+from .repo_ops import (BLOCKING_KINDS, LAUNCH_FAILED_RC, TIMEOUT_RC, SetupError, branch_of, build_tuple,
+                       goal_texts, guard_checks, has_blocking, reason_for, run, sh, tail, untrusted_env,
+                       verified_ides)
 
 
 def parse_spec(spec: str) -> tuple[str, str, str]:
@@ -350,7 +351,7 @@ RULES = (
 
 # TerminaLinker PR 1 (2026-11-22): told only to make verifyPlugin pass, the coder replaced the
 # deprecated runReadAction helper with Application.runReadAction(Computable), the same blocking read
-# that 263's Javadoc tells plugins to avoid.
+# that 263's Javadoc tells plugins to avoid. The exception in step 3: docs/decisions.md, 2026-12-01.
 METHOD = (
     "Plugin Verifier finds the problems. A clean run is required, but it doesn't make a fix right. "
     "For each API usage you change:\n"
@@ -366,7 +367,12 @@ METHOD = (
     "3. Choose per call site. Code that does what the deprecated API did under another name (its "
     "body inlined, an older overload, a sibling the docs discourage) doesn't fix it. Keep that "
     "behaviour only where the notice or the docs allow it at that call site, and say why in the "
-    "commit message.\n"
+    "commit message. One exception, decided per call site: when a caller of that call site needs "
+    "exactly the old behaviour (e.g. one blocking read around a callback with side effects, which a "
+    "restartable read would run again) and no replacement the notice names that keeps it exists on the "
+    "oldest supported build, a public, non-deprecated sibling that keeps it may bridge the supported "
+    "builds. The commit message then cites the sibling on both builds, names that caller and what it "
+    "relies on, and says why each named replacement doesn't keep it; being on the EDT alone isn't enough.\n"
     # A capped attempt is wrapped up from where it stopped (run_coding_agent): finished usages survive.
     "Take the problems one at a time: finish one, with the build compiling, before starting the next."
 )
@@ -482,9 +488,43 @@ def agent_message(text: str, trailer: str) -> str | None:
 LEFTOVERS_FILE = ".cleanup-leftovers.json"
 
 
+def replaced_usages(state) -> set[str]:
+    """Usages from before the fix that the last verify no longer reports: a reviewer may ask to revert
+    one (REVIEW_CLEANUP), which then needs a reason. A pause block cuts start_problems' texts, so one
+    still reported under its full text isn't counted."""
+    kinds = state.get("also_fix", [])
+    now = goal_texts(state.get("problems", []), kinds)
+    return {t for t in goal_texts(state.get("start_problems") or [], kinds)
+            if not any(n.startswith(t) for n in now)}
+
+
 def goal_usages(state) -> list[str]:
-    """Numbered in this order in the prompt; LEFTOVERS_FILE refers to them by number."""
-    return sorted(goal_texts(state.get("problems", []), state.get("also_fix", [])))
+    """Numbered in this order in the prompt; LEFTOVERS_FILE refers to them by number. Those still
+    reported first."""
+    return sorted(goal_texts(state.get("problems", []), state.get("also_fix", []))) + sorted(replaced_usages(state))
+
+
+def _report_ide(source: str) -> str:
+    """'IU-263.1/plugins/p/1/deprecated-usages.txt' -> 'IU-263.1'. Either separator: the source is an
+    OS path, and a pause block written on Windows may be resumed on Linux."""
+    return re.split(r"[\\/]", source or "", maxsplit=1)[0]
+
+
+def oldest_ide_usages(state, problems: list[dict]) -> tuple[str, set[str]]:
+    """(the oldest verified IDE, the --also-fix usages in `problems` that it and the newest verified IDE
+    both report), or ("", set()) when the oldest is on the target's branch. Such a usage isn't new on
+    the target, so replacing it is optional (ga_helper PR 3: createTextAttributesKey, deprecated before
+    233). The verifier writes the same line for a usage on every IDE."""
+    wt, target = state.get("worktree"), state.get("target_build")
+    ides = verified_ides(Path(wt) / "build" / "reports" / "pluginVerifier") if wt and target else []
+    if not ides:
+        return "", set()
+    oldest, newest = (f(ides, key=lambda ide: build_tuple(ide[1])) for f in (min, max))
+    if branch_of(oldest[1]) >= branch_of(target):
+        return "", set()
+    kinds = set(state.get("also_fix") or [])
+    on = lambda ide: {p["text"] for p in problems if p["kind"] in kinds and _report_ide(p.get("source")) == ide}
+    return "-".join(oldest), on("-".join(oldest)) & on("-".join(newest))
 
 
 def asks_for_cleanup(state) -> bool:
@@ -529,20 +569,42 @@ def build_fix_prompt(state, msg_file: str = COMMIT_MSG_FILE, notes_file: str = "
     if blocking:
         parts.append("Blocking problems:\n" + "\n".join(f"- [{p['kind']}] {p['text']}" for p in blocking))
     if usages:
+        oldest, old = oldest_ide_usages(state, problems + (state.get("start_problems") or []))
+        replaced = replaced_usages(state)
+        old_note = (f"Usages marked (old) are reported on {oldest}, the oldest verified IDE, too: they "
+                    "aren't new on the target. Replace one only with a drop-in that changes none of the "
+                    "above; otherwise leave it.\n") if old & set(usages) else ""
+        replaced_note = ("Usages marked (replaced) are gone since an earlier attempt of this branch. Keep them "
+                         "so, unless a reviewer concern below makes you revert one; then give it a reason too.\n"
+                         ) if replaced else ""
+        mark = lambda t: (" (old)" if t in old else "") + (" (replaced)" if t in replaced else "")
+        # ga_helper PR 3 (decisions, 2026-12-01): a restartable read and fallback color keys changed
+        # what callers and users got, and four attempts added machinery to restore it.
         parts.append(
             f"Must address: remove these {', '.join(kinds)} API usages. Use the replacement the "
             "notice names, chosen per call site as above. If it doesn't exist in the oldest build the "
-            "plugin supports, call it behind a version check, or leave the usage. Never raise the "
-            "supported build range to get rid of it.\n"
-            f"For every usage you leave, write {LEFTOVERS_FILE} in the repository root: a JSON array of "
+            "plugin supports, call it behind a version check, bridge with a sibling as step 3 allows, "
+            "or leave the usage. Never raise the supported build range to get rid of it.\n"
+            "Before replacing a usage, work out what its callers and users rely on: that it runs once, "
+            "how it is cancelled, which lock its results are delivered under, the defaults every color "
+            "scheme gets. A replacement that changes one of these fits only where nothing depends on it. "
+            "If keeping it would take new machinery (delivery bookkeeping, retries, per-scheme resource "
+            "files), leave the usage and give that reason: a usage left with a reason is an accepted "
+            "outcome, a rewrite that changes behaviour isn't.\n"
+            + old_note + replaced_note
+            + f"For every usage you leave, write {LEFTOVERS_FILE} in the repository root: a JSON array of "
             '{"usage": <number>, "reason": "<one sentence>"}.\n'
-            + "\n".join(f"{i}. {t}" for i, t in enumerate(usages, 1)))
+            + "\n".join(f"{i}. {t}{mark(t)}" for i, t in enumerate(usages, 1)))
     if review.get("concerns"):
         # ga_helper PR 3: rewriting the searcher for each round's concerns drew new ones every review.
+        revert = (" When a concern comes from what the replacement of a listed usage itself changes and no "
+                  "small change restores it, revert that call site and leave the usage with a reason instead. "
+                  "Never revert a fix for a blocking problem: correct it."
+                  if usages else "")
         parts.append("Reviewer concerns to address (about this branch's diff; fix a defect an earlier "
                      "attempt introduced even though the build passes). Answer each with the smallest change "
                      "that resolves it and keep the rest of the code as it is: rewritten code is reviewed "
-                     "again as new code and draws new concerns.\n"
+                     f"again as new code and draws new concerns.{revert}\n"
                      + "\n".join(f"- {c}" for c in review["concerns"]))
     if note:
         parts.append(f"Note from the maintainer: {note}")
@@ -602,7 +664,8 @@ class Review(BaseModel):
 
 
 # The intent criteria come from TerminaLinker PR 1 (see METHOD): this reviewer approved the renamed
-# blocking read as "behaviour unchanged" and suggested ReadAction.compute, deprecated on 263.
+# blocking read as "behaviour unchanged" and suggested ReadAction.compute, deprecated on 263. The
+# bridging-sibling exception: docs/decisions.md, 2026-12-01.
 REVIEW_SYSTEM = """You review a change to a JetBrains IDE plugin, made by a coding agent to fix what
 Plugin Verifier reported. A clean verifier run is required but proves little: judge whether each fix
 is the one the platform intends.
@@ -610,9 +673,13 @@ Request changes if any of these hold:
 - the change narrows supported builds, or uses APIs missing in older supported builds without a guard;
 - a deprecated, discouraged or internal API is replaced by code that does the same under another
   name (the deprecated function's body, an older overload, a sibling its docs discourage), unless
-  the commit message gives a reason for that call site that the notice or the platform docs allow;
+  the commit message gives a reason for that call site that the notice or the platform docs allow,
+  or it bridges: a public, non-deprecated sibling may stand in at a call site where a caller of that
+  call site, which you traced yourself, needs exactly the old behaviour and no replacement the notice
+  names keeps it on the oldest supported build (being on the EDT alone isn't enough). Judge every
+  bridged call site on its own: one that qualifies doesn't excuse the others;
 - a replacement is itself deprecated, internal, experimental or documented as one to avoid on the
-  target build;
+  target build, other than such a bridging sibling;
 - the latest commit message about a call site claims something about its callers, threads, locks or
   platform behaviour that the code or the platform sources contradict (commits are listed newest
   first, and a later one supersedes what an earlier one said);
@@ -675,8 +742,16 @@ def claude_reviewer_command(model: str, effort: str, read_dirs=()) -> list[str]:
 
 # The leftover sentence: in the PR 1 replay this reviewer, not shown the coder's reason for keeping
 # a blocking read on the EDT, requested changes and got the click handler rewritten as async.
+# The revert sentence: on ga_helper PR 3 its concerns about a restartable read and lost scheme
+# defaults were each answered with new machinery, which drew new concerns (decisions, 2026-12-01).
 REVIEW_CLEANUP = """This run also removes {kinds} API usages. A usage left in place is fine when the
-coder's reason for it holds up against the code and the platform sources."""
+coder's reason for it holds up against the code and the platform sources. Removing them is optional
+cleanup: when a concern comes from what the replacement of one of these usages itself changes (the
+code runs again or is cancelled differently, results arrive outside the lock they had, defaults some
+color schemes had are gone) and no small change restores that, ask in the concern to revert that call
+site and leave the usage with a reason; don't propose a new mechanism. Never ask to revert a fix for a
+blocking problem. A usage marked as reported on the oldest verified IDE too isn't new on the target:
+replacing it is fine only if nothing callers or users rely on changes."""
 
 
 def _report_branch(source: str) -> int:
@@ -694,12 +769,15 @@ def _notices(state) -> str:
     kinds = BLOCKING_KINDS | set(state.get("also_fix") or [])
     problems = sorted((p for p in state.get("start_problems") or [] if p["kind"] in kinds),
                       key=lambda p: (p["kind"] != "build", -_report_branch(p.get("source", ""))))
+    # Also the current problems: a pause block keeps one source per start problem, maybe not the oldest's.
+    oldest, old = oldest_ide_usages(state, problems + (state.get("problems") or []))
     lines, seen = [], set()
     for p in problems:
         text = ("\n  ".join(p["text"].splitlines()[-MAX_BUILD_LINES:]) if p["kind"] == "build" else p["text"])
         if (p["kind"], text) not in seen:
             seen.add((p["kind"], text))
-            lines.append(f"- [{p['kind']}] {text}")
+            mark = f" (reported on {oldest}, the oldest verified IDE, too)" if text in old else ""
+            lines.append(f"- [{p['kind']}] {text}{mark}")
     if len(lines) > MAX_NOTICES:
         lines = lines[:MAX_NOTICES] + [f"- ... {len(lines) - MAX_NOTICES} more"]
     return "\n".join(lines) or "- none"
@@ -707,7 +785,8 @@ def _notices(state) -> str:
 
 def _leftovers(state) -> str:
     left = goal_texts(state.get("problems", []), state.get("also_fix", []))
-    reasons = {u: r for u, r in (state.get("leftover_reasons") or {}).items() if u in left}
+    given = state.get("leftover_reasons") or {}
+    reasons = {u: r for u in left if (r := reason_for(given, u)) is not None}
     if not reasons:
         return ""
     return ("Usages the coder left in place, with its reasons:\n"

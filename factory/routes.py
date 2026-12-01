@@ -1,7 +1,7 @@
 """Edge routing. Pure functions of state, so the control flow is testable without LangGraph."""
 from __future__ import annotations
 
-from .repo_ops import goal_texts, has_blocking
+from .repo_ops import goal_texts, has_blocking, reason_for
 
 # 3 ran out on ga_helper's deprecated cleanup with real concerns left (PR 3, 2026-11-29); the job's
 # time guard (budget.py) keeps 5 within its 6 hours by pausing what doesn't fit.
@@ -91,7 +91,7 @@ def _after_clean_cleanup_verify(state) -> str:
     # up one the review could need (TerminaLinker PR 1 CI replay, 2026-11-25: attempt 2 changed nothing).
     reasons = state.get("leftover_reasons") or {}
     left = goal_texts(state.get("problems", []), state.get("also_fix", []))
-    explained = bool(left) and all(reasons.get(t) for t in left)
+    explained = bool(left) and all(reason_for(reasons, t) for t in left)
     if count and not explained and attempts_left(state) and (prev is None or count < prev):
         return "fix"
     if count < baseline:

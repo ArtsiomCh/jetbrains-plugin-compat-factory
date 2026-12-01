@@ -266,6 +266,72 @@ def test_fix_prompt_numbers_goal_usages_once():
     assert "internal X" not in prompt  # out of scope: only the also_fix kinds and blocking problems
 
 
+def _old_usage_state(tmp_path, ides=("IU-233.1", "IU-263.1")):
+    for ide in ides:
+        (tmp_path / "build" / "reports" / "pluginVerifier" / ide).mkdir(parents=True)
+    src = lambda ide: f"{ide}/plugins/p/1/deprecated-usages.txt"
+    problems = [{"kind": "deprecated", "text": "old key", "source": src(ides[0])},
+                {"kind": "deprecated", "text": "old key", "source": src(ides[-1])},
+                {"kind": "deprecated", "text": "new read", "source": src(ides[-1])},
+                {"kind": "experimental", "text": "untouched", "source": src(ides[0])}]
+    return {"worktree": str(tmp_path), "target_build": "263.1", "also_fix": ["deprecated"],
+            "problems": problems, "start_problems": problems}
+
+
+def test_usages_also_reported_on_the_oldest_ide_are_marked(tmp_path):
+    state = _old_usage_state(tmp_path)
+    only_old = {"kind": "deprecated", "text": "gone on 263", "source": "IU-233.1\\plugins\\p\\1\\d.txt"}
+    windows = {"kind": "deprecated", "text": "new read", "source": "IU-233.1\\plugins\\p\\1\\d.txt"}
+    assert agents.oldest_ide_usages(state, state["problems"]) == ("IU-233.1", {"old key"})
+    assert agents.oldest_ide_usages(state, [*state["problems"], only_old, windows]) == (
+        "IU-233.1", {"old key", "new read"})  # either separator; on the newest IDE too
+    prompt = build_fix_prompt(state)
+    assert "1. new read\n2. old key (old)" in prompt and "reported on IU-233.1, the oldest" in prompt
+    assert "[deprecated] old key (reported on IU-233.1, the oldest verified IDE, too)" in agents._notices(state)
+    assert "[deprecated] new read\n" in agents._notices(state) + "\n"
+
+
+@pytest.mark.parametrize("ides, worktree", [(("IU-263.0", "IU-263.1"), True), (("IU-233.1", "IU-263.1"), False)])
+def test_no_old_mark_without_an_older_branch_or_reports(tmp_path, ides, worktree):
+    state = _old_usage_state(tmp_path, ides)
+    if not worktree:
+        del state["worktree"]
+    assert agents.oldest_ide_usages(state, state["problems"]) == ("", set())
+    assert "(old)" not in build_fix_prompt(state) and "oldest verified IDE" not in build_fix_prompt(state)
+
+
+def test_cleanup_retry_may_revert_a_replacement():
+    concerns = {"review": {"concerns": ["A.kt:3 reruns the processor"]}}
+    usages = [{"kind": "deprecated", "text": "use A", "source": "s"}]
+    revert = "revert that call site and leave the usage"
+    assert revert in build_fix_prompt({"problems": usages, "also_fix": ["deprecated"], **concerns})
+    assert revert not in build_fix_prompt({"problems": [], **concerns})
+    # Every usage replaced: the list still numbers them, so a reverted one can get a reason.
+    state = {"problems": [], "start_problems": usages, "also_fix": ["deprecated"], **concerns}
+    prompt = build_fix_prompt(state)
+    assert revert in prompt and "1. use A (replaced)" in prompt and "Usages marked (replaced)" in prompt
+
+
+def test_replaced_usages_follow_those_left_and_match_cut_texts():
+    long = "Deprecated method " + "x" * 400
+    start = [{"kind": "deprecated", "text": t, "source": "s"} for t in ("use A", "use C", long[:300])]
+    state = {"also_fix": ["deprecated"], "start_problems": start,
+             "problems": [{"kind": "deprecated", "text": t, "source": "s"} for t in ("use B", long)]}
+    assert agents.goal_usages(state) == [long, "use B", "use A", "use C"]  # the cut one is still reported
+
+
+def test_a_reason_given_for_a_cut_text_counts_for_the_full_one():
+    from factory.repo_ops import reason_for
+    long = "Deprecated method " + "x" * 400
+    assert reason_for({long[:300]: "kept"}, long) == "kept"
+    assert reason_for({"Deprecated": "short key"}, long) is None  # only a pause block's cut
+    assert reason_for({long: ""}, long) == ""
+    state = {"also_fix": ["deprecated"], "leftover_reasons": {long[:300]: "kept"},
+             "problems": [{"kind": "deprecated", "text": long, "source": "s"}]}
+    assert f"`{long}`: kept" in agents._leftovers(state)
+    assert routes._after_clean_cleanup_verify({**state, "goal_baseline": 2, "goal_count": 1}) == "review"
+
+
 @pytest.mark.parametrize("extra, asks", [
     ({}, True),
     ({"problems_extra": [{"kind": "compatibility", "text": "gone API", "source": "s"}]}, False),

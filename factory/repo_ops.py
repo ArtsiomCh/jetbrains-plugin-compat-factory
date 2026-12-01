@@ -235,6 +235,18 @@ def goal_texts(problems: list[dict], kinds) -> set[str]:
     return {p["text"] for p in problems if p["kind"] in kinds}
 
 
+# A pause block keeps start_problems' texts this long (pause.render).
+START_TEXT_CHARS = 300
+
+
+def reason_for(reasons: dict[str, str], text: str) -> str | None:
+    """The coder's reason for leaving the usage `text`, or None. A usage it reverted on a resumed run was
+    numbered by its cut text from the pause block (agents.replaced_usages)."""
+    if text in reasons:
+        return reasons[text]
+    return next((r for k, r in reasons.items() if len(k) >= START_TEXT_CHARS and text.startswith(k)), None)
+
+
 # ---------------------------------------------------------------- guards on the agent's diff
 
 _DIFF_HEADER = re.compile(r'^diff --git "?a/(.*?)"? "?b/(.*?)"?$')

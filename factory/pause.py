@@ -10,7 +10,7 @@ import re
 import time
 from dataclasses import asdict, dataclass, field, fields
 
-from .repo_ops import BLOCKING_KINDS, CLEANUP_KINDS
+from .repo_ops import BLOCKING_KINDS, CLEANUP_KINDS, START_TEXT_CHARS
 
 LABEL = "compat-factory-paused"
 # Longer, the run hands the PR over: a weekly limit, or a pause nobody resumes.
@@ -80,7 +80,7 @@ def render(p: Paused) -> str:
     data["earlier_concerns"] = _cut(p.earlier_concerns, MAX_CONCERNS)
     data["leftover_reasons"] = {str(k)[:MAX_TEXT]: str(v)[:MAX_TEXT]
                                 for k, v in list(p.leftover_reasons.items())[:MAX_REASONS]}
-    data["start_problems"] = [{"kind": str(q.get("kind", "")), "text": str(q.get("text", ""))[:300],
+    data["start_problems"] = [{"kind": str(q.get("kind", "")), "text": str(q.get("text", ""))[:START_TEXT_CHARS],
                                "source": str(q.get("source", ""))[:200]} for q in p.start_problems[:60]]
     shrink = [
         lambda d: d.update(earlier_concerns=[]),

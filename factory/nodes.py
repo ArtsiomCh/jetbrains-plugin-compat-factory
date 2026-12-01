@@ -25,7 +25,7 @@ from .platform_sources import branch_of_coord, ensure_sources, is_complete, sour
 from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError, add_label,
                        build_scripts_changed, branch_prs, bump_gradle_properties, branch_of, build_tuple, comment_pr,
                        commit_all, commits_ahead, discard_changes, get_prop, goal_texts, guard_checks, handles_build,
-                       has_blocking, has_label, head_sha, ignored, labelled_prs, open_prs, parse_pr_url,
+                       has_blocking, has_label, head_sha, ignored, labelled_prs, open_prs, parse_pr_url, reason_for,
                        parse_verifier_reports, pr_view, remote_ref_exists, remove_label, run, sh, sh_stdout,
                        stage_all, tail, target_verified, untrusted_env, update_pr, verified_builds, verified_ides)
 
@@ -858,7 +858,7 @@ def _pr_body(state, header: str) -> str:
         reasons = state.get("leftover_reasons", {})
         if left:
             lines += ["", "**Left in place:**"]
-            lines += [f"- `{t}`: {reasons.get(t) or 'no reason given'}" for t in left[:50]]
+            lines += [f"- `{t}`: {reason_for(reasons, t) or 'no reason given'}" for t in left[:50]]
     leftover = [p for p in state.get("problems", []) if p["kind"] != "build"]
     if leftover:
         lines += ["", "<details><summary>Verifier findings</summary>", "", "```"]
