@@ -29,7 +29,7 @@ REPORT_KINDS = {
     "non-extendable-api-usages": "non-extendable",
 }
 
-# Kinds a manual run can ask the fixer to remove too (--also-fix); see docs/decisions.md.
+# Kinds a manual run can ask the fixer to remove too (--also-fix); see docs/design.md, "Cleanup runs".
 CLEANUP_KINDS = sorted(set(REPORT_KINDS.values()) - BLOCKING_KINDS)
 
 
@@ -68,7 +68,7 @@ AI_SECRETS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", 
 # and PATH (the workflow's notify step reads the factory step's outputs).
 GITHUB_COMMAND_FILES = ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
 # The directory the workflow uploads as an artifact (transcripts.py). Dropped like the command files:
-# build code shouldn't be pointed at it, though its path stays guessable (2026-11-24 accepted risks).
+# build code shouldn't be pointed at it, though its path stays guessable (docs/design.md, accepted risks).
 TRANSCRIPTS_ENV = "FACTORY_TRANSCRIPTS"
 
 

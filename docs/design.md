@@ -1,0 +1,363 @@
+# Design
+
+How the factory works now and why, by topic. Edit it in place when behaviour changes: this page states the
+current rules, not their history. How the code is laid out: [architecture.md](architecture.md). Running
+it: [operations.md](operations.md).
+
+## Principles
+
+- **Deterministic work stays deterministic.** Version bumps, verifier parsing, routing and the guards are
+  plain Python ([repo_ops.py](../factory/repo_ops.py), [routes.py](../factory/routes.py)), unit-tested
+  without an LLM or LangGraph.
+- **Agents are wrapped, not rebuilt.** The coder is Claude Code (`claude -p`) or Codex (`codex exec`) in
+  an isolated git worktree; the reviewer is a fresh read-only session of either. Both run on the CLI's own
+  login (a subscription), not an API key: `claude -p` with `ANTHROPIC_API_KEY` set bills the API instead.
+- **The generator doesn't grade itself.** The reviewer is a separate session, by default of another vendor
+  (CI: Claude codes, Codex reviews), plus hard guards the coder can't argue with ([Review](#review)).
+- **Merging is the gate.** Nothing reaches the default branch without a human merge.
+- **Auditable.** Every node appends to `history`, which is printed as the run goes, kept in the run log, and
+  summarised (first lines only) in the PR body.
+
+## Targets: every new build, recorded per build
+
+Targets are exact builds (`compat/263.7307.200`), not IDE versions: bugfix and EAP builds can break APIs
+too. A build counts as handled when tag `compat-checked/<build>` exists (verified clean, nothing to change)
+or a PR from its branch exists in any state, so a daily cron stays safe after a merge deletes the branch.
+A tag rather than a branch keeps the branch list clean. A closed, unmerged PR labelled
+`compat-factory-ignore` stops counting once its branch is gone, so a build can be rerun
+([operations](operations.md#rerun-a-build-keeping-its-pr)). While a compat PR for the same IDE version is
+open, newer builds of that version wait instead of opening a second PR.
+
+History: [check every build][h-1120-builds].
+
+## Verification must cover the target
+
+A clean verify counts only if Plugin Verifier wrote a report directory for the target build or a newer build
+of the same branch (`target_verified`, which checks the directory's name, not its contents); otherwise the problem kind is `unverified` and the run escalates instead of shipping or tagging
+an unchecked build. That is the plugin's setup, not the coder's to fix, so no attempt is spent on it. The
+factory names the target to Gradle as the property `compatFactoryTargetIde`, so the plugin's
+`pluginVerification` block can check exactly that build
+([operations](operations.md#verify-against-your-setup)).
+
+Blocking kinds are `build`, `compatibility`, `invalid-plugin` and `unverified`. Verify runs the plugin's
+tests only against the build it compiles with; test code is checked against the target by the reviewer.
+
+## Machine failures stop the run
+
+Gradle not starting (no JDK, a program that can't be launched), a full disk, or `verifyPlugin` resolving no
+IDE while the build scripts are unchanged from base raise `SetupError` (`status=setup_error`, exit 2): the
+coder can't fix them and would only escalate a pointless PR. A missing or rejected CLI login does the same.
+`--verify-only` exits 1 (`status=verify_problems`) on a failed build, a blocking problem or no report for
+the target.
+
+## Scope: runs stay on their task
+
+The coder gets the blocking problems, the `--also-fix` usages when asked for, the reviewer's concerns and
+the maintainer's note, and is told to leave everything else alone, even code that looks wrong. The reviewer
+sees only those problem kinds and judges by cause: each concern names a changed line and what it breaks,
+including unchanged callers it affects. Untouched code and notices the diff didn't cause are out of scope.
+Why: offered other notices "if small and safe", a coder spent capped attempts on unrequested cleanup, and a
+reviewer shown every notice rejected a clean fix over APIs the diff never touched.
+
+Hiding a usage from Plugin Verifier (reflection, string-based lookups, suppressions) is against the rules in
+every run.
+
+History: [scope][h-1127-scope].
+
+## Cleanup runs (`--also-fix`)
+
+A manual run can also remove non-blocking verifier kinds (`also_fix=deprecated`, any combination, or
+`all`; scheduled runs never set it). It differs from a compat run:
+- **Branch:** `compat-cleanup/<build>`. Its PRs don't mark the build handled or make daily runs wait; it
+  ignores the `compat-checked` tag and never pushes one. An open cleanup PR is skipped, not reused: the
+  worktree starts from base, so pushing to it would drop commits added to the PR.
+- **Not while blocked:** while blocking problems remain, the coder isn't asked to remove usages. The
+  baseline is the first clean verify; removals made earlier would go uncounted.
+- **Success** is fewer distinct goal usages than at that baseline, not zero: a replacement can be missing
+  on the oldest supported build. The coder writes a reason for each usage it leaves (`LEFTOVERS_FILE`), and
+  the PR body lists them. Fixing stops when an attempt removes nothing or every usage left has a reason.
+- **Keep the contract or leave the usage.** Before replacing a usage, the coder works out what callers and
+  users rely on: that it runs once, how it is cancelled, which lock results arrive under, the defaults each
+  colour scheme gets. A replacement that would need new machinery to keep that is not made; the usage stays
+  with a reason. A reviewer concern that comes from what a replacement changed asks to revert that call site,
+  not for a new mechanism. Why: answering such concerns with ever more machinery drew new concerns each round
+  until the attempts ran out. Neither applies to a fix for a blocking problem, which can't be left.
+- **Old usages:** a usage that the oldest verified IDE reports too isn't new on the target. Both prompts mark
+  it: replace it only with a drop-in that changes nothing callers rely on, else leave it. Marked, not
+  filtered, so goal counts, resume and no-progress logic stay the same.
+- **Reverted usages** are listed (marked replaced) so a revert can be given a reason. A revert raises the
+  count, so the run goes to review, not another attempt. If every removed usage is reverted, the count is
+  back at the baseline and the run ends without a PR, dropping any other fixes on the branch: only real
+  progress ships.
+- **No overwrites:** besides one run per repo at a time ([CI setup](#ci-setup)), the push checks again for
+  an open cleanup PR at another commit, so two cleanup runs can't overwrite each other's PR.
+- **No PR:** `nothing_to_fix` (exit 0) or `goal_not_met` (exit 1); neither pushes anything.
+
+History: [also-fix][h-1121], [contracts][h-1201].
+
+## Fixes follow the platform's intent
+
+Plugin Verifier finds the problems; a clean run is required but doesn't make a fix right. Both agents get
+the IntelliJ sources of the target and of the oldest supported build ([Platform sources](#platform-sources)).
+For each usage it changes, the coder reads the API's and its replacement's docs on both builds, finds every
+caller (including indirect ones) with its thread, lock and cancellation, and chooses per call site. The
+deprecated behaviour under another name (its body inlined, an older overload, a sibling the docs
+discourage) isn't a fix, unless the notice or docs allow it at that call site and the commit message says
+why. Why: a coder told only to pass the verifier swapped a deprecated blocking read for the same blocking
+read under another name, and the reviewer approved it as "behaviour unchanged".
+
+**Bridging sibling.** Where a caller of a call site needs exactly the old behaviour (one blocking read around
+a callback with side effects, which a restartable read would run again) and no replacement the notice names
+keeps it on the oldest supported build, a public, non-deprecated sibling may bridge the builds. The commit
+message cites the sibling on both builds, names the caller and says why each named replacement doesn't fit;
+being on the EDT alone isn't enough. The reviewer judges every bridged call site on its own, so one
+qualifying caller can't excuse a blanket rename. Leaving the deprecated call with a reason stays allowed;
+it keeps the verifier pointing at the successor for a later cleanup.
+
+The commit body (up to 40 lines) gives the reasoning per call site, and the reviewer checks those claims
+against the code and the sources.
+
+History: [platform intent][h-1122-intent], [keep with a reason][h-1125], [bridging][h-1201].
+
+## Platform sources
+
+`com.jetbrains.intellij.idea:idea:<build>:sources` (`ideaIU`/`ideaIC` before 253) from JetBrains' releases
+repository, for the target and for the oldest supported branch: the lowest of the oldest verified IDEA
+build, `platformVersion` and `pluginSinceBuild`. A build without published sources falls back to its IDE
+version. Downloaded only before an agent runs (~190 MB per build, ~340 MB unpacked), cached in
+`FACTORY_PLATFORM_SOURCES`, and made read-only, because the coder's `acceptEdits` covers `--add-dir`
+directories. Any failure runs without sources, and the prompts then say so. No `actions/cache`: most
+scheduled runs never reach an agent.
+
+Not done: web access to GitHub sources (a wider prompt-injection surface; the jar has the same code), a
+clone of intellij-community (larger and slower).
+
+## Coder attempts
+
+- **Limits:** 70 minutes per attempt, and for the built-in claude coder 160 turns. A claude attempt that
+  hits the turn limit is resumed once with 20 turns, told to finish or undo what's in progress and write its
+  message; its time comes out of the attempt's. A cap stops claude cleanly with its JSON, where a timeout
+  kills it. A Codex or custom (`FACTORY_AGENT_CMD`) coder has no turn cap and no wrap-up.
+- **Unfinished attempts are discarded** back to the commit they started from: turn limit (after the
+  wrap-up), timeout, usage limit, API error. Half-done edits are never committed; they go to the run's
+  artifact as `attempt-N/edits.patch` instead. Edits already in the worktree when an attempt starts (the
+  maintainer's, at the gate) are committed first, so a discard can't take them. A coder that commits itself
+  has its commits folded back into staged changes, so they get the same checks.
+- **Commit messages** come from the coder, written to a file named per call: a subject and a body, both
+  required, checked before the factory cuts a long subject or adds its `Factory-Attempt` trailer. If either
+  is missing, the built-in claude coder's session is resumed once with no tools and asked for the message;
+  otherwise, or for another coder, the edits are discarded. Each attempt stays its own commit, so a reviewer-driven reversal stays visible.
+- **Working notes:** each attempt keeps notes (platform facts with file:line, callers traced, approaches that
+  failed) in a fresh `.factory-notes-<hex>.md`, read and deleted before staging. The next attempt gets them,
+  marked unchecked. Why: every attempt started cold and read the same files again. Not kept in a paused PR,
+  whose body is as readable as the repository.
+- **Working style** the prompt asks for: problems one at a time, each finished and compiling before the
+  next (so a wrap-up starts from complete changes); search before reading and read line ranges (each turn
+  re-sends the whole context); check with `./gradlew test` and run `verifyPlugin` once before finishing a
+  verifier fix. The factory verifies again after every attempt.
+
+History: [commit messages][h-1122-messages], [unfinished attempts][h-1127-scope], [wrap-up][h-1128],
+[notes][h-1130].
+
+## Review
+
+- **Guards** run on the whole diff and can't be argued with: no since-build change, no `failureLevel`
+  change, no `.github/` or agent-configuration edits (`CLAUDE.md`, `AGENTS.md`, `AGENTS.override.md`,
+  `.claude/`, `.codex/`, `.agents/`, `.mcp.json`), no deleted, moved-out, disabled or removed tests. They are
+  line heuristics (`guard_checks`): they catch the obvious cases and the reviewer covers the rest. When they
+  fail, no model review runs, since a flagged instruction file could steer it.
+- **Model review:** a fresh read-only session with a JSON output schema: `codex exec` in a clean checkout of
+  HEAD (it reads only committed instruction files, which the guards reject), or `claude -p --safe-mode` with
+  only Read, Glob and Grep and 50 turns. Each call has 30 minutes. It gets the problems from before the fix (target first, deduplicated), the
+  coder's reasons for usages left, the commit messages newest first (as data, not instructions), the
+  verified IDEs and the platform sources. Its criteria cover renamed deprecated behaviour, replacements that
+  are themselves deprecated or discouraged on the target, claims the sources contradict, and behaviour
+  changed beyond the fix. Each concern must be something to change before merging, with a trigger a real
+  caller can produce; lesser observations go in the summary.
+- **Bump-only:** when no agent ran and the branch's whole change is exactly the factory's version bump, the
+  guards decide alone.
+- **Nothing new, same verdict:** when neither HEAD nor the leftover reasons changed since the last review,
+  its verdict stands. A second look at the same diff could approve what the first rejected.
+- **Focused re-reviews:** after a model review that requested changes, the next gets those concerns, the
+  concerns of re-reviews since the last full one, the branch's file list, the diff since the reviewed commit
+  and the branch's whole change to the files that diff touches. It repeats each unresolved concern, judges
+  what the changes since break, and summarises the whole branch, since the PR shows only the last summary.
+  In a cleanup run it rechecks every leftover reason, since the coder may have changed any. A full review instead: the first one, after an approval, after a guard-only
+  rejection, when the reviewed commit left the branch or a merge came in, or when the diffs would exceed
+  60,000 characters.
+- **Cheaper re-reviewer:** a focused re-review may run on `FACTORY_REREVIEWER`; its approval is confirmed by
+  `FACTORY_REVIEWER`, so every approval comes from the main model unless that can't run (its quota, the
+  job's time, two failures; logged).
+- **Diff cap:** a full review sees the first 60,000 characters of the diff (`MAX_DIFF_CHARS`); a larger PR
+  has no full-diff model review before the maintainer's.
+
+Not done: Codex's automatic GitHub PR review as the second vendor (it lacked the sources and verifier
+evidence and missed a real problem; removed).
+
+History: [platform intent][h-1122-intent], [no Codex PR review][h-1126], [re-review][h-1127-rereview],
+[bump-only][h-1127-usage], [cheaper re-reviewer][h-1130].
+
+## Bounded loops
+
+`max_fix_attempts` (default 5) covers build failures and review concerns alike; then the run escalates as a
+draft PR. A review loop that stops converging escalates earlier: when the last two re-reviews raised no fewer
+concerns than the review before each (`routes.stalled`), more rounds only buy new concerns. Counts, not
+concern identity, since a reviewer rewords what it repeats. A maintainer's revise and a full review start a
+new series. The coder is told to answer each concern with the smallest change: rewritten code is reviewed
+again as new code.
+
+History: [5 attempts][h-1129-time], [stall rule][h-1130].
+
+## Human gate
+
+Locally, `human_gate` calls `interrupt()`: the run is checkpointed in SQLite and resumed later with
+`approve`, `revise` (with a note), `reject` or `retry_review`. In CI (`--auto-gate`) there is no interrupt:
+an approved change opens a PR ready for review, and merging it is the gate. Escalations are drafts titled
+`[needs human]`.
+
+History: [normal PRs][h-1120-prs].
+
+## An unavailable AI never loses the work
+
+- **Reviewer:** any failure of the call or its verdict is caught in `review` and retried once (not a usage
+  limit or a login error). Then the run escalates as a draft, pauses at a usage limit on CI, or stops at the
+  gate locally. It never goes to `fix`, since nothing would check the result. The last review that ran stays
+  for the next re-review.
+- **Coder:** a usage limit ends the attempts; the routes ship what the branch has. A branch holding only the
+  factory's bump ends `agent_unavailable` with no PR or tag, since a bump-only draft would stop scheduled runs
+  from retrying the build.
+- **Quota back pressure:** before each coder attempt and model review the factory reads that CLI's quota
+  ([quota.py](../factory/quota.py)). At `FACTORY_QUOTA_THRESHOLD` percent (default 75) of either window the
+  call uses `FACTORY_AGENT_FALLBACK` / `FACTORY_REVIEWER_FALLBACK`; the reviewer also falls back once a window
+  of a day or more runs `FACTORY_QUOTA_PACE_SLACK` points (default 10) ahead of an even spend. At the limit
+  the call isn't made. A failed reading changes nothing. Not done for the coder's pace: a weaker coder can
+  take more attempts and spend what the switch saved.
+
+History: [unavailable AI][h-1129-unavailable], [pace][h-1130].
+
+## Pause and resume (CI)
+
+On a CI run, a confirmed usage limit with work on the branch (a reviewer at its limit, or a coder at its
+limit with attempts left), or a phase the job has no time for, goes to `pause`: a draft labelled
+`compat-factory-paused` with a readable note and a hidden state block ([pause.py](../factory/pause.py)):
+target, attempts used, goal baseline, last review, leftover reasons, the AI and its reset time, the first
+pause time and the pushed head. Code isn't in the block: it comes from the branch and is verified and
+reviewed again.
+- **Pick-up:** with no new build to check, a nightly run (`--paused due`) takes the oldest paused draft whose
+  reset has passed; a manual run without inputs (`--paused any`) takes one at once. The run starts from the
+  PR head, merges a moved base in (merged, not rebased, so reviewed commits keep their hashes), verifies, and
+  follows the normal routes with the attempts left. The trigger is the nightly run, not the reset time: the
+  coder's subscription is kept free in the day.
+- **Publishing a resumed PR** records the commit about to be pushed and this run's progress in the block
+  first, pushes with a lease on the head it started from, then updates title and body, marks it ready, and
+  removes the label and the block last. A run that dies before marking it ready leaves the PR resumable, its
+  push recognised and its attempts counted; one that dies after leaves a finished PR whose label and block
+  the maintainer removes. When `gh pr ready` fails, the run comments asking the maintainer to mark it ready.
+- **Hand-over** (label removed, a comment that mentions the owner): a merge conflict, a head the factory
+  didn't push, a PR retargeted to another base, an unreadable block, more than 7 days paused, or a resumed
+  run that would end without a PR. Removing the label, closing or marking it ready takes it over silently.
+
+Not done: restoring the SQLite checkpoint (it holds the old runner's paths), a branch without a PR (the next
+run overwrites it), authenticating the block (a hand edit can change timing or PR text, not code).
+
+History: [pause][h-1129-pause].
+
+## CI job time
+
+GitHub kills a job at 360 minutes, and the runner's commits with it. The workflow sets
+`FACTORY_JOB_DEADLINE`, and before each phase the run checks what's left against what the phase needs plus
+what follows it ([budget.py](../factory/budget.py)): an attempt at least 25 minutes, then its message
+recovery, a verify, a review and publishing. Timeouts are cut to fit. An attempt or verify cut by the
+deadline counts as time, not as an attempt or a build failure. A phase that can't start pauses the work
+(role `time`, due on the next nightly run), also on a bump-only branch once attempts were spent, so a build
+too hard for one job isn't restarted every night. With nothing beyond the bump and no attempt spent, the run
+ends `out_of_time` (a resumed one hands its draft over).
+
+History: [time guard][h-1129-time].
+
+## Agent code runs without publish rights
+
+The agents and Gradle get an environment without the GitHub token or the Actions command-file variables
+(`untrusted_env`); CI checkouts don't persist credentials, and pushes go through `gh auth setup-git`. The
+Claude reviewer runs with `--safe-mode`, so hooks or a `CLAUDE.md` the coder wrote don't load; the Codex
+reviewer works in a clean checkout of HEAD.
+
+Accepted risks (the defences are the guards, the reviewer and the human merge):
+- Code in the `compat` job, including Gradle code the coder edited, runs as the same user and can read that
+  job's secrets (the AI logins, `FACTORY_GH_TOKEN`), replace the agent programs, or leave processes and
+  `$GITHUB_PATH`/`$GITHUB_ENV` lines that outlive the factory step. The allowlist of the coder's tools
+  doesn't confine what it reads ([gotchas](gotchas.md)).
+- The Codex secret-writer PAT is kept out of that job (see [CI setup](#ci-setup)); with it, code could rewrite
+  the environment's secrets, which is also why the factory repository is written into the workflow rather
+  than read from a variable.
+- The run's artifact keeps the coder's transcripts with known secret values redacted. A public plugin repo
+  should drop that upload step.
+- A refreshed Codex login lost before it is saved spends the stored one, and CI then needs a new login
+  ([operations](operations.md#log-codex-in-for-ci)). In `codex-login` that takes a runner lost between the
+  refresh and the save; in `compat` a refresh after a 401 mid-run is never saved, which the 2-day refresh
+  margin makes unlikely.
+
+History: [CI login and risks][h-1124-codex], [notify step][h-1127-notify], [transcripts][h-1128].
+
+## CI setup
+
+- **Workflow template** in [templates/](../templates/compat-factory.yml), copied into each plugin repo's
+  `.github/workflows/`: in this repo's own `.github/workflows/` it would run here, without secrets. Copies
+  are updated by hand.
+- **Detect first:** a `run.py detect` step decides whether there is a build to check; freeing disk, Java and
+  the factory run only when there is work, so a day with nothing new takes ~30 s.
+- **Secrets** live in a `compat-factory` environment that only the default branch may use, so workflows on
+  other branches (the compat PRs) can't read them; the job uses `deployment: false`, which keeps the branch
+  rule without listing runs under Deployments. Environment secrets are read when each job starts, not once
+  per run, so a queued run doesn't start with a refresh token already spent. Both behaviours are
+  undocumented by GitHub and were tested.
+- **One run per repo at a time:** the workflow's `concurrency` group queues runs instead of overlapping
+  them. Two runs would refresh the same one-use Codex login and could force-push over each other's branch.
+- **Codex login:** one ChatGPT login per plugin repo in the `CODEX_AUTH_JSON` secret
+  ([codex_login.py](../factory/codex_login.py)). Every refresh spends the old refresh token, so a separate
+  `codex-login` job restores it daily, refreshes it when the access token has 2 days or less left, and
+  saves it back with a PAT only that job has; it first proves the PAT can write (`CODEX_SAVE_PROBE`). The
+  `compat` job then restores the saved login and never refreshes mid-run. OpenAI excludes public repos from
+  this setup, so a public plugin repo reviews with Claude instead.
+- **Notification:** PRs are opened with the maintainer's PAT, and GitHub doesn't notify anyone of their own
+  actions, so the workflow's last step comments on a new PR as github-actions[bot] and mentions the owner.
+- **Windows-only plugin tests** are guarded in the plugin repo rather than run on a Windows runner (twice the
+  minutes on private repos). CI never checks Windows path handling.
+
+Not done: an API key or Codex access tokens (pay per use, or Business/Enterprise only), a GitHub App as PR
+author (a key per repo, and its token lasts 1 hour while a run takes up to 6).
+
+History: [template][h-1120-template], [Windows][h-1120-windows], [detect first][h-1124-detect],
+[Codex login][h-1124-codex], [notify][h-1127-notify].
+
+## Observability
+
+Each coder attempt logs its turns, minutes, tokens per model and a tool count; each review its tokens (and
+for Codex its command count); each verify its minutes. Usage goes on a history entry's second line, so the
+PR body's log shows only the outcome. The coder's session transcripts, discarded attempts' edits and the
+Codex reviewer's event streams go to the `coder-transcripts` artifact for 7 days, known secret values
+redacted ([operations](operations.md#see-what-the-coder-and-the-reviewer-did-on-ci)).
+
+History: [usage][h-1127-usage], [transcripts][h-1128].
+
+[h-1201]: history.md#2026-12-01-in-a-cleanup-a-replacement-must-keep-what-callers-rely-on-or-the-usage-stays-a-non-deprecated-sibling-may-bridge-a-missing-successor
+[h-1130]: history.md#2026-11-30-spend-less-quota-per-pr-stop-stalled-review-loops-carry-notes-between-attempts-re-review-on-sol-pace-the-reviewer
+[h-1129-time]: history.md#2026-11-29-5-fix-attempts-with-a-guard-on-the-ci-jobs-time
+[h-1129-pause]: history.md#2026-11-29-work-stopped-by-a-usage-limit-waits-in-a-labelled-draft-a-later-nightly-run-continues-it
+[h-1129-unavailable]: history.md#2026-11-29-an-unavailable-ai-never-loses-the-runs-work-quota-readings-switch-to-cheaper-models
+[h-1128]: history.md#2026-11-28-a-capped-attempt-is-resumed-once-to-finish-the-cap-is-160-turns-the-coders-transcripts-are-kept
+[h-1127-notify]: history.md#2026-11-27-a-new-pr-gets-a-comment-from-github-actionsbot-that-mentions-the-repo-owner
+[h-1127-rereview]: history.md#2026-11-27-a-re-review-gets-the-previous-concerns-and-what-changed-since-not-the-whole-branch
+[h-1127-usage]: history.md#2026-11-27-runs-log-their-token-usage-the-coder-leaves-the-final-verify-to-the-factory-a-bump-only-change-gets-no-model-review
+[h-1127-scope]: history.md#2026-11-27-runs-stay-on-the-task-they-were-started-for-every-commit-says-what-and-why
+[h-1126]: history.md#2026-11-26-no-codex-github-review-of-the-factorys-pr
+[h-1125]: history.md#2026-11-25-keep-a-deprecated-call-whose-replacement-is-missing-on-the-oldest-supported-build-with-a-reason
+[h-1124-codex]: history.md#2026-11-24-ci-reviews-with-codex-on-its-own-chatgpt-login-all-ci-secrets-move-to-a-branch-restricted-environment
+[h-1124-detect]: history.md#2026-11-24-ci-detects-before-the-slow-setup
+[h-1122-intent]: history.md#2026-11-22-agents-read-the-platform-sources-and-are-judged-on-the-platforms-intent
+[h-1122-messages]: history.md#2026-11-22-the-coding-agent-writes-the-commit-messages
+[h-1121]: history.md#2026-11-21-manual-runs-can-also-remove-non-blocking-verifier-findings---also-fix-workflow-input-also_fix
+[h-1120-prs]: history.md#2026-11-20-ci-opens-normal-prs-not-drafts
+[h-1120-builds]: history.md#2026-11-20-check-every-new-build-recorded-per-build
+[h-1120-windows]: history.md#2026-11-20-windows-only-plugin-tests-are-guarded-in-the-plugin-repo-not-run-on-a-windows-runner
+[h-1120-template]: history.md#2026-11-20-workflow-template-lives-in-templates-copied-into-each-plugin-repo

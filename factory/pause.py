@@ -1,5 +1,5 @@
 """A paused run: when an AI is at its usage limit, the work waits in a draft PR labelled LABEL, and the
-next nightly run picks it up (docs/decisions.md, 2026-11-29). The PR body carries the state Git can't
+next nightly run picks it up (docs/design.md, "Pause and resume"). The PR body carries the state Git can't
 give back, as a hidden JSON block the factory writes. Only the maintainer can edit a private repo's
 PR body; a hand-edited block can change when the run resumes, its attempts left or the PR text, not
 the code, which comes from the branch and is verified and reviewed again."""

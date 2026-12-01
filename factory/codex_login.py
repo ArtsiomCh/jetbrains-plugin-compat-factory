@@ -2,7 +2,7 @@
 
 Every refresh rotates the refresh token and spends the old one, so the refreshed auth.json has to go
 back into the secret before the next run restores it; a lost write-back means a new `codex login`
-(docs/operations.md). Why CI does it this way: docs/decisions.md, 2026-11-24.
+(docs/operations.md). Why CI does it this way: docs/design.md, "CI setup".
 
     python -I -m factory.codex_login restore   # CODEX_AUTH_JSON -> $CODEX_HOME/auth.json; due=true|false
     python -I -m factory.codex_login probe     # prove GH_TOKEN can write the environment's secrets

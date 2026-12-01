@@ -1,0 +1,125 @@
+# Architecture
+
+How the code is laid out and how a run moves through it. Why each rule exists: [design.md](design.md).
+The graph's fields and edges are defined once, in [state.py](../factory/state.py) and
+[graph.py](../factory/graph.py); this page doesn't copy them.
+
+## The graph
+
+Every edge of [graph.py](../factory/graph.py); the routing functions are in [routes.py](../factory/routes.py).
+
+```mermaid
+flowchart TD
+    S([start]) --> D[detect_target]
+    D -->|build handled, or nothing due| DONE([done])
+    D -->|paused draft to give up| HO([hand_over])
+    D --> W[prepare_worktree]
+    W -->|resumed PR pushed to, or base conflicts| HO
+    W --> B[bump_versions] --> V[verify]
+    V -->|clean, changes| R[review]
+    V -->|clean, nothing committed| NC([no_changes])
+    V -->|cleanup: no progress| CD([cleanup_done])
+    V -->|problems, attempts left| F[fix]
+    V -->|unverified target, or out of attempts| E([escalate])
+    F --> V
+    F -->|coder at its limit, nothing to ship| AU([agent_unavailable])
+    R -->|concerns, attempts left, not stalled| F
+    R -->|local| G{{human_gate}}
+    R -->|CI, approved| P([open_pr])
+    R -->|CI, rejected, stalled or reviewer failed| E
+    G -->|approve| P
+    G -->|revise + note| F
+    G -->|retry_review| R
+    G -->|reject| DONE
+    V & R -.->|CI: usage limit or job time, work on the branch| PA([pause])
+    F -.->|CI: job time, work on the branch| PA
+    V & F & R -.->|job time, nothing worth a PR| OT([out_of_time])
+    V & F & R -.->|resumed run ending without a PR| HO
+```
+
+Terminal nodes set `status` and, where something is published, `pr_url`. `run.py` maps statuses to exit
+codes (0 done, 1 `goal_not_met` / `agent_unavailable` / `out_of_time` / `verify_problems`, 2
+`setup_error`).
+
+## Flows
+
+**Detect.** `detect_target` picks the target: the latest build on the channel (or `--target-build`), skipped
+when its tag or a PR from its branch exists or a same-version compat PR is open ([Targets](design.md#targets-every-new-build-recorded-per-build)).
+A cleanup run (`also_fix`) uses its own branch prefix and skips only an open cleanup PR. With nothing new and
+`resume_mode` set, it picks a paused draft instead (`_pick_paused`), or the one the workflow's detect step
+pinned (`resume_pr`). `run.py detect` runs the same node alone so CI can skip its slow setup.
+
+**Prepare and bump.** `prepare_worktree` makes a fresh git worktree next to the plugin repo
+(`.compat-worktrees/<repo>-[cleanup-]<build>`) from `origin/<base>`, or, when resuming, from the paused PR's
+head, merging a moved base in. `bump_versions` widens `pluginUntilBuild` (and `platformVersion` when given)
+in `gradle.properties` and commits that.
+
+**The fix loop.** `verify` runs `./gradlew buildPlugin test verifyPlugin` (or `verify_cmd`) with the target
+in `compatFactoryTargetIde`, parses the verifier reports into `problems`, and for a cleanup run counts the
+goal usages (`goal_baseline`, `goal_prev`, `goal_count`). `fix` reads the coder's quota, downloads platform
+sources, builds the prompt (`agents.build_fix_prompt`) and runs the coder (`agents.run_coding_agent`). It
+then reads the message, notes and leftovers files the coder wrote, and commits one attempt or discards it.
+`review` runs the guards and, unless they fail, a model review (`agents.review_diff`): a full review or a
+focused re-review (`_previous_review`), possibly on a cheaper model whose approval the main reviewer
+confirms. The routes loop until the review approves, attempts run out, or the review loop stalls.
+
+**Gate and publish.** Locally, `human_gate` interrupts with the diffstat and the review; `run.py resume`
+answers it. On CI (`auto_gate`) an approval goes straight to `open_pr`. `open_pr` and `escalate` push the
+branch with a lease and open a PR (escalations as drafts); the body comes from `_pr_body` (review, usages
+removed and left, the factory log). `no_changes` pushes the `compat-checked/<build>` tag on CI.
+
+**Pause and resume.** When a usage limit or the job's clock stops work that is worth keeping, `pause` opens
+(or updates) a draft labelled `compat-factory-paused` whose body ends in a hidden state block
+([pause.py](../factory/pause.py)). A later run's `detect_target` restores the run state from that block,
+`prepare_worktree` checks the head is the factory's last push, and the normal flow continues. Publishing a
+resumed PR goes through `_publish_resumed`, ordered so a crash at any step leaves it resumable. A resumed
+draft the factory can't continue goes to `hand_over`.
+
+## Modules
+
+| File | Responsibility | Side effects |
+|---|---|---|
+| [graph.py](../factory/graph.py) | Wires nodes and edges; retry policies for network-bound nodes | none |
+| [routes.py](../factory/routes.py) | Edge routing as pure functions of state; attempt budget, stall rule | none |
+| [state.py](../factory/state.py) | `FactoryState`: inputs, working state, `history` (append-only) | none |
+| [nodes.py](../factory/nodes.py) | The graph's nodes, in flow order; PR bodies, titles and publishing | git, gh, Gradle, agents |
+| [agents.py](../factory/agents.py) | Coder and reviewer CLI commands, their prompts, commit-message handling, the review verdict | runs `claude` / `codex` |
+| [repo_ops.py](../factory/repo_ops.py) | Deterministic helpers: version bump, verifier report parsing, guards, git and gh wrappers, `untrusted_env` | git, gh |
+| [quota.py](../factory/quota.py) | Reads each CLI's usage windows; picks the main or fallback model | one Haiku turn (claude), app-server call (codex) |
+| [budget.py](../factory/budget.py) | The CI job's remaining time and per-phase reserves | none |
+| [pause.py](../factory/pause.py) | The paused PR's state block: render, parse, restore, eligibility | none |
+| [platform_sources.py](../factory/platform_sources.py) | Downloads and caches IntelliJ sources per branch, read-only | network, disk cache |
+| [transcripts.py](../factory/transcripts.py) | Copies coder transcripts, edits patches and reviewer events to the artifact, redacted; tool counts | artifact directory |
+| [codex_login.py](../factory/codex_login.py) | CI's Codex login: restore, probe, refresh, save, upload | GitHub secrets |
+| [jetbrains.py](../factory/jetbrains.py) | Latest build and release version from JetBrains' releases feed | network |
+| [run.py](../run.py) | CLI: `start`, `resume`, `detect`; SQLite checkpoints; exit codes; step outputs for CI | |
+| [templates/compat-factory.yml](../templates/compat-factory.yml) | The workflow each plugin repo copies: `codex-login` job, then `compat` (detect, setup, factory run, notify, artifact) | |
+| [langgraph.json](../langgraph.json) | The graph for `langgraph dev` and LangSmith Deployment | |
+
+## Files the coder writes
+
+The coder isn't asked to commit; a coder that does (Codex's `--full-auto`, a custom one) has its commits
+folded back into staged changes. It writes, in the worktree root, files the factory reads and deletes before
+staging: the commit message (`.factory-commit-msg-<hex>`) and working notes (`.factory-notes-<hex>.md`),
+named per call so a tracked or stale file is never read, and in a cleanup run the reasons for usages it
+leaves (`.cleanup-leftovers.json`, a fixed name, read only when the prompt asked for it).
+
+## Tests
+
+`pytest` runs without agents or network: [conftest.py](../tests/conftest.py) puts failing `claude` and
+`codex` stubs first on `PATH`. Real git with local bare remotes stands in for GitHub; `gh` and the agents are
+faked.
+
+| Test file | Covers |
+|---|---|
+| test_repo_ops.py | bump, verifier parsing, routes |
+| test_branch_steps.py | verify, fix and review on a real branch |
+| test_cleanup.py | `--also-fix` runs end to end, their prompts |
+| test_agents_codex.py | agent commands, reviewer prompts and verdicts |
+| test_pause.py | state block, routes, pick-up, resumed worktree, publishing |
+| test_budget.py, test_quota.py | job time guard, quota readings and fallback |
+| test_platform_sources.py | source roles, download, cache |
+| test_transcripts.py | transcript copy and redaction |
+| test_codex_login.py | CI login restore, refresh, save |
+| test_infra.py | detect, worktree, verify setup errors, coder runs and wrap-up, guards, process/git/gh plumbing |
+| test_run.py | the CLI |

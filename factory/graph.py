@@ -1,4 +1,4 @@
-"""Wiring: nodes + edges (see README for the diagram).
+"""Wiring: nodes + edges (diagram: docs/architecture.md).
 
 detect_target -> prepare_worktree -> bump_versions -> verify
 detect_target -> hand_over (a paused draft the factory gives up) | done (nothing to do)

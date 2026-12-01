@@ -351,7 +351,7 @@ RULES = (
 
 # TerminaLinker PR 1 (2026-11-22): told only to make verifyPlugin pass, the coder replaced the
 # deprecated runReadAction helper with Application.runReadAction(Computable), the same blocking read
-# that 263's Javadoc tells plugins to avoid. The exception in step 3: docs/decisions.md, 2026-12-01.
+# that 263's Javadoc tells plugins to avoid. The exception in step 3: docs/design.md, "Bridging sibling".
 METHOD = (
     "Plugin Verifier finds the problems. A clean run is required, but it doesn't make a fix right. "
     "For each API usage you change:\n"
@@ -578,7 +578,7 @@ def build_fix_prompt(state, msg_file: str = COMMIT_MSG_FILE, notes_file: str = "
                          "so, unless a reviewer concern below makes you revert one; then give it a reason too.\n"
                          ) if replaced else ""
         mark = lambda t: (" (old)" if t in old else "") + (" (replaced)" if t in replaced else "")
-        # ga_helper PR 3 (decisions, 2026-12-01): a restartable read and fallback color keys changed
+        # ga_helper PR 3 (docs/design.md, "Cleanup runs"): a restartable read and fallback color keys changed
         # what callers and users got, and four attempts added machinery to restore it.
         parts.append(
             f"Must address: remove these {', '.join(kinds)} API usages. Use the replacement the "
@@ -665,7 +665,7 @@ class Review(BaseModel):
 
 # The intent criteria come from TerminaLinker PR 1 (see METHOD): this reviewer approved the renamed
 # blocking read as "behaviour unchanged" and suggested ReadAction.compute, deprecated on 263. The
-# bridging-sibling exception: docs/decisions.md, 2026-12-01.
+# bridging-sibling exception: docs/design.md, "Bridging sibling".
 REVIEW_SYSTEM = """You review a change to a JetBrains IDE plugin, made by a coding agent to fix what
 Plugin Verifier reported. A clean verifier run is required but proves little: judge whether each fix
 is the one the platform intends.
@@ -743,7 +743,7 @@ def claude_reviewer_command(model: str, effort: str, read_dirs=()) -> list[str]:
 # The leftover sentence: in the PR 1 replay this reviewer, not shown the coder's reason for keeping
 # a blocking read on the EDT, requested changes and got the click handler rewritten as async.
 # The revert sentence: on ga_helper PR 3 its concerns about a restartable read and lost scheme
-# defaults were each answered with new machinery, which drew new concerns (decisions, 2026-12-01).
+# defaults were each answered with new machinery, which drew new concerns (docs/design.md, "Cleanup runs").
 REVIEW_CLEANUP = """This run also removes {kinds} API usages. A usage left in place is fine when the
 coder's reason for it holds up against the code and the platform sources. Removing them is optional
 cleanup: when a concern comes from what the replacement of one of these usages itself changes (the
@@ -807,7 +807,7 @@ def _verified_note(state) -> str:
             "code against the target's platform sources yourself.")
 
 
-# Why and when: docs/decisions.md, 2026-11-27, "A re-review gets the previous concerns".
+# Why and when: docs/design.md, "Review" (focused re-reviews).
 REREVIEW = """This is a re-review. The previous review of this branch (at {sha}) requested changes:
 {concerns}
 {earlier}Decide for each concern whether it is resolved. Repeat each unresolved one in concerns and
