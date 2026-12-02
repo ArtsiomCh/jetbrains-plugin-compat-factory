@@ -11,6 +11,8 @@
   python run.py detect --repo . --base main   # CI: is there a build to check? Prints work=true|false
   python run.py start  --repo . --auto-gate --intent w.json   # CI: record the GitHub write instead of doing it ...
   python run.py publish --intent w.json                         # ... and do it in a later step
+  python run.py prepare --repo . --paused due --out prep/   # detect, fetch, worktree: the part that needs GitHub ...
+  python run.py start --from-prep prep/ --repo work/plugin --auto-gate --intent w.json   # ... the rest, offline
 
 Exit codes: 0 done (including a PR, a draft escalation, a pause, a hand-over or a recorded write), 1 goal_not_met (--also-fix removed
 nothing), agent_unavailable or out_of_time (the coder's usage limit or the CI job's time ran out
@@ -29,14 +31,15 @@ import time
 import uuid
 from pathlib import Path
 
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
-from factory import publish
+from factory import prep, publish
 from factory.agents import parse_spec
 from factory.graph import build_graph, transient
-from factory.nodes import detect_target
-from factory.repo_ops import CLEANUP_KINDS, SetupError, has_blocking, parse_also_fix
+from factory.nodes import detect_target, worktree_path
+from factory.repo_ops import CLEANUP_KINDS, SetupError, default_branch, has_blocking, parse_also_fix
 from factory.routes import DEFAULT_MAX_FIX_ATTEMPTS
 
 FAILED_STATUSES = {"goal_not_met", "verify_problems", "agent_unavailable", "out_of_time"}
@@ -94,7 +97,7 @@ def drive(graph, inp, config, interactive: bool) -> str | None:
         inp = Command(resume={"action": action, "note": note})
 
 
-def retried(name: str, call, attempts: int = 3, wait: float = 5.0) -> dict:
+def retried(name: str, call, attempts: int = 3, wait: float = 5.0):
     """The graph's NET_RETRY, for a node's work called outside the graph."""
     for attempt in range(1, attempts + 1):
         try:
@@ -138,6 +141,46 @@ def publish_recorded(path: str, attempts: int = 3, wait: float = 5.0) -> str:
     return update["status"]
 
 
+def prepare_run(inp: dict, out: Path, verify_only: bool) -> str:
+    """The part of a run that needs GitHub: detect_target and prepare_worktree, through the graph (its
+    routes and retries), stopped before bump_versions. A hand-over is carried out here; with work, the
+    record and bundle `start --from-prep` continues from go to `out` (factory/prep.py)."""
+    out = out.resolve()  # git writes the bundle from the plugin's directory
+    (out / prep.RECORD).unlink(missing_ok=True)  # an earlier run's must not be continued for this one
+    prep.check_full_history(Path(inp["repo_path"]))
+    graph = build_graph().compile(checkpointer=MemorySaver(), interrupt_before=["bump_versions"])
+    config = {"configurable": {"thread_id": "prepare"}}
+    for chunk in graph.stream(inp, config, stream_mode="updates"):
+        for node, update in chunk.items():
+            if node != "__interrupt__":
+                for line in (update or {}).get("history", []):
+                    print(f"[{node}] {line}")
+    snap = graph.get_state(config)
+    values, work = snap.values, tuple(snap.next) == ("bump_versions",)
+    if work:
+        prep.write(values, out, verify_only)
+    status = "prepared" if work else values.get("status", "")
+    resume = values.get("resume") or {}
+    outputs = {"work": str(work).lower(), "status": status, "pr_url": values.get("pr_url", ""),
+               "target_build": values.get("target_build", ""), "target_version": values.get("target_version", ""),
+               "paused_pr": str(resume.get("number", ""))}
+    print("\n" + " ".join(f"{k}={v}" for k, v in outputs.items()))
+    step_output(outputs)
+    return status
+
+
+def seed(graph, config, record: dict, prep_dir: Path, repo: Path, options: dict) -> None:
+    """A new thread that starts where `prepare` stopped: as if prepare_worktree had just run here, so the
+    graph's own route takes it on to bump_versions. No checkpoint is copied: it holds the other
+    runner's paths."""
+    state = record["state"]
+    wt = worktree_path(state, repo)
+    prep.materialize(record, prep_dir, repo, wt)
+    graph.update_state(config, {**state, **options, "repo_path": str(repo), "worktree": str(wt),
+                                "history": [*state.get("history", []), f"Continued from the prepared run in {wt}"]},
+                       as_node="prepare_worktree")
+
+
 def step_output(outputs: dict[str, str]) -> None:
     """Appends to $GITHUB_OUTPUT when set. Values must be single-line."""
     if out := os.environ.get("GITHUB_OUTPUT"):
@@ -145,10 +188,10 @@ def step_output(outputs: dict[str, str]) -> None:
             f.writelines(f"{k}={v}\n" for k, v in outputs.items())
 
 
-def add_target_args(p: argparse.ArgumentParser) -> None:
-    """What decides the target: shared by start and detect, so both decide the same way."""
+def add_target_args(p: argparse.ArgumentParser, base: str | None = "main") -> None:
+    """What decides the target: shared by start, detect and prepare, so all decide the same way."""
     p.add_argument("--repo", required=True)
-    p.add_argument("--base", default="main")
+    p.add_argument("--base", default=base)
     p.add_argument("--product", default="IIU")
     p.add_argument("--channel", default="release", choices=["release", "eap"])
     p.add_argument("--target-build")
@@ -199,6 +242,16 @@ def main() -> int:
     s.add_argument("--intent", metavar="FILE",
                    help="CI: record the run's GitHub write (PR, pause, hand-over, tag) here for `publish` "
                         "instead of doing it; the run ends with status publish_pending")
+    s.add_argument("--from-prep", metavar="DIR",
+                   help="continue what `prepare` left in DIR, in a new repository at --repo; the target "
+                        "comes from DIR. Needs --auto-gate and --intent: nothing here reaches GitHub")
+
+    p = sub.add_parser("prepare")
+    add_target_args(p, base=None)
+    p.add_argument("--paused-pr", type=int, help="the paused PR `detect` chose (its paused_pr output)")
+    p.add_argument("--paused-head", help="the head `detect` saw on it (its paused_head output)")
+    p.add_argument("--verify-only", action="store_true", help="the continuing run stops after verify")
+    p.add_argument("--out", required=True, metavar="DIR", help="where the record and the bundle go")
 
     pb = sub.add_parser("publish")
     pb.add_argument("--intent", required=True, metavar="FILE", help="what `start --intent` recorded")
@@ -218,34 +271,47 @@ def main() -> int:
             parse_spec(os.environ.get(var) or "claude")
         except ValueError as e:
             ap.error(f"{var}: {e}")
-    if args.cmd == "start" and (args.paused or args.paused_pr):
+    if args.cmd in ("start", "prepare") and (args.paused or args.paused_pr):
         # A paused PR is continued without a gate: merging it is the maintainer's.
-        if not args.auto_gate or args.verify_only:
+        if (args.cmd == "start" and not args.auto_gate) or args.verify_only:
             ap.error("--paused and --paused-pr need --auto-gate and no --verify-only")
         if bool(args.paused_pr) != bool(args.paused_head):
             ap.error("--paused-pr and --paused-head go together")
     if args.cmd == "start" and args.intent and not args.auto_gate:
         ap.error("--intent needs --auto-gate")  # an interactive run publishes at its gate's answer
+    record = None
+    if args.cmd == "start" and args.from_prep:
+        if not (args.auto_gate and args.intent):
+            ap.error("--from-prep needs --auto-gate and --intent: the continuing run has no GitHub access")
+        if (args.target_build or args.target_version or args.also_fix or args.paused or args.paused_pr
+                or args.verify_only or (args.base, args.product, args.channel) != ("main", "IIU", "release")):
+            ap.error("with --from-prep, the base, the target, the paused PR and --verify-only come from the "
+                     "prepared run")
+        record = prep.read(Path(args.from_prep))
     if args.cmd == "detect":
         detect(target_input(args))
+        return 0
+    if args.cmd == "prepare":
+        inp = {**target_input(args), "base_branch": args.base or retried("default_branch",
+                                                                         lambda: default_branch(args.repo))}
+        if args.paused_pr:
+            inp.update(resume_pr=args.paused_pr, resume_head=args.paused_head)
+        prepare_run(inp, Path(args.out), args.verify_only)
         return 0
     if args.cmd == "publish":
         publish_recorded(args.intent)
         return 0
     with SqliteSaver.from_conn_string(args.db) as saver:
-        verify_only = args.cmd == "start" and args.verify_only
+        verify_only = args.cmd == "start" and (args.verify_only or bool(record and record["verify_only"]))
         graph = build_graph().compile(checkpointer=saver,
                                       interrupt_after=["verify"] if verify_only else None)
 
         if args.cmd == "start":
-            inp = {**target_input(args), "max_fix_attempts": args.max_fix_attempts,
-                   "auto_gate": args.auto_gate, "history": []}
+            options = {"max_fix_attempts": args.max_fix_attempts, "auto_gate": args.auto_gate}
             if args.platform_version:
-                inp["platform_version"] = args.platform_version
+                options["platform_version"] = args.platform_version
             if args.verify_cmd:
-                inp["verify_cmd"] = shlex.split(args.verify_cmd, posix=os.name != "nt")
-            if args.paused_pr:
-                inp.update(resume_pr=args.paused_pr, resume_head=args.paused_head)
+                options["verify_cmd"] = shlex.split(args.verify_cmd, posix=os.name != "nt")
             config = {"configurable": {"thread_id": args.thread or f"compat-{uuid.uuid4().hex[:8]}"}}
             if thread_exists(saver, config):
                 ap.error(f"thread {args.thread} already has a run; use `resume`, or start without --thread")
@@ -253,7 +319,14 @@ def main() -> int:
                 # An earlier run's write must not be published for this one, which may end without any.
                 # After the thread check: a refused start keeps a write still waiting for `publish`.
                 Path(args.intent).unlink(missing_ok=True)
-                inp["intent_file"] = str(Path(args.intent).resolve())
+                options["intent_file"] = str(Path(args.intent).resolve())
+            if record:
+                seed(graph, config, record, Path(args.from_prep), Path(args.repo).resolve(), options)
+                inp = None
+            else:
+                inp = {**target_input(args), **options, "history": []}
+                if args.paused_pr:
+                    inp.update(resume_pr=args.paused_pr, resume_head=args.paused_head)
             status = drive(graph, inp, config, interactive=not (args.no_wait or args.auto_gate))
         else:
             config = {"configurable": {"thread_id": args.thread}}

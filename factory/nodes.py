@@ -191,13 +191,17 @@ def _detect_build(state):
 
 # ---------------------------------------------------------------- 2. isolated worktree
 
-def prepare_worktree(state):
-    repo = _repo(state)
+def worktree_path(state, repo: Path) -> Path:
     # A cleanup run and a compat run for the same build must not share a worktree. Compat runs keep
     # the original <repo>-<build> name: a worktree left there by an earlier run still has the branch
-    # checked out, and `worktree add -B` refuses it unless this path removes it first.
+    # checked out, and `worktree add -B` refuses it unless prepare_worktree removes it first.
     kind = "cleanup-" if state.get("also_fix") else ""
-    wt = repo.parent / ".compat-worktrees" / f"{repo.name}-{kind}{state['target_build']}"
+    return repo.parent / ".compat-worktrees" / f"{repo.name}-{kind}{state['target_build']}"
+
+
+def prepare_worktree(state):
+    repo = _repo(state)
+    wt = worktree_path(state, repo)
     sh(["git", "fetch", "--prune", "origin"], cwd=repo, check=True)
     # Always fresh: a leftover worktree holds an older run's commits on an older base. A resumed
     # run never gets here again, because the checkpoint is past this node.

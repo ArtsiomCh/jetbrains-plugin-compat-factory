@@ -292,6 +292,20 @@ one recorded, not whatever the worktree holds then. A resumed PR's progress bloc
 own block at publish time, as before. For now the step runs in the same job, so the risks below are
 unchanged; the intent is what lets publishing move to a job that runs no plugin code.
 
+**Prepared runs** ([prep.py](../factory/prep.py)) split off the other end: `run.py prepare` does what needs
+GitHub before any plugin code runs (detect, the fetch, a resumed PR's checks and base merge) and publishes a
+hand-over itself. With work, it leaves a record and a git bundle:
+- **The record:** the target, the run state, the base and branch commits, and the branch's fetched tip (the
+  later push's lease; a resumed PR's lease stays its own pre-merge head).
+- **The bundle:** the branch, the base, the branch's fetched tip when it exists, and the tags.
+
+`start --from-prep` rebuilds a new repository from the bundle and checks its refs against the record. It
+continues on a new thread as if `prepare_worktree` had just run. It needs `--intent`: nothing in it reaches
+GitHub. Origin is the plugin's URL, stripped of any credentials, so `run.py publish` can push from that
+repository with its own token. No checkpoint travels, since it holds the first runner's paths. Prepare refuses
+a shallow checkout, and it decides verify-only, so a verify-only run never picks up a paused PR. CI doesn't use
+prepared runs yet.
+
 Accepted risks (the defences are the guards, the reviewer and the human merge):
 - Code in the `compat` job, including Gradle code the coder edited, runs as the same user and can read that
   job's secrets (the AI logins, `FACTORY_GH_TOKEN`), replace the agent programs, or leave processes and
@@ -308,7 +322,7 @@ Accepted risks (the defences are the guards, the reviewer and the human merge):
   margin makes unlikely.
 
 History: [CI login and risks][h-1124-codex], [notify step][h-1127-notify], [transcripts][h-1128],
-[publish step][h-1202-publish].
+[publish step][h-1202-publish], [prepared runs][h-1202-prep].
 
 ## CI setup
 
@@ -351,6 +365,7 @@ redacted ([operations](operations.md#see-what-the-coder-and-the-reviewer-did-on-
 
 History: [usage][h-1127-usage], [transcripts][h-1128].
 
+[h-1202-prep]: history.md#2026-12-02-a-run-can-be-split-after-its-worktree-is-prepared-and-continued-without-github
 [h-1202-publish]: history.md#2026-12-02-ci-records-the-runs-github-write-and-a-later-step-carries-it-out
 [h-1201]: history.md#2026-12-01-in-a-cleanup-a-replacement-must-keep-what-callers-rely-on-or-the-usage-stays-a-non-deprecated-sibling-may-bridge-a-missing-successor
 [h-1130]: history.md#2026-11-30-spend-less-quota-per-pr-stop-stalled-review-loops-carry-notes-between-attempts-re-review-on-sol-pace-the-reviewer

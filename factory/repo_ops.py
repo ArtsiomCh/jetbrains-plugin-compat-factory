@@ -357,6 +357,22 @@ def build_scripts_changed(worktree: str | Path, base_ref: str) -> bool:
     return any(_BUILD_SCRIPT.search(n) for n in names)
 
 
+def rev(cwd: str | Path, ref: str) -> str:
+    """The commit `ref` names, or "" when there is no such ref."""
+    rc, out, _ = run(["git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"], cwd=cwd)
+    return out.strip() if rc == 0 else ""
+
+
+def default_branch(cwd: str | Path) -> str:
+    """From the API: a scheduled run's event payload doesn't reliably carry the repository, and a CI
+    checkout has no origin/HEAD."""
+    name = sh_stdout(["gh", "repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"],
+                     cwd=cwd, timeout=300).strip()
+    if not name:
+        raise SetupError(f"No default branch found for the repository in {cwd}; pass --base.")
+    return name
+
+
 def remote_ref_exists(remote: str, ref: str, cwd: str | Path | None) -> bool:
     """Full ref name, e.g. refs/heads/compat/263.1.2. Raises when the remote can't be read: an
     error must not look like "already handled", which would skip the target silently."""

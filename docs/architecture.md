@@ -70,6 +70,10 @@ branch with a lease and open a PR (escalations as drafts); the body comes from `
 removed and left, the factory log). `no_changes` pushes the `compat-checked/<build>` tag on CI. Each of
 these nodes, `pause` and `hand_over` describe their GitHub write as a `publish.Intent`, which `_publish`
 carries out ([publish.py](../factory/publish.py)) or, given `--intent`, records for `run.py publish`.
+A run can also be split at the other end: `run.py prepare` runs the graph up to `bump_versions` and leaves
+a record and a bundle, and `start --from-prep` seeds a new thread with that state
+(`update_state(..., as_node="prepare_worktree")`), so the graph's own route continues it
+([prep.py](../factory/prep.py)).
 
 **Pause and resume.** When a usage limit or the job's clock stops work that is worth keeping, `pause` opens
 (or updates) a draft labelled `compat-factory-paused` whose body ends in a hidden state block
@@ -86,6 +90,7 @@ draft the factory can't continue goes to `hand_over`.
 | [routes.py](../factory/routes.py) | Edge routing as pure functions of state; attempt budget, stall rule | none |
 | [state.py](../factory/state.py) | `FactoryState`: inputs, working state, `history` (append-only) | none |
 | [nodes.py](../factory/nodes.py) | The graph's nodes, in flow order; PR bodies, titles and the publish intents | git, gh, Gradle, agents |
+| [prep.py](../factory/prep.py) | A run split after `prepare_worktree`: the record and bundle `prepare` writes, the repository `start --from-prep` rebuilds | git, disk |
 | [publish.py](../factory/publish.py) | The run's GitHub write as data: record, load, carry out (push, PR, labels, pause block, hand-over, tag) | git, gh |
 | [agents.py](../factory/agents.py) | Coder and reviewer CLI commands, prompt assembly, commit-message handling, the review verdict | runs `claude` / `codex` |
 | [prompts/](../factory/prompts/) | The prompts' long sections as text files ([prompts.md](prompts.md)) | none |
@@ -97,7 +102,7 @@ draft the factory can't continue goes to `hand_over`.
 | [transcripts.py](../factory/transcripts.py) | Copies coder transcripts, edits patches and reviewer events to the artifact, redacted; tool counts | artifact directory |
 | [codex_login.py](../factory/codex_login.py) | CI's Codex login: restore, probe, refresh, save, upload | GitHub secrets |
 | [jetbrains.py](../factory/jetbrains.py) | Latest build and release version from JetBrains' releases feed | network |
-| [run.py](../run.py) | CLI: `start`, `resume`, `detect`, `publish`; SQLite checkpoints; exit codes; step outputs for CI | |
+| [run.py](../run.py) | CLI: `start` (also `--from-prep`), `resume`, `detect`, `prepare`, `publish`; SQLite checkpoints; exit codes; step outputs for CI | |
 | [templates/compat-factory.yml](../templates/compat-factory.yml) | The workflow each plugin repo copies: `codex-login` job, then `compat` (detect, setup, factory run, publish, notify, artifact) | |
 | [langgraph.json](../langgraph.json) | The graph for `langgraph dev` and LangSmith Deployment | |
 
@@ -124,6 +129,7 @@ faked.
 | test_prompt_golden.py | every prompt, byte for byte against tests/golden/ |
 | test_pause.py | state block, routes, pick-up, resumed worktree, publishing |
 | test_publish.py | publish intents: record, load, status, `run.py publish` |
+| test_prep.py | `prepare` then `start --from-prep`: record, bundle, rebuilt repository, hand-over in prepare |
 | test_budget.py, test_quota.py | job time guard, quota readings and fallback |
 | test_platform_sources.py | source roles, download, cache |
 | test_transcripts.py | transcript copy and redaction |
