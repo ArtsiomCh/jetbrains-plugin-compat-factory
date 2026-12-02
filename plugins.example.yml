@@ -1,0 +1,4 @@
+# The plugin repos the hub workflow runs (.github/workflows/compat-factory.yml), one at a time in this
+# order. Copy to plugins.yml. Each needs the factory's GitHub App installed on it (docs/operations.md).
+plugins:
+  - repo: your-name/your-plugin

@@ -1,0 +1,476 @@
+# One plugin's run, called by compat-factory.yml (docs/design.md, "CI setup"). Trust: prepare, codex-login
+# and publish run no plugin code and hold the App's key; compute runs the plugin's build and the agents
+# with no GitHub access, and everything it leaves (outputs, artifacts) is untrusted: publish rebuilds the
+# write from prepare's record (run.py publish --prep, factory/publish.py checked).
+# No job restores a cache (actions/cache, setup-python or setup-java caching): one written where plugin
+# code ran would be restored in the trusted jobs.
+name: IDE compatibility factory, one plugin
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        type: string
+        required: true
+      owner:
+        type: string
+        required: true
+      name:
+        type: string
+        required: true
+      # Artifact names: repo without the "/".
+      key:
+        type: string
+        required: true
+      channel:
+        type: string
+        default: release
+      target_build:
+        type: string
+        default: ""
+      verify_only:
+        type: boolean
+        default: false
+      also_fix:
+        type: string
+        default: ""
+      factory_artifact:
+        type: string
+        required: true
+      factory_sha:
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  # CI's Codex login (factory/codex_login.py), kept in factory-github; compute reads the copy in factory-ai.
+  # Each refresh spends the stored refresh token, so a refreshed login is saved at once. Per plugin, not
+  # per hub run: a run of several plugins takes hours each, and the refresh margin covers one. Also
+  # without work: the access token lasts 10 days, and a refresh 2 days before it ends keeps the login
+  # from lapsing between builds.
+  codex-login:
+    if: ${{ !inputs.verify_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    # Only the default branch may use the environment; deployment: false keeps runs out of Deployments
+    # (the branch rule still holds, tested).
+    environment:
+      name: factory-github
+      deployment: false
+    steps:
+      - name: Hub repository name
+        id: hub
+        run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+
+      # The App is installed on this repository too; this token can only write its environments' secrets.
+      - uses: actions/create-github-app-token@v3
+        id: app
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          repositories: ${{ steps.hub.outputs.name }}
+          permission-environments: write
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: .factory
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - run: pip install ./.factory
+
+      - name: Restore Codex login
+        id: codex_login
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          export CODEX_HOME="$RUNNER_TEMP/codex-home"
+          echo "CODEX_HOME=$CODEX_HOME" >> "$GITHUB_ENV"
+          python -I -m factory.codex_login --env factory-github restore
+
+      # Pinned: codex_login.refresh relies on 0.166's refresh trigger.
+      - name: Install Codex
+        if: steps.codex_login.outputs.due == 'true'
+        run: npm install -g @openai/codex@0.166.0
+
+      # Before the refresh spends the stored login, prove both environments can be written.
+      - name: Check the Codex login can be saved
+        if: steps.codex_login.outputs.due == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: python -I -m factory.codex_login --env factory-github --copy factory-ai probe
+
+      - name: Refresh Codex login
+        if: steps.codex_login.outputs.due == 'true'
+        run: python -I -m factory.codex_login --env factory-github refresh
+
+      # The copy on every run, refreshed or not; a failed save fails this job, so compute never starts with
+      # a copy older than the stored login.
+      - name: Save Codex login
+        if: always() && steps.codex_login.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: python -I -m factory.codex_login --env factory-github --copy factory-ai save
+
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    environment:
+      name: factory-github
+      deployment: false
+    outputs:
+      work: ${{ steps.prepare.outputs.work }}
+      prep_artifact: ${{ steps.upload.outputs.artifact-id }}
+      prep_sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      # metadata: read comes with any token.
+      - uses: actions/create-github-app-token@v3
+        id: app
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ inputs.owner }}
+          repositories: ${{ inputs.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: .factory
+
+      # Full history: prepare bundles the branch and the base (factory/prep.py check_full_history).
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.repo }}
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: plugin
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - run: pip install ./.factory
+
+      # Inputs reach the shell as environment variables, not ${{ }} text spliced into the script.
+      - name: Prepare
+        id: prepare
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          CHANNEL: ${{ inputs.channel }}
+          TARGET_BUILD: ${{ inputs.target_build }}
+          ALSO_FIX: ${{ inputs.also_fix }}
+          VERIFY_ONLY: ${{ inputs.verify_only }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          [[ "$CHANNEL" =~ ^(release|eap)$ ]] || { echo "::error::channel must be release or eap"; exit 1; }
+          [[ -z "$TARGET_BUILD" || "$TARGET_BUILD" =~ ^[0-9]+(\.[0-9]+)+$ ]] || {
+            echo "::error::target_build must look like 263.7307.200"; exit 1; }
+          [[ -z "$ALSO_FIX" || "$ALSO_FIX" =~ ^[a-z,\ -]+$ ]] || {
+            echo "::error::also_fix takes lowercase kind names separated by spaces or commas"; exit 1; }
+          ALSO_FIX=$(tr -s ' ,' ',,' <<< "$ALSO_FIX" | sed 's/^,//; s/,$//')
+          # The checkouts keep no credentials; fetches and the hand-over's writes go through gh.
+          gh auth setup-git
+          git config --global user.name  "compat-factory"
+          git config --global user.email "compat-factory@users.noreply.github.com"
+          ARGS=(--repo plugin --channel "$CHANNEL" --out "$RUNNER_TEMP/prep")
+          if [ -n "$TARGET_BUILD" ]; then ARGS+=(--target-build "$TARGET_BUILD"); fi
+          # One word with =, so a value starting with - can't read as an option.
+          if [ -n "$ALSO_FIX" ]; then ARGS+=("--also-fix=$ALSO_FIX"); fi
+          if [ "$VERIFY_ONLY" = true ]; then ARGS+=(--verify-only)
+          # A paused draft, when there is no new build: nightly once its limit has reset, a manual run
+          # without inputs at once.
+          elif [ "$EVENT" = schedule ]; then ARGS+=(--paused due)
+          elif [ -z "$TARGET_BUILD" ] && [ -z "$ALSO_FIX" ]; then ARGS+=(--paused any)
+          fi
+          python .factory/run.py prepare "${ARGS[@]}"
+
+      # A hand-over is prepare's own write. The App authors it, so the maintainer gets a mention.
+      - name: Notify the maintainer
+        if: steps.prepare.outputs.status == 'handed_over' && steps.prepare.outputs.pr_url != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PLUGIN_REPO: ${{ inputs.repo }}
+          STATUS: ${{ steps.prepare.outputs.status }}
+          PR_URL: ${{ steps.prepare.outputs.pr_url }}
+        run: python -I -m factory.hub notify
+
+      # prep.json carries the bundle's sha256, which `start --from-prep` and `publish --prep` check.
+      # The nonce: an earlier plugin's compute holding the run's artifact token could take a predictable
+      # name first and make this upload fail.
+      - name: Hash the record
+        id: sha
+        if: steps.prepare.outputs.work == 'true'
+        run: |
+          echo "sha=$(sha256sum "$RUNNER_TEMP/prep/prep.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "nonce=$(openssl rand -hex 8)" >> "$GITHUB_OUTPUT"
+
+      # 7 days: a hub run of several plugins outlasts a day, and a failed publish may be re-run later.
+      - uses: actions/upload-artifact@v7
+        id: upload
+        if: steps.prepare.outputs.work == 'true'
+        with:
+          name: prep-${{ inputs.key }}-${{ github.run_attempt }}-${{ steps.sha.outputs.nonce }}
+          path: ${{ runner.temp }}/prep
+          if-no-files-found: error
+          retention-days: 7
+
+  compute:
+    needs: [codex-login, prepare]
+    # A failed codex-login (an unsaved login) stops the plugin's run; only verify_only skips it.
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.work == 'true'
+      && needs.prepare.outputs.prep_artifact != ''
+      && (needs.codex-login.result == 'success' || (inputs.verify_only && needs.codex-login.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    # Fix loop: up to 6 verifies (2-12 min), 5 agent attempts (70 min each at most, wrap-up included)
+    # and their reviews; what doesn't fit is paused (the job clock below). GitHub's cap.
+    timeout-minutes: 360
+    # No GitHub access at all; the factory and the prepared run come as artifacts.
+    permissions: {}
+    # The AI logins only: CLAUDE_CODE_OAUTH_TOKEN and codex-login's copy of the Codex login.
+    environment:
+      name: factory-ai
+      deployment: false
+    outputs:
+      status: ${{ steps.factory.outputs.status }}
+      # By id, not by a name with the attempt in it: a re-run of a failed publish has a new attempt number
+      # and keeps this job's outputs.
+      out_artifact: ${{ steps.out.outputs.artifact-id }}
+    steps:
+      # The factory doesn't start a phase it can't finish before timeout-minutes above (a killed job loses
+      # its commits): it parks the work in a paused draft instead (factory/budget.py). 355: a margin for
+      # the runner's start before this step. Keep it 5 under timeout-minutes. The nonce, drawn before any
+      # plugin code runs, keeps this job's artifact names from being taken first (see prepare).
+      - name: Start the job clock
+        id: clock
+        run: |
+          echo "FACTORY_JOB_DEADLINE=$(( $(date +%s) + 355 * 60 ))" >> "$GITHUB_ENV"
+          echo "nonce=$(openssl rand -hex 8)" >> "$GITHUB_OUTPUT"
+
+      # By id, and checked against the hashes the trusted jobs reported: an artifact re-uploaded under the
+      # same name gets a new id.
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ inputs.factory_artifact }}
+          path: ${{ runner.temp }}/factory-dl
+
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.prep_artifact }}
+          path: ${{ runner.temp }}/prep-dl
+
+      - name: Check and unpack
+        env:
+          FACTORY_SHA: ${{ inputs.factory_sha }}
+          PREP_SHA: ${{ needs.prepare.outputs.prep_sha }}
+        run: |
+          # The artifact's directory layout is download-artifact's; find the file instead of assuming it.
+          one() { mapfile -t found < <(find "$1" -type f -name "$2"); [ "${#found[@]}" = 1 ] || {
+            echo "::error::expected one $2 in the artifact, found ${#found[@]}" >&2; exit 1; }; echo "${found[0]}"; }
+          archive=$(one "$RUNNER_TEMP/factory-dl" factory.tar.gz)
+          record=$(one "$RUNNER_TEMP/prep-dl" prep.json)
+          echo "$FACTORY_SHA  $archive" | sha256sum -c --quiet
+          echo "$PREP_SHA  $record" | sha256sum -c --quiet
+          mkdir .factory
+          tar -xzf "$archive" -C .factory
+          echo "PREP_DIR=$(dirname "$record")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - run: pip install ./.factory
+
+      # The Plugin Verifier unpacks every IDE it checks (several GB each) next to the platform the
+      # plugin compiles against; a standard runner's ~14 GB free ran out ("No space left on device",
+      # 2026-11-20). These preinstalled toolchains are unused here and free ~30 GB.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - if: ${{ !inputs.verify_only }}
+        run: npm install -g @anthropic-ai/claude-code
+
+      # Fails in seconds, not after the Gradle build. `auth status` exits 1 when claude sees no token
+      # but doesn't validate one: a rejected token fails in the run.
+      - name: Check Claude login
+        if: ${{ !inputs.verify_only }}
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          if ! out=$(claude auth status 2>&1); then
+            echo "$out"
+            echo "::error::claude sees no token; reset the CLAUDE_CODE_OAUTH_TOKEN secret of factory-ai (claude setup-token)"
+            exit 1
+          fi
+
+      # Never saved from here: plugin and Gradle code run in this job, so a refresh after a 401 mid-run
+      # is lost (docs/design.md, accepted risks).
+      - name: Restore Codex login
+        if: ${{ !inputs.verify_only }}
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          export CODEX_HOME="$RUNNER_TEMP/codex-home"
+          echo "CODEX_HOME=$CODEX_HOME" >> "$GITHUB_ENV"
+          python -I -m factory.codex_login --env factory-github restore
+
+      # Pinned: reviewer_command relies on 0.166's flags. The reviewer's read-only sandbox is bubblewrap,
+      # which needs unprivileged user namespaces; Ubuntu 24.04 blocks them through AppArmor. Same sysctls
+      # as openai/codex-action (its issue #75).
+      - name: Install Codex
+        if: ${{ !inputs.verify_only }}
+        run: |
+          npm install -g @openai/codex@0.166.0
+          if [ "$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || echo 1)" != 1 ]; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Run factory (auto gate - merging the PR is the human gate)
+        id: factory
+        env:
+          # Not for verify_only, which runs no agent: the build's runner needn't hold it.
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ !inputs.verify_only && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          FACTORY_AGENT: claude:opus:high
+          # Another vendor than the coder.
+          FACTORY_REVIEWER: codex:gpt-6.2-astra:high
+          # A re-review of what changed since a rejection; an approval from it is confirmed by
+          # FACTORY_REVIEWER (factory/nodes.py, review).
+          FACTORY_REREVIEWER: codex:gpt-6.2-sol:high
+          # Used instead once a subscription window is at FACTORY_QUOTA_THRESHOLD percent (default
+          # 75), read before each attempt and review (factory/quota.py); the reviewer's also once the
+          # weekly window runs FACTORY_QUOTA_PACE_SLACK points (default 10) ahead of an even spend.
+          FACTORY_AGENT_FALLBACK: claude:sonnet:high
+          FACTORY_REVIEWER_FALLBACK: codex:gpt-6.2-sol:high
+          # The coder's session transcripts and the reviewer's event streams, known secret values
+          # redacted (factory/transcripts.py).
+          FACTORY_TRANSCRIPTS: ${{ runner.temp }}/coder-transcripts
+          # A test switch, normally unset: FACTORY_FAKE_LIMIT=reviewer (or coder:2) makes one quota
+          # reading report that AI's limit, to try a pause (docs/operations.md).
+          FACTORY_FAKE_LIMIT: ${{ vars.FACTORY_FAKE_LIMIT }}
+        run: |
+          git config --global user.name  "compat-factory"
+          git config --global user.email "compat-factory@users.noreply.github.com"
+          mkdir "$RUNNER_TEMP/out"
+          # The target, the base, the paused PR and verify-only come from prepare's record.
+          python .factory/run.py --db "$RUNNER_TEMP/factory.sqlite" start --from-prep "$PREP_DIR" \
+            --repo "$RUNNER_TEMP/work/plugin" --auto-gate --intent "$RUNNER_TEMP/out/publish-intent.json"
+
+      - uses: actions/upload-artifact@v7
+        id: out
+        if: steps.factory.outputs.status == 'publish_pending'
+        with:
+          name: out-${{ inputs.key }}-${{ github.run_attempt }}-${{ steps.clock.outputs.nonce }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          retention-days: 7
+
+      # What each coder attempt read, ran and changed: the log has only its usage and tool counts.
+      # Download: gh run download <run id> -p 'coder-transcripts-<key>-*'
+      - name: Keep the coder's transcripts
+        if: ${{ always() && !inputs.verify_only }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: coder-transcripts-${{ inputs.key }}-${{ github.run_attempt }}-${{ steps.clock.outputs.nonce }}
+          path: ${{ runner.temp }}/coder-transcripts
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    needs: [prepare, compute]
+    # compute's outputs are untrusted: they only decide whether to try; run.py publish checks the write.
+    # An empty id would download every artifact of the run.
+    if: >-
+      needs.compute.result == 'success' && needs.compute.outputs.status == 'publish_pending'
+      && needs.compute.outputs.out_artifact != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    environment:
+      name: factory-github
+      deployment: false
+    steps:
+      # A fresh token: an installation token lasts an hour, and compute takes up to six.
+      - uses: actions/create-github-app-token@v3
+        id: app
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ inputs.owner }}
+          repositories: ${{ inputs.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: .factory
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - run: pip install ./.factory
+
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.prep_artifact }}
+          path: ${{ runner.temp }}/prep-dl
+
+      # Untrusted, kept apart from the factory's code. compute's id only picks which artifact of the run
+      # publish checks.
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.compute.outputs.out_artifact }}
+          path: ${{ runner.temp }}/untrusted
+
+      - name: Publish
+        id: publish
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PREP_SHA: ${{ needs.prepare.outputs.prep_sha }}
+        run: |
+          # The artifact's directory layout is download-artifact's; find the file instead of assuming it.
+          one() { mapfile -t found < <(find "$1" -type f -name "$2"); [ "${#found[@]}" = 1 ] || {
+            echo "::error::expected one $2 in the artifact, found ${#found[@]}" >&2; exit 1; }; echo "${found[0]}"; }
+          record=$(one "$RUNNER_TEMP/prep-dl" prep.json)
+          echo "$PREP_SHA  $record" | sha256sum -c --quiet
+          intent=$(one "$RUNNER_TEMP/untrusted" publish-intent.json)
+          gh auth setup-git
+          git config --global user.name  "compat-factory"
+          git config --global user.email "compat-factory@users.noreply.github.com"
+          # The repository is rebuilt from prepare's bundle; the run's bundle only adds the pushed commit.
+          python .factory/run.py publish --intent "$intent" --prep "$(dirname "$record")" \
+            --bundle "$intent.bundle" --repo "$RUNNER_TEMP/publish/plugin"
+
+      - name: Notify the maintainer
+        if: steps.publish.outputs.pr_url != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PLUGIN_REPO: ${{ inputs.repo }}
+          STATUS: ${{ steps.publish.outputs.status }}
+          PR_URL: ${{ steps.publish.outputs.pr_url }}
+        run: python -I -m factory.hub notify

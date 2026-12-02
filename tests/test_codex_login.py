@@ -166,7 +166,7 @@ def test_save_skips_an_unchanged_login(tmp_path, monkeypatch, secret):
 def test_probe_writes_only_the_probe_secret(tmp_path, monkeypatch):
     restore(auth_json(), tmp_path, NOW)
     calls = fake_gh(monkeypatch, [(1, "", "HTTP 502"), (0, "", "")])
-    probe("o/r")
+    probe("o/r", ["compat-factory"])
     assert [c[0][3] for c in calls] == ["CODEX_SAVE_PROBE"] * 2
     assert all("rt-1" not in c[1] for c in calls)
 
@@ -174,7 +174,56 @@ def test_probe_writes_only_the_probe_secret(tmp_path, monkeypatch):
 def test_probe_failure_says_the_login_is_still_good(monkeypatch):
     fake_gh(monkeypatch, [(1, "", "HTTP 401")] * 3)
     with pytest.raises(LoginError, match="still good"):
-        probe("o/r")
+        probe("o/r", ["compat-factory"])
+
+
+def test_probe_checks_every_environment_the_save_writes(monkeypatch):
+    calls = fake_gh(monkeypatch, [(0, "", ""), (1, "", "HTTP 403"), (1, "", "x"), (1, "", "x")])
+    with pytest.raises(LoginError, match="factory-ai environment"):
+        probe("o/r", ["factory-github", "factory-ai"])
+    assert [c[0][5] for c in calls] == ["factory-github"] + ["factory-ai"] * 3
+
+
+def test_save_copies_the_login_on_every_run_and_writes_the_main_one_only_when_changed(tmp_path, monkeypatch):
+    restore(auth_json(), tmp_path, NOW, "factory-github")
+    calls = fake_gh(monkeypatch, [(0, "", "")])
+    save(tmp_path, "o/r", "factory-github", ("factory-ai",))
+    assert [c[0][5] for c in calls] == ["factory-ai"]
+    (tmp_path / "auth.json").write_text(auth_json(refresh_token="rt-2"), encoding="utf-8")
+    calls = fake_gh(monkeypatch, [(0, "", ""), (0, "", "")])
+    save(tmp_path, "o/r", "factory-github", ("factory-ai",))
+    assert [c[0][5] for c in calls] == ["factory-github", "factory-ai"]  # the one that matters first
+    assert all("rt-2" in json.loads(c[1])["tokens"]["refresh_token"] for c in calls)
+
+
+def test_a_failed_copy_fails_the_save_after_the_main_login_is_saved(tmp_path, monkeypatch):
+    restore(auth_json(), tmp_path, NOW, "factory-github")
+    (tmp_path / "auth.json").write_text(auth_json(refresh_token="rt-2"), encoding="utf-8")
+    calls = fake_gh(monkeypatch, [(0, "", "")] + [(1, "", "HTTP 403")] * 3)
+    with pytest.raises(LoginError, match="factory-github holds the current one"):
+        save(tmp_path, "o/r", "factory-github", ("factory-ai",))
+    assert calls[0][0][5] == "factory-github"
+
+
+def test_main_passes_the_environments_to_save(tmp_path, monkeypatch):
+    restore(auth_json(), tmp_path, NOW, "factory-github")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    calls = fake_gh(monkeypatch, [(0, "", "")])
+    assert codex_login.main(["--env", "factory-github", "save", "--copy", "factory-ai"]) == 0
+    assert [c[0][5] for c in calls] == ["factory-ai"]
+
+
+@pytest.mark.parametrize("argv", [
+    ["--env", "save"],                       # the value missing: "save" read as the name, no command left
+    ["save", "--env"],
+    ["save", "--copy", "a b"],
+    ["save", "--env", "x", "--copy", "x"],   # a copy of the login over itself
+])
+def test_main_refuses_malformed_environment_options(monkeypatch, argv):
+    calls = fake_gh(monkeypatch, [])
+    assert codex_login.main(argv) == 2
+    assert calls == []
 
 
 def test_save_writes_a_changed_login_to_the_environment_secret_once(tmp_path, monkeypatch):

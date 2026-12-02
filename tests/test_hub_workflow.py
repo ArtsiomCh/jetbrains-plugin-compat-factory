@@ -1,0 +1,104 @@
+"""The hub workflows' trust rules (docs/design.md, "Agent code runs without publish rights"), checked on the
+YAML: a later edit that breaks one fails here, not on a nightly run."""
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+
+
+def load(name):
+    return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+
+
+HUB, PLUGIN = load("compat-factory.yml"), load("compat-plugin.yml")
+JOBS = {**HUB["jobs"], **PLUGIN["jobs"]}
+TRUSTED = ("codex-login", "prepare", "publish")
+
+
+def steps(job):
+    return JOBS[job].get("steps", [])
+
+
+def test_compute_has_no_github_access_and_only_the_ai_logins():
+    compute = PLUGIN["jobs"]["compute"]
+    assert compute["permissions"] == {}
+    assert compute["environment"]["name"] == "factory-ai"
+    text = yaml.safe_dump(compute)
+    assert "APP_PRIVATE_KEY" not in text and "actions/checkout" not in text
+
+
+@pytest.mark.parametrize("job", TRUSTED)
+def test_the_app_key_is_only_in_jobs_without_plugin_code(job):
+    assert JOBS[job]["environment"]["name"] == "factory-github"
+    text = yaml.safe_dump(JOBS[job])
+    for build in ("setup-java", "gradlew", "claude-code", "start --from-prep"):
+        assert build not in text
+
+
+def test_no_job_uses_a_cache():
+    for job in JOBS:
+        for step in steps(job):
+            assert "cache" not in step.get("uses", "")
+            assert "cache" not in (step.get("with") or {})
+
+
+def test_nothing_from_compute_is_spliced_into_a_script():
+    for job in JOBS:
+        for step in steps(job):
+            assert "${{" not in step.get("run", ""), f"{job}: pass values through env, not ${{{{ }}}} in run"
+    # compute's outputs only gate publish and pick the artifact it checks.
+    for step in steps("publish"):
+        if "needs.compute" in yaml.safe_dump(step):
+            assert step["with"] == {"artifact-ids": "${{ needs.compute.outputs.out_artifact }}",
+                                    "path": "${{ runner.temp }}/untrusted"}
+
+
+def test_every_artifact_is_downloaded_by_id_and_trusted_ones_checked_by_hash():
+    for job in ("compute", "publish"):
+        downloads = [s["with"] for s in steps(job) if s.get("uses", "").startswith("actions/download-artifact")]
+        assert downloads and all("artifact-ids" in d and "name" not in d for d in downloads)
+        assert "PREP_SHA" in yaml.safe_dump(steps(job))
+    assert "FACTORY_SHA" in yaml.safe_dump(steps("compute"))
+
+
+def test_artifact_names_are_unique_per_plugin_and_attempt_and_unguessable_where_plugin_code_ran_before():
+    for job in JOBS:
+        for step in steps(job):
+            if step.get("uses", "").startswith("actions/upload-artifact"):
+                name = step["with"]["name"]
+                assert "github.run_attempt" in name
+                # The plugins job uploads before any plugin code runs in the run.
+                assert job == "plugins" or ("inputs.key" in name and "nonce" in name)
+
+
+def test_compute_needs_a_successful_prepare_and_publish_a_nonempty_id():
+    assert "needs.prepare.result == 'success'" in PLUGIN["jobs"]["compute"]["if"]
+    assert "needs.prepare.outputs.prep_artifact != ''" in PLUGIN["jobs"]["compute"]["if"]
+    assert "needs.compute.outputs.out_artifact != ''" in PLUGIN["jobs"]["publish"]["if"]
+
+
+def test_verify_only_keeps_the_claude_login_off_the_build_runner():
+    factory = next(s for s in steps("compute") if s.get("id") == "factory")
+    assert factory["env"]["CLAUDE_CODE_OAUTH_TOKEN"].startswith("${{ !inputs.verify_only && ")
+
+
+def test_plugins_run_one_at_a_time_and_only_when_enabled():
+    assert HUB["concurrency"] == {"group": "compat-factory-hub", "cancel-in-progress": False}
+    assert HUB["jobs"]["plugins"]["if"] == "vars.FACTORY_HUB_ENABLED == 'true'"
+    assert HUB["jobs"]["run"]["strategy"]["max-parallel"] == 1
+
+
+def test_the_job_clock_stays_5_minutes_under_the_compute_timeout():
+    compute = PLUGIN["jobs"]["compute"]
+    clock = steps("compute")[0]["run"]
+    assert int(re.search(r"\+ (\d+) \* 60", clock)[1]) == compute["timeout-minutes"] - 5
+
+
+def test_the_called_workflow_gets_every_input_it_requires():
+    given = set(HUB["jobs"]["run"]["with"])
+    declared = PLUGIN[True]["workflow_call"]["inputs"]  # YAML 1.1 reads the key `on` as True
+    assert given <= set(declared)
+    assert {k for k, v in declared.items() if v.get("required")} <= given

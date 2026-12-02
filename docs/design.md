@@ -311,8 +311,8 @@ hand-over itself. With work, it leaves a record and a git bundle:
 continues on a new thread as if `prepare_worktree` had just run. It needs `--intent`: nothing in it reaches
 GitHub. Origin is the plugin's URL, stripped of any credentials, so `run.py publish` can push from that
 repository with its own token. No checkpoint travels, since it holds the first runner's paths. Prepare refuses
-a shallow checkout, and it decides verify-only, so a verify-only run never picks up a paused PR. CI doesn't use
-prepared runs yet.
+a shallow checkout, and it decides verify-only, so a verify-only run never picks up a paused PR. Only the
+[hub workflow](#ci-setup) runs this way.
 
 **Checked publishing** (`run.py publish --prep DIR --bundle FILE --repo NEWDIR`, `publish.checked`): what a
 prepared run recorded came from beside agent-edited code, so publishing it trusts only prepare's record and
@@ -353,9 +353,16 @@ Accepted risks (the defences are the guards, the reviewer and the human merge):
   ([operations](operations.md#log-codex-in-for-ci)). In `codex-login` that takes a runner lost between the
   refresh and the save; in `compat` a refresh after a 401 mid-run is never saved, which the 2-day refresh
   margin makes unlikely.
+- In the hub workflow, the plugins share one Codex login, so compute code that spends its refresh token
+  breaks the reviewer for all of them until a new login. A compute job whose code gets hold of the runner's
+  artifact token could also read the same run's artifacts of the plugins before it (their bundles and
+  transcripts) and upload artifacts of its own. It can't steer a later plugin with them (artifacts are taken
+  by id, trusted ones checked by hash), and names with a random part keep it from taking a later upload's
+  name first.
 
 History: [CI login and risks][h-1124-codex], [notify step][h-1127-notify], [transcripts][h-1128],
-[publish step][h-1202-publish], [prepared runs][h-1202-prep], [checked publishing][h-1202-checked].
+[publish step][h-1202-publish], [prepared runs][h-1202-prep], [checked publishing][h-1202-checked],
+[hub workflow][h-1202-hub].
 
 ## CI setup
 
@@ -382,11 +389,33 @@ History: [CI login and risks][h-1124-codex], [notify step][h-1127-notify], [tran
 - **Windows-only plugin tests** are guarded in the plugin repo rather than run on a Windows runner (twice the
   minutes on private repos). CI never checks Windows path handling.
 
-Not done: an API key or Codex access tokens (pay per use, or Business/Enterprise only), a GitHub App as PR
-author (a key per repo, and its token lasts 1 hour while a run takes up to 6).
+**The hub workflow** ([compat-factory.yml](../.github/workflows/compat-factory.yml)) is the replacement being
+set up: this repository runs every plugin repo listed in `plugins.yml` with a GitHub App, and the plugin repos
+need no workflow, secrets or tokens. It is off until the repository variable `FACTORY_HUB_ENABLED` is `true`,
+so a copy of the repository never runs it.
+- **One run at a time**, the plugins one after another (a matrix with `max-parallel: 1` over
+  [compat-plugin.yml](../.github/workflows/compat-plugin.yml)), as they share the Codex login and the usage
+  limits.
+- **Three jobs per plugin**, split by what they hold. `prepare` and `publish` hold the App key (environment
+  `factory-github`) and run no plugin code; each mints a token for that one plugin repo, narrowed to
+  contents, pull requests and issues. `compute` runs the build and the agents with `permissions: {}` and only
+  the AI logins (environment `factory-ai`); it gets the factory's code and prepare's record as artifacts, by id
+  and checked against the hashes the trusted jobs output, not a checkout of this private repository.
+  Everything compute leaves is untrusted, and publish rebuilds the write from prepare's record (above). A
+  verify-only run gives compute no AI login either.
+- **Re-runs:** publish takes compute's output by artifact id, so re-running a failed publish finds it (a name
+  with the attempt in it wouldn't). Artifacts are kept 7 days: a run of several plugins outlasts one.
+- **No caches** in any job: one written where plugin code ran would be restored in the trusted jobs.
+- **Codex login per plugin:** a `codex-login` job before each plugin refreshes the login in `factory-github`
+  (2-day margin, as above) and copies it to `factory-ai` on every run, so a run of several 6-hour plugins never
+  outlives the margin and compute never starts with an older copy. Its App token is narrowed to the hub
+  repository's environments.
+- **Notification:** the App authors PRs and comments; a comment from it mentions the plugin repo's owner.
+
+Not done: an API key or Codex access tokens (pay per use, or Business/Enterprise only).
 
 History: [template][h-1120-template], [Windows][h-1120-windows], [detect first][h-1124-detect],
-[Codex login][h-1124-codex], [notify][h-1127-notify].
+[Codex login][h-1124-codex], [notify][h-1127-notify], [hub workflow][h-1202-hub].
 
 ## Observability
 
@@ -398,6 +427,7 @@ redacted ([operations](operations.md#see-what-the-coder-and-the-reviewer-did-on-
 
 History: [usage][h-1127-usage], [transcripts][h-1128].
 
+[h-1202-hub]: history.md#2026-12-02-the-hub-workflow-runs-each-plugin-as-prepare-compute-and-publish-jobs-off-until-enabled
 [h-1202-checked]: history.md#2026-12-02-a-prepared-runs-write-is-published-only-as-prepare-recorded-it-allows
 [h-1202-prep]: history.md#2026-12-02-a-run-can-be-split-after-its-worktree-is-prepared-and-continued-without-github
 [h-1202-publish]: history.md#2026-12-02-ci-records-the-runs-github-write-and-a-later-step-carries-it-out

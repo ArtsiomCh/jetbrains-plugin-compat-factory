@@ -1,0 +1,114 @@
+# The hub: runs the factory for every plugin repo in plugins.yml from this repository, with a GitHub App
+# instead of per-repo tokens (docs/design.md, "CI setup"). One plugin at a time, each in three jobs of
+# compat-plugin.yml: prepare (GitHub access, no plugin code), compute (plugin code and the agents, no
+# GitHub access) and publish (the App again, checking what compute recorded).
+# Off until the repository variable FACTORY_HUB_ENABLED is true, so a copy of this repository never runs it.
+name: IDE compatibility factory
+
+on:
+  schedule:
+    # At night, so the subscription usage limits stay free for the day. GitHub can start it hours late.
+    - cron: "17 22 * * *"
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: Only this repository from plugins.yml (owner/name). Empty for all
+        required: false
+      channel:
+        description: release or eap
+        default: release
+      target_build:
+        description: Optional explicit build, e.g. 253.28294.334
+        required: false
+      verify_only:
+        description: Stop after verify and print the problems (no agent, no PR)
+        type: boolean
+        default: false
+      # Free text, not a choice: GitHub has no multi-select input, and the kinds combine freely.
+      # run.py validates the names (factory/repo_ops.py CLEANUP_KINDS).
+      also_fix:
+        description: >-
+          Also remove these Plugin Verifier findings, any combination separated by spaces or
+          commas, or all: deprecated internal experimental override-only non-extendable
+          compatibility-warning structure-warning. PR from compat-cleanup/<build>. Empty: none
+        type: string
+        required: false
+
+permissions: {}
+
+# One hub run at a time: two would refresh the same one-use Codex login and could force-push over each
+# other's branches. A running one isn't cancelled; GitHub keeps one queued run, and a newer one replaces it.
+concurrency:
+  group: compat-factory-hub
+  cancel-in-progress: false
+
+jobs:
+  plugins:
+    if: vars.FACTORY_HUB_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      factory_artifact: ${{ steps.upload.outputs.artifact-id }}
+      factory_sha: ${{ steps.archive.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - run: pip install .
+
+      - name: Plugins to run
+        id: matrix
+        env:
+          PLUGIN: ${{ inputs.plugin }}
+        run: python -I -m factory.hub matrix plugins.yml "$PLUGIN"
+
+      # The factory's code for the compute jobs, which get no repository access: a checkout there would
+      # let plugin build code read this private repository. Only what runs, not plugins.yml or the docs.
+      - name: Archive the factory
+        id: archive
+        run: |
+          git archive --format=tar.gz -o "$RUNNER_TEMP/factory.tar.gz" HEAD factory run.py pyproject.toml
+          echo "sha=$(sha256sum "$RUNNER_TEMP/factory.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      # The attempt in the name: a re-run's upload would otherwise collide with the first attempt's.
+      # 7 days: the plugins run one after another, each up to 7 hours, and a failed job may be re-run later.
+      - uses: actions/upload-artifact@v7
+        id: upload
+        with:
+          name: factory-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/factory.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  run:
+    needs: plugins
+    strategy:
+      matrix: ${{ fromJSON(needs.plugins.outputs.matrix) }}
+      # One plugin at a time: they share the Codex login and the AI usage limits.
+      max-parallel: 1
+      fail-fast: false
+    permissions:
+      contents: read
+    uses: ./.github/workflows/compat-plugin.yml
+    with:
+      repo: ${{ matrix.repo }}
+      owner: ${{ matrix.owner }}
+      name: ${{ matrix.name }}
+      key: ${{ matrix.key }}
+      channel: ${{ inputs.channel || 'release' }}
+      target_build: ${{ inputs.target_build }}
+      verify_only: ${{ inputs.verify_only || false }}
+      # Manual runs only: scheduled runs keep compatibility-only blocking.
+      also_fix: ${{ github.event_name == 'workflow_dispatch' && inputs.also_fix || '' }}
+      factory_artifact: ${{ needs.plugins.outputs.factory_artifact }}
+      factory_sha: ${{ needs.plugins.outputs.factory_sha }}
+    # Every secret lives in an environment that the called jobs name; the hub has no repository secrets.
+    secrets: inherit

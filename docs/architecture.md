@@ -100,10 +100,13 @@ draft the factory can't continue goes to `hand_over`.
 | [pause.py](../factory/pause.py) | The paused PR's state block: render, parse, restore, eligibility | none |
 | [platform_sources.py](../factory/platform_sources.py) | Downloads and caches IntelliJ sources per branch, read-only | network, disk cache |
 | [transcripts.py](../factory/transcripts.py) | Copies coder transcripts, edits patches and reviewer events to the artifact, redacted; tool counts | artifact directory |
-| [codex_login.py](../factory/codex_login.py) | CI's Codex login: restore, probe, refresh, save, upload | GitHub secrets |
+| [codex_login.py](../factory/codex_login.py) | CI's Codex login: restore, probe, refresh, save (and copies to other environments), upload | GitHub secrets |
+| [hub.py](../factory/hub.py) | The hub workflow's plugin list (`plugins.yml` to a matrix) and its notify comment | gh |
 | [jetbrains.py](../factory/jetbrains.py) | Latest build and release version from JetBrains' releases feed | network |
 | [run.py](../run.py) | CLI: `start` (also `--from-prep`), `resume`, `detect`, `prepare`, `publish`; SQLite checkpoints; exit codes; step outputs for CI | |
 | [templates/compat-factory.yml](../templates/compat-factory.yml) | The workflow each plugin repo copies: `codex-login` job, then `compat` (detect, setup, factory run, publish, notify, artifact) | |
+| [.github/workflows/compat-factory.yml](../.github/workflows/compat-factory.yml) | The hub (off until `FACTORY_HUB_ENABLED`): reads `plugins.yml`, archives the factory, runs each plugin through `compat-plugin.yml` | |
+| [.github/workflows/compat-plugin.yml](../.github/workflows/compat-plugin.yml) | One plugin in the hub: `codex-login`, `prepare` (App token), `compute` (no GitHub access), `publish` (App token) | |
 | [langgraph.json](../langgraph.json) | The graph for `langgraph dev` and LangSmith Deployment | |
 
 ## Files the coder writes
@@ -133,6 +136,7 @@ faked.
 | test_budget.py, test_quota.py | job time guard, quota readings and fallback |
 | test_platform_sources.py | source roles, download, cache |
 | test_transcripts.py | transcript copy and redaction |
-| test_codex_login.py | CI login restore, refresh, save |
+| test_codex_login.py | CI login restore, refresh, save, copies |
+| test_hub.py, test_hub_workflow.py | `plugins.yml` parsing, notify; the hub workflows' trust rules, read from the YAML |
 | test_infra.py | detect, worktree, verify setup errors, coder runs and wrap-up, guards, process/git/gh plumbing |
 | test_run.py | the CLI |

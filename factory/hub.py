@@ -1,0 +1,110 @@
+"""The hub workflow's helpers (.github/workflows/compat-factory.yml): which plugin repos to run, and the
+maintainer's ping on a PR the run wrote. Runs in trusted jobs only.
+
+    python -I -m factory.hub matrix plugins.yml [owner/name]   # $GITHUB_OUTPUT: matrix=<json>
+    python -I -m factory.hub notify   # STATUS, PR_URL, PLUGIN_REPO; comments with GH_TOKEN
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+import yaml
+
+from .repo_ops import run, tail
+
+# GitHub's own rules: owners are alphanumerics and hyphens, names also dots and underscores. Strict, as
+# the names go into artifact names, App token scopes and gh's -R.
+REPO = re.compile(r"(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/(?P<name>[A-Za-z0-9._-]+)")
+MESSAGES = {
+    "pr_opened": "the factory opened this PR for your review.",
+    "escalated": "the factory couldn't finish this one; it needs you.",
+    "paused": "the work waits here (its first line says why); a nightly run continues it. Remove the "
+              "compat-factory-paused label to take it over.",
+    "handed_over": "the factory won't continue this paused PR (see its last comment); it's yours.",
+    "still_paused": None,  # the first pause already said so
+}
+
+
+class HubError(Exception):
+    pass
+
+
+def plugins(text: str) -> list[dict[str, str]]:
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise HubError(f"plugins.yml isn't valid YAML ({type(e).__name__})") from None
+    entries = data.get("plugins") if isinstance(data, dict) and set(data) == {"plugins"} else None
+    if not isinstance(entries, list) or not entries:
+        raise HubError("plugins.yml needs one key, plugins, with a non-empty list")
+    out, seen = [], set()
+    for i, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict) or set(entry) != {"repo"} or not isinstance(entry["repo"], str):
+            raise HubError(f"plugins.yml entry {i}: only `repo: owner/name` is allowed")
+        m = REPO.fullmatch(entry["repo"])
+        if not m or m["name"] in (".", ".."):
+            raise HubError(f"plugins.yml entry {i}: not an owner/name repository")
+        if entry["repo"].lower() in seen:
+            raise HubError(f"plugins.yml entry {i}: {entry['repo']} is listed twice")
+        seen.add(entry["repo"].lower())
+        # Artifact names can't hold "/"; "__" can't occur in an owner, so keys don't collide.
+        out.append({"repo": entry["repo"], "owner": m["owner"], "name": m["name"],
+                    "key": f"{m['owner']}__{m['name']}"})
+    return out
+
+
+def matrix(text: str, only: str = "") -> dict:
+    entries = plugins(text)
+    if only:
+        entries = [e for e in entries if e["repo"].lower() == only.lower()]
+        if not entries:
+            raise HubError("the plugin input names no repository in plugins.yml")
+    return {"include": entries}
+
+
+def notify(repo: str, status: str, pr_url: str) -> None:
+    """Pings the plugin repo's owner on the PR: a mention notifies even without watching the repo. A
+    personal account is assumed; an organisation's name pings nobody."""
+    m = REPO.fullmatch(repo)
+    # GitHub's names are case-insensitive, and its URLs carry the repository's own case, not plugins.yml's.
+    pr = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/pull/([0-9]+)", pr_url, re.IGNORECASE) if m else None
+    if not pr:
+        raise HubError(f"unexpected PR URL for {repo}")
+    if status not in MESSAGES:
+        raise HubError(f"unexpected status: {status[:40]!r}")
+    if not (message := MESSAGES[status]):
+        return
+    rc, out, err = run(["gh", "api", f"repos/{repo}/issues/{pr[1]}/comments", "-f",
+                        f"body=@{m['owner']} {message}", "--silent"], timeout=120)
+    if rc != 0:
+        raise HubError(f"couldn't comment on {pr_url}\n{tail(out + err, 20)}")
+    print(f"Notified @{m['owner']} on {pr_url}")
+
+
+def main(argv: list[str]) -> int:
+    try:
+        if argv[:1] == ["matrix"] and len(argv) in (2, 3):
+            result = matrix(Path(argv[1]).read_text(encoding="utf-8"), argv[2] if len(argv) == 3 else "")
+            line = json.dumps(result, separators=(",", ":"))
+            print(f"matrix={line}")
+            if out := os.environ.get("GITHUB_OUTPUT"):
+                with open(out, "a", encoding="utf-8") as f:
+                    f.write(f"matrix={line}\n")
+        elif argv == ["notify"]:
+            notify(os.environ.get("PLUGIN_REPO", ""), os.environ.get("STATUS", ""), os.environ.get("PR_URL", ""))
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except (HubError, OSError) as e:
+        print(f"::error::{str(e).splitlines()[0]}")
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
