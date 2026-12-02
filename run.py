@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -51,6 +52,14 @@ def also_fix_arg(spec: str) -> list[str]:
         return parse_also_fix(spec)
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from e
+
+
+def build_arg(build: str) -> str:
+    """At the start, not at publish: the branch and tag named after the build must pass publish's check
+    (publish._invalid), which would otherwise refuse the write after all the agents' work."""
+    if not re.fullmatch(r"[0-9]+(\.[0-9]+)+", build):
+        raise argparse.ArgumentTypeError("a build number such as 263.7307.200")
+    return build
 
 
 def thread_exists(saver, config) -> bool:
@@ -229,7 +238,7 @@ def add_target_args(p: argparse.ArgumentParser, base: str | None = "main") -> No
     p.add_argument("--base", default=base)
     p.add_argument("--product", default="IIU")
     p.add_argument("--channel", default="release", choices=["release", "eap"])
-    p.add_argument("--target-build")
+    p.add_argument("--target-build", type=build_arg)
     p.add_argument("--target-version")
     p.add_argument("--also-fix", type=also_fix_arg, default=[], metavar="KINDS",
                    help=f"manual cleanup: also remove these verifier kinds ({', '.join(CLEANUP_KINDS)}, "

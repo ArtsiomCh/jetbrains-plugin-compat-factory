@@ -25,12 +25,12 @@ def branch_worktree(tmp_path: Path, monkeypatch):
     git(wt, "add", "-A")
     git(wt, "commit", "-q", "-m", "base")
     git(wt, "push", "-q", "origin", "main")
-    git(wt, "checkout", "-q", "-b", "compat/263")
+    git(wt, "checkout", "-q", "-b", "compat/263.1")
     (wt / "gradle.properties").write_text("pluginUntilBuild = 263.*\n")
     git(wt, "add", "-A")
     git(wt, "commit", "-q", "-m", "bump")
     monkeypatch.setenv("FACTORY_REVIEWER", "none")
-    state = {"worktree": str(wt), "branch": "compat/263", "base_branch": "main",
+    state = {"worktree": str(wt), "branch": "compat/263.1", "base_branch": "main",
              "target_version": "2026.3", "target_build": "263.1", "auto_gate": True}
     return state, wt
 
@@ -147,7 +147,7 @@ def test_a_re_review_falls_back_to_a_full_one(branch_worktree, monkeypatch):
     (wt / "src" / "Other.kt").write_text("class Other\n")
     git(wt, "add", "-A")
     git(wt, "commit", "-qm", "upstream")
-    git(wt, "checkout", "-q", "compat/263")
+    git(wt, "checkout", "-q", "compat/263.1")
     git(wt, "merge", "-q", "--no-edit", "side")
     nodes.review(state)
     assert seen[-1] is None and len(seen) == 3

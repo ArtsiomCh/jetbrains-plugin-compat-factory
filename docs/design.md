@@ -298,7 +298,11 @@ and carries it out in a later `Publish` step (`run.py publish`), with the same r
 that step's outputs. The status comes from the kind of write, not from the record. The commit pushed is the
 one recorded, not whatever the worktree holds then. A resumed PR's progress block is completed from the PR's
 own block at publish time, as before. For now the step runs in the same job, so the risks below are
-unchanged; the intent is what lets publishing move to a job that runs no plugin code.
+unchanged; the intent is what lets publishing move to a job that runs no plugin code. In every run, local
+or CI, loaded or built in the run, a write that pushes anything but a `compat/` or `compat-cleanup/` branch
+other than its PR's base, or a `compat-checked/` tag, is refused before any git or gh call: private repos on
+GitHub Free have no branch protection, so nothing on GitHub keeps the token off the default branch.
+`--target-build` is checked against the same build format at the start.
 
 **Prepared runs** ([prep.py](../factory/prep.py)) split off the other end: `run.py prepare` does what needs
 GitHub before any plugin code runs (detect, the fetch, a resumed PR's checks and base merge) and publishes a
@@ -411,6 +415,8 @@ so a copy of the repository never runs it.
   outlives the margin and compute never starts with an older copy. Its App token is narrowed to the hub
   repository's environments.
 - **Notification:** the App authors PRs and comments; a comment from it mentions the plugin repo's owner.
+- **The plugin repos' own CI** runs the agent-edited build on every push and PR the factory makes, so its
+  workflows must not reach secrets or write rights ([operations](operations.md#set-up-a-plugin-repo), step 5).
 
 Not done: an API key or Codex access tokens (pay per use, or Business/Enterprise only).
 

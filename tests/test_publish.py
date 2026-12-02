@@ -69,6 +69,24 @@ def test_an_unexpected_intent_is_refused(tmp_path, data, error):
         publish.load(path)
 
 
+@pytest.mark.parametrize("over, error", [
+    ({"kind": "pr", "branch": "master"}, "not a factory branch"),
+    ({"kind": "pr", "branch": "compat/263"}, "not a factory branch"),  # builds always have a dot
+    ({"kind": "pr", "branch": "compat/263.1", "base": "compat/263.1"}, "the PR's base"),
+    ({"kind": "resumed", "branch": "main", "number": 9, "lease": SHA, "op": "a" * 32}, "not a factory branch"),
+    ({"tag": "v1.0"}, "not a checked tag"),
+])
+def test_execute_refuses_a_write_outside_the_factorys_refs_before_any_git_call(monkeypatch, over, error):
+    """Also for writes no file was loaded for (checked(), an in-process run): nothing on GitHub keeps a
+    push off the default branch where branch protection isn't available."""
+    calls = []
+    monkeypatch.setattr(publish, "sh", lambda *a, **k: calls.append(a))
+    data = {k: v for k, v in TAG.items() if k != "version"}
+    with pytest.raises(publish.Refused, match=error):
+        publish.execute(publish.Intent(**{**data, **over}))
+    assert calls == []
+
+
 def test_start_with_an_intent_needs_the_auto_gate(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["run.py", "start", "--repo", ".", "--intent", "i.json"])
     with pytest.raises(SystemExit) as e:

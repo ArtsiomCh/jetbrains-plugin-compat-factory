@@ -85,7 +85,7 @@ def load(path: str | Path) -> Intent:
 
 
 _SHA = re.compile(r"[0-9a-f]{40}")
-_BRANCH = re.compile(r"compat(-cleanup)?/\d+(\.\d+)+")
+_BRANCH = re.compile(r"compat(-cleanup)?/[0-9]+(\.[0-9]+)+")
 
 
 _TYPES = {"draft": bool, "cleanup": bool, "ready": bool, "number": int, "progress": dict}
@@ -105,7 +105,9 @@ def _invalid(i: Intent) -> str:
         return f"a {i.kind} write needs the commit's full sha, not {i.sha!r}"
     if i.kind in ("pr", "resumed") and not _BRANCH.fullmatch(i.branch):
         return f"not a factory branch: {i.branch!r}"
-    if i.kind == "tag" and not re.fullmatch(r"compat-checked/\d+(\.\d+)+", i.tag):
+    if i.kind in ("pr", "resumed") and i.branch == i.base:
+        return f"{i.branch!r} is the PR's base"
+    if i.kind == "tag" and not re.fullmatch(r"compat-checked/[0-9]+(\.[0-9]+)+", i.tag):
         return f"not a checked tag: {i.tag!r}"
     if i.kind in ("resumed", "hand_over") and not (type(i.number) is int and i.number > 0):
         return f"no PR number: {i.number!r}"
@@ -145,6 +147,10 @@ def execute(i: Intent, lease: str | None = None) -> dict:
     """The node's update: status, pr_url and the log line. Idempotent, so NET_RETRY (or `run.py publish`'s
     own retry) can repeat it after any step succeeded. lease: a new PR branch's expected tip ("" = must
     not exist), from a prepared run (checked()); None leaves it to the fetched origin/<branch>."""
+    # Every write, not only a loaded one: checked() and an in-process run build their own, and on a plan
+    # without branch protection nothing on GitHub keeps the token's push off the default branch.
+    if problem := _invalid(i):
+        raise Refused(f"not a factory write: {problem}")
     if i.kind == "tag":
         sh(["git", "push", "--no-follow-tags", "origin", f"{i.sha}:refs/tags/{i.tag}"], cwd=i.worktree,
            check=True, timeout=300)
@@ -284,8 +290,8 @@ def _publish_resumed(i: Intent) -> str:
 # ---------------------------------------------------------------- checked publishing (a prepared run)
 
 class Refused(Exception):
-    """The write a prepared run's offline part recorded doesn't fit what prepare recorded: nothing is
-    published. Not retried."""
+    """Nothing is published: the write isn't one the factory makes (execute), or a prepared run's
+    recorded write doesn't fit what prepare recorded (checked). Not retried."""
 
 
 MAX_TITLE, MAX_TEXT = 256, 65_536  # GitHub's limits
