@@ -4,21 +4,23 @@ Private: not part of the public export. The dated decision log, newest first, wi
 each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
-## Status (2026-12-01)
+## Status (2026-12-02)
 
-Live in TerminaLinker's and ga_helper's CI, daily at 22:17 UTC; a day with no new build ends
-after a ~30 s detect step. Claude codes and Codex reviews, on a ChatGPT login of CI's own. Both agents read
+Live from this repo's hub workflow since the cutover (2026-12-02, about 19:44 UTC), daily at 22:17 UTC for
+terminalinker and ga_helper, one after the other, with a GitHub App; their own workflows are disabled and wait
+for deletion (open item AE). A day with no new build ends after prepare's detect. Claude codes; Codex reviews
+on the hub's own ChatGPT login, Sol by default, Astra for a coder's `deep-review:` question, Luna near a limit.
+Not yet exercised from the hub: publishing, the notify comment, a pause and its resume (the ga_helper test run
+of 2026-12-02 is under way), a login refresh. Both agents read
 the IntelliJ sources and are judged on the platform's intent. Merged so far: TerminaLinker PR 1 (after a
 human rework, c2aa83e) and ga_helper PR 2, a 6-line compatibility fix. ga_helper PR 3, a deprecated-API
 cleanup, escalated after 5 attempts that patched a behaviour-changing replacement; the maintainer reworked it,
 and the prompts now keep callers' contracts or leave the usage (2026-12-01 entry).
-Work stopped by a usage limit or the job's clock waits in a labelled draft that a nightly run resumes;
-near a limit (the reviewer also ahead of the weekly pace) the factory switches to cheaper models. Not yet
-exercised on CI: the 2026-11-30 quota changes (stall rule, notes between attempts, Sol re-reviews), the
-2026-12-01 cleanup rules and CI's first login refresh.
+Work stopped by a usage limit or the job's clock waits in a labelled draft that a nightly run resumes. Not yet
+exercised on CI: the 2026-11-30 stall rule and notes between attempts, and the 2026-12-01 cleanup rules.
 
-Live repos: terminalinker (since 2026-11-20; Codex reviewer on CI's own login, secrets in the `compat-factory`
-environment, since 2026-11-25) and ga_helper (since 2026-11-26, set up that way from the start).
+Live repos: terminalinker (since 2026-11-20) and ga_helper (since 2026-11-26), from their own workflows until
+the 2026-12-02 cutover.
 
 ## Log
 

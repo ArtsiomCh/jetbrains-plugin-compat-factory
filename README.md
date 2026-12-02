@@ -3,7 +3,8 @@
 A LangGraph "software factory" that keeps a JetBrains plugin compatible with each new IDE build.
 When a new build ships, it widens `pluginUntilBuild`, builds, runs tests and the Plugin Verifier,
 has a coding agent fix whatever broke, reviews the change independently, and opens a PR that you merge.
-It runs nightly in each plugin repo's GitHub Actions, or locally with a checkpointed human gate.
+It runs nightly from this repository's GitHub Actions for every plugin repo listed in `plugins.yml`, with a
+GitHub App installed on them, or locally with a checkpointed human gate.
 
 ```mermaid
 flowchart LR

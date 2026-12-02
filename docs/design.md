@@ -380,6 +380,11 @@ History: [CI login and risks][h-1124-codex], [notify step][h-1127-notify], [tran
 
 ## CI setup
 
+CI runs from this repository's hub workflow (below) since 2026-12-02. The per-repo template described first
+is the former setup, being retired: its copies in the plugin repos are disabled. The hub keeps its detect-first
+behaviour (in `prepare`), the default-branch-only environments, the one-at-a-time rule and the Codex login
+handling, as below.
+
 - **Workflow template** in [templates/](../templates/compat-factory.yml), copied into each plugin repo's
   `.github/workflows/`: in this repo's own `.github/workflows/` it would run here, without secrets. Copies
   are updated by hand.
@@ -403,9 +408,9 @@ History: [CI login and risks][h-1124-codex], [notify step][h-1127-notify], [tran
 - **Windows-only plugin tests** are guarded in the plugin repo rather than run on a Windows runner (twice the
   minutes on private repos). CI never checks Windows path handling.
 
-**The hub workflow** ([compat-factory.yml](../.github/workflows/compat-factory.yml)) is the replacement being
-set up: this repository runs every plugin repo listed in `plugins.yml` with a GitHub App, and the plugin repos
-need no workflow, secrets or tokens. It is off until the repository variable `FACTORY_HUB_ENABLED` is `true`,
+**The hub workflow** ([compat-factory.yml](../.github/workflows/compat-factory.yml)): this repository runs
+every plugin repo listed in `plugins.yml` with a GitHub App, and the plugin repos need no workflow, secrets or
+tokens. It is off until the repository variable `FACTORY_HUB_ENABLED` is `true`,
 so a copy of the repository never runs it.
 - **One run at a time**, the plugins one after another (a matrix with `max-parallel: 1` over
   [compat-plugin.yml](../.github/workflows/compat-plugin.yml)), as they share the Codex login and the usage
