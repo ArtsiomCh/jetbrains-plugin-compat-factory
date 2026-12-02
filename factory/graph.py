@@ -24,7 +24,8 @@ from .state import FactoryState
 # Network-bound steps get retries; agent and build steps are retried by the fix loop instead.
 # retry_on is explicit: LangGraph's default skips RuntimeError and OSError, i.e. every failed
 # git/gh call (sh raises RuntimeError) and urllib error, so it would retry almost nothing.
-# These nodes are idempotent (see _push_and_pr), so a retry after a partial success is safe.
+# These nodes are idempotent (publish.execute; recording an intent replaces the file), so a retry after a
+# partial success is safe.
 # SetupError (a RuntimeError) is excluded: a missing login or JDK fails the same way every time.
 
 

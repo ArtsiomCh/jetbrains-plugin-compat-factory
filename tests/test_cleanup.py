@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from factory import agents, nodes, routes
+from factory import agents, nodes, publish, routes
 from factory.agents import COMMIT_MSG_FILE, LEFTOVERS_FILE, asks_for_cleanup, build_fix_prompt, read_leftovers
 from factory.repo_ops import CLEANUP_KINDS, parse_also_fix, parse_verifier_reports, remote_ref_exists, sh
 
@@ -153,7 +153,7 @@ def cleanup_run(tmp_path: Path, monkeypatch):
     git(checkout, "config", "user.email", "t@t")
     monkeypatch.setenv("FACTORY_REVIEWER", "none")
     pushed = []
-    monkeypatch.setattr(nodes, "_push_and_pr", lambda state, title, body, draft: pushed.append((title, body)) or "https://x/pull/3")
+    monkeypatch.setattr(publish, "_push_and_pr", lambda i: pushed.append((i.title, i.body)) or "https://x/pull/3")
 
     def start(usages: str, agent):
         state = {"repo_path": str(checkout), "base_branch": "main", "branch": "compat-cleanup/263.1",
@@ -358,16 +358,17 @@ def test_escalation_body_after_a_broken_build_reports_the_last_clean_count():
 def test_push_refuses_a_cleanup_pr_opened_meanwhile(monkeypatch):
     state = {"worktree": ".", "branch": "compat-cleanup/263.1", "also_fix": ["deprecated"]}
     monkeypatch.setattr(nodes, "head_sha", lambda wt: "ours")
-    monkeypatch.setattr(nodes, "sh", lambda *a, **k: pytest.fail("must not push"))
-    monkeypatch.setattr(nodes, "open_prs", lambda cwd: [
+    intent = nodes._new_pr(state, "t", "b", draft=False, done="")
+    monkeypatch.setattr(publish, "sh", lambda *a, **k: pytest.fail("must not push"))
+    monkeypatch.setattr(publish, "open_prs", lambda cwd: [
         {"headRefName": "compat-cleanup/263.1", "headRefOid": "theirs", "url": "u/5"}])
     with pytest.raises(RuntimeError, match="u/5 was opened while this run worked"):
-        nodes._push_and_pr(state, "t", "b", draft=False)
-    # A PR at our own HEAD is this node's earlier attempt: reused on retry.
-    monkeypatch.setattr(nodes, "sh", lambda *a, **k: (0, ""))
-    monkeypatch.setattr(nodes, "open_prs", lambda cwd: [
+        publish._push_and_pr(intent)
+    # A PR at our own HEAD is this write's earlier attempt: reused on retry.
+    monkeypatch.setattr(publish, "sh", lambda *a, **k: (0, ""))
+    monkeypatch.setattr(publish, "open_prs", lambda cwd: [
         {"headRefName": "compat-cleanup/263.1", "headRefOid": "ours", "url": "u/5"}])
-    assert nodes._push_and_pr(state, "t", "b", draft=False) == "u/5"
+    assert publish._push_and_pr(intent) == "u/5"
 
 
 def test_start_refuses_a_used_thread(tmp_path):

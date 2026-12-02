@@ -36,6 +36,11 @@ Private: not part of the public export. Dates are when an item was found; the de
 - **AB (2026-11-30), deferred review findings, each narrow:**
   - A re-reviewer at its usage limit pauses the run even when `FACTORY_REVIEWER`, on another CLI, has quota. CI uses Codex for both.
   - The coder's notes don't survive a pause: the next run's first attempt explores again. Deliberate, since the pause block sits in the PR body.
+- **AC (2026-12-02), publish retries, found while moving publishing into publish.py, unchanged by it:**
+  - Finishing a resumed PR: when the label is removed but the last body update fails, the retry finds the PR unlabelled, reports `already_handled` (no notify) and leaves the state block in the body.
+  - A hand-over comment is posted twice when its POST succeeds but the response is lost. A marker in the comment would let a retry see it.
+  - Both matter more once `run.py publish` runs in a job of its own (the hub plan): fix them there.
+- **AD (2026-12-02):** the template's `Publish` step (2026-12-02 log) hasn't run on CI. Roll it out to one plugin repo first, and check that run's log: `Recorded the ... write`, then the `Publish` step's `[publish]` line, and the notify comment.
 
 ## Ideas
 

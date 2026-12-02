@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from factory import nodes, pause, quota, routes
+from factory import nodes, pause, publish, quota, routes
 from factory.repo_ops import sh
 
 SHA_A, SHA_B, SHA_C = "a" * 40, "b" * 40, "c" * 40
@@ -228,10 +228,10 @@ def test_someone_elses_push_hands_over_but_a_recorded_one_resumes(paused_branch)
 @pytest.fixture
 def gh(monkeypatch):
     calls = []
-    monkeypatch.setattr(nodes, "update_pr", lambda n, cwd, **f: calls.append(("update", n, f)))
-    monkeypatch.setattr(nodes, "add_label", lambda n, cwd, name, d="": calls.append(("label+", n, name)))
-    monkeypatch.setattr(nodes, "remove_label", lambda n, cwd, name: calls.append(("label-", n, name)))
-    monkeypatch.setattr(nodes, "comment_pr", lambda n, cwd, body: calls.append(("comment", n, body)))
+    monkeypatch.setattr(publish, "update_pr", lambda n, cwd, **f: calls.append(("update", n, f)))
+    monkeypatch.setattr(publish, "add_label", lambda n, cwd, name, d="": calls.append(("label+", n, name)))
+    monkeypatch.setattr(publish, "remove_label", lambda n, cwd, name: calls.append(("label-", n, name)))
+    monkeypatch.setattr(publish, "comment_pr", lambda n, cwd, body: calls.append(("comment", n, body)))
     monkeypatch.setattr(nodes, "head_sha", lambda wt: SHA_C)
     monkeypatch.setattr(pause, "now", lambda: NOW)
     return calls
@@ -248,7 +248,7 @@ def paused_state(**over):
 
 def test_a_first_pause_opens_a_labelled_draft(gh, monkeypatch):
     opened = []
-    monkeypatch.setattr(nodes, "_push_and_pr", lambda s, title, body, draft: opened.append((title, body, draft))
+    monkeypatch.setattr(publish, "_push_and_pr", lambda i: opened.append((i.title, i.body, i.draft))
                         or "https://github.com/o/r/pull/9")
     update = nodes.pause(paused_state())
     title, body, draft = opened[0]
@@ -261,9 +261,9 @@ def test_a_first_pause_opens_a_labelled_draft(gh, monkeypatch):
 
 def test_a_resumed_publish_records_the_head_before_pushing(gh, monkeypatch):
     pushes = []
-    monkeypatch.setattr(nodes, "sh", lambda cmd, **k: pushes.append((cmd, len(gh))) or (0, ""))
-    monkeypatch.setattr(nodes, "pr_view", lambda n, cwd: pr(9, block(head=SHA_A)))
-    monkeypatch.setattr(nodes, "run", lambda cmd, **k: (0, "", ""))
+    monkeypatch.setattr(publish, "sh", lambda cmd, **k: pushes.append((cmd, len(gh))) or (0, ""))
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: pr(9, block(head=SHA_A)))
+    monkeypatch.setattr(publish, "run", lambda cmd, **k: (0, "", ""))
     state = paused_state(resume={"number": 9, "url": "u", "head": SHA_A}, review_unavailable="",
                          reviewer_limit=None, review={"verdict": "approve", "concerns": [], "summary": "ok"})
     update = nodes.open_pr(state)
@@ -279,10 +279,10 @@ def test_a_resumed_publish_records_the_head_before_pushing(gh, monkeypatch):
 def test_a_retried_publish_doesnt_push_twice(gh, monkeypatch):
     """NET_RETRY after this node's own push (and gh pr ready): the PR head and readiness are its own."""
     pushes = []
-    monkeypatch.setattr(nodes, "sh", lambda cmd, **k: pushes.append(cmd) or (0, ""))
-    monkeypatch.setattr(nodes, "pr_view", lambda n, cwd: {**pr(9, block(head=SHA_A, pending_head=SHA_C)),
-                                                          "headRefOid": SHA_C, "isDraft": False})
-    monkeypatch.setattr(nodes, "run", lambda cmd, **k: pytest.fail("already ready"))
+    monkeypatch.setattr(publish, "sh", lambda cmd, **k: pushes.append(cmd) or (0, ""))
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: {**pr(9, block(head=SHA_A, pending_head=SHA_C)),
+                                                            "headRefOid": SHA_C, "isDraft": False})
+    monkeypatch.setattr(publish, "run", lambda cmd, **k: pytest.fail("already ready"))
     state = paused_state(resume={"number": 9, "url": "u", "head": SHA_A}, review_unavailable="",
                          reviewer_limit=None, review={"verdict": "approve", "concerns": [], "summary": "ok"})
     assert nodes.open_pr(state)["status"] == "pr_opened" and pushes == []
@@ -291,9 +291,9 @@ def test_a_retried_publish_doesnt_push_twice(gh, monkeypatch):
 
 
 def test_the_recorded_progress_survives_a_crash_after_the_push(gh, monkeypatch):
-    monkeypatch.setattr(nodes, "sh", lambda cmd, **k: (0, ""))
-    monkeypatch.setattr(nodes, "pr_view", lambda n, cwd: pr(9, block(head=SHA_A, attempts=1)))
-    monkeypatch.setattr(nodes, "run", lambda cmd, **k: (0, "", ""))
+    monkeypatch.setattr(publish, "sh", lambda cmd, **k: (0, ""))
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: pr(9, block(head=SHA_A, attempts=1)))
+    monkeypatch.setattr(publish, "run", lambda cmd, **k: (0, "", ""))
     state = paused_state(resume={"number": 9, "url": "u", "head": SHA_A}, attempts=2, review_unavailable="",
                          reviewer_limit=None, review={"verdict": "approve", "concerns": [], "summary": "ok"})
     nodes.open_pr(state)
@@ -302,9 +302,38 @@ def test_the_recorded_progress_survives_a_crash_after_the_push(gh, monkeypatch):
     assert (recorded.role, recorded.paused_at) == ("reviewer", NOW - 3600)  # the pause it came from
 
 
+@pytest.mark.parametrize("node, over", [
+    ("open_pr", {"review_unavailable": "", "reviewer_limit": None,
+                 "review": {"verdict": "approve", "concerns": [], "summary": "ok"}}),
+    ("pause", {}),
+    ("escalate", {"reviewer_limit": None}),
+])
+def test_a_recorded_resumed_write_does_what_the_node_would(gh, monkeypatch, tmp_path, node, over):
+    """CI records the write (start --intent) and `run.py publish` does it later: the same calls, in the
+    same order, with the progress block rendered from the PR's prior block at publish time."""
+    pushes = []
+    monkeypatch.setattr(publish, "sh", lambda cmd, **k: pushes.append(cmd) or (0, ""))
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: pr(9, block(head=SHA_A)))
+    monkeypatch.setattr(publish, "run", lambda cmd, **k: (0, "", ""))
+    # Everything the progress block carries, through JSON: non-ASCII and "<" text, None counts, nested dicts.
+    state = paused_state(resume={"number": 9, "url": "u", "head": SHA_A}, attempts=2, also_fix=["deprecated"],
+                         branch="compat-cleanup/263.1", leftover_reasons={"use <A>": "kept: no successor on 233, é"},
+                         start_problems=[{"kind": "deprecated", "text": "use <A>", "source": "s"}],
+                         goal_baseline=3, goal_count=2, goal_prev=None, concern_counts=[3, 2], **over)
+    direct = getattr(nodes, node)(state)
+    calls, gh[:], pushed = list(gh), [], list(pushes)
+    pushes.clear()
+    path = tmp_path / "intent.json"
+    recorded = getattr(nodes, node)({**state, "intent_file": str(path)})
+    assert recorded["status"] == publish.PENDING and gh == [] and pushes == []
+    later = publish.execute(publish.load(path))
+    assert (gh, pushes) == (calls, pushed)
+    assert {k: later[k] for k in ("status", "pr_url", "history")} == {k: direct[k] for k in ("status", "pr_url", "history")}
+
+
 def test_a_resumed_pr_that_changed_hands_is_left_alone(gh, monkeypatch):
     unlabelled = {**pr(9), "labels": []}
-    monkeypatch.setattr(nodes, "pr_view", lambda n, cwd: unlabelled)
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: unlabelled)
     state = paused_state(resume={"number": 9, "url": "u", "head": SHA_A})
     assert nodes.escalate(state)["status"] == "already_handled" and gh == []
 

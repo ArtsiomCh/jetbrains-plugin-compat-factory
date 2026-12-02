@@ -12,7 +12,7 @@ from pathlib import Path
 from langgraph.types import interrupt
 
 from . import pause as pause_mod  # the `pause` node below would shadow the module
-from . import budget, quota, routes, transcripts
+from . import budget, publish, quota, routes, transcripts
 from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_DIFF_CHARS, MAX_NOTES_BYTES, MESSAGE_TIMEOUT, USAGE_LIMIT,
                      PreviousReview, agent_message, agent_spec,
                      asks_for_cleanup, build_fix_prompt, build_wrap_up_prompt, goal_usages,
@@ -22,12 +22,12 @@ from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_DIFF_CHARS, MAX_NOTES_BY
                      summarize_agent_output, wrap_up_writes)
 from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
-from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError, add_label,
-                       build_scripts_changed, branch_prs, bump_gradle_properties, branch_of, build_tuple, comment_pr,
+from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError,
+                       build_scripts_changed, branch_prs, bump_gradle_properties, branch_of, build_tuple,
                        commit_all, commits_ahead, discard_changes, get_prop, goal_texts, guard_checks, handles_build,
-                       has_blocking, has_label, head_sha, ignored, labelled_prs, open_prs, parse_pr_url, reason_for,
-                       parse_verifier_reports, pr_view, remote_ref_exists, remove_label, run, sh, sh_stdout,
-                       stage_all, tail, target_verified, untrusted_env, update_pr, verified_builds, verified_ides)
+                       has_blocking, has_label, head_sha, ignored, labelled_prs, open_prs, reason_for,
+                       parse_verifier_reports, pr_view, remote_ref_exists, sh, sh_stdout,
+                       stage_all, tail, target_verified, untrusted_env, verified_builds, verified_ides)
 
 WORK_ROOT = Path(os.environ.get("FACTORY_WORK_ROOT", "/tmp/compat-factory"))
 
@@ -875,88 +875,33 @@ def _pr_body(state, header: str) -> str:
     return "\n".join(lines)
 
 
-def _push_and_pr(state, title: str, body: str, draft: bool) -> str:
-    """Idempotent, so the node can be retried or resumed after any step succeeded."""
+def _publish(state, intent: publish.Intent, **update) -> dict:
+    """The run's one GitHub write, done here, or recorded for `run.py publish` when the run has an
+    intent_file (CI). `update`: the node's own fields, kept unless the write found the PR not ours."""
+    if path := state.get("intent_file"):
+        publish.record(intent, path)
+        return {**update, "status": publish.PENDING, "history": [f"Recorded the {intent.kind} write for run.py publish"]}
+    done = publish.execute(intent)
+    return done if done["status"] == "already_handled" else {**update, **done}
+
+
+def _new_pr(state, title: str, body: str, draft: bool, done: str, label: str = "",
+            label_text: str = "") -> publish.Intent:
     wt = state["worktree"]
-    if state.get("also_fix"):
-        # detect_target's open-PR check may be hours old (another run, or a PR reopened while this
-        # one waited at the gate), and the lease below accepts a tip fetched after that PR's push.
-        # A PR at our own HEAD is this node's earlier attempt (retry), not someone else's.
-        head = head_sha(wt)
-        if theirs := [p for p in open_prs(wt)
-                      if p["headRefName"] == state["branch"] and p.get("headRefOid") != head]:
-            raise RuntimeError(f"cleanup PR {theirs[0]['url']} was opened while this run worked; "
-                               "not overwriting it")
-    # --force-with-lease: a branch left by a run that died before opening its PR is factory-owned
-    # (detect_target found no PR for it) and is replaced; the lease still refuses if the branch
-    # moved since prepare_worktree's fetch.
-    # 5 min, not sh's hour: the job's time guard leaves budget.PUBLISH for the push and the PR calls.
-    sh(["git", "push", "--force-with-lease", "-u", "origin", state["branch"]], cwd=wt, check=True, timeout=300)
-    existing = [p for p in open_prs(wt) if p["headRefName"] == state["branch"]]
-    if existing:
-        return existing[0]["url"]
-    out = sh_stdout(["gh", "pr", "create", "--base", _base(state), "--head", state["branch"],
-                     "--title", title, "--body", body] + (["--draft"] if draft else []), cwd=wt)
-    return parse_pr_url(out)
+    return publish.Intent(kind="pr", worktree=wt, done=done, sha=head_sha(wt), branch=state["branch"],
+                          base=_base(state), title=title, body=body, draft=draft, label=label, label_text=label_text,
+                          cleanup=bool(state.get("also_fix")))
 
 
-class _NotOurs(Exception):
-    """The resumed PR changed hands during the run: closed, merged, marked ready, unlabelled (the
-    maintainer took it) or pushed to. Nothing is published."""
-
-
-def _progress_block(state, prior: pause_mod.Paused, head: str, pending_head: str = "") -> str:
-    """The resumed PR's block with this run's progress (attempts, review, reasons) and the pause it
-    came from: what a run after a crash here restores."""
-    return pause_mod.render(pause_mod.from_state(
-        state, role=prior.role, cli=prior.cli, reason=prior.reason, resets_at=prior.resets_at,
-        paused_at=prior.paused_at, head=head, pending_head=pending_head))
-
-
-def _publish_resumed(state, title: str, body: str, block: str | None, ready: bool, unlabel: bool) -> str:
-    """Updates the resumed draft. Each step is safe to repeat (NET_RETRY, or the next night after a
-    crash): the commit about to be pushed and this run's progress are recorded first, so a later run
-    accepts the push as the factory's (prepare_worktree) and keeps the attempts it used; the block stays
-    until the PR is ready and unlabelled, and the label goes last, so a run that dies early leaves the
-    PR resumable. block None: finishing (ready or escalated), the block goes at the end."""
+def _resumed(state, title: str, body: str, block: str | None, ready: bool, done: str) -> publish.Intent:
     wt, resume = state["worktree"], state["resume"]
-    number = resume["number"]
-    pr = pr_view(number, wt)
-    local, remote = head_sha(wt), pr["headRefOid"]
-    if pr["state"] != "OPEN" or not has_label(pr, pause_mod.LABEL) or pr.get("baseRefName") != _base(state):
-        raise _NotOurs(f"PR {pr['url']} is no longer open, labelled {pause_mod.LABEL} and based on {_base(state)}")
-    if remote not in (resume["head"], local):  # local: this node's own push, before a retry
-        raise _NotOurs(f"PR {pr['url']} was pushed to during the run")
-    if not pr.get("isDraft") and not (ready and remote == local):  # ready: this node's, before a retry
-        raise _NotOurs(f"PR {pr['url']} was marked ready by someone")
-    try:
-        prior = pause_mod.parse(pr["body"])
-    except ValueError as e:  # prepare_worktree read it at the start: a hand edit since
-        raise _NotOurs(f"PR {pr['url']}'s state block was edited during the run ({e})") from e
-    if remote != local:
-        update_pr(number, wt, body=pause_mod.with_block(pr["body"], _progress_block(state, prior, resume["head"], local)))
-        # The lease: the PR head this run started from. A merge commit or new commits fast-forward it.
-        sh(["git", "push", f"--force-with-lease={state['branch']}:{resume['head']}", "origin",
-            f"HEAD:refs/heads/{state['branch']}"], cwd=wt, check=True, timeout=300)
-    update_pr(number, wt, title=title, body=pause_mod.with_block(body, block or _progress_block(state, prior, local)))
-    if ready and pr.get("isDraft"):
-        rc, out, err = run(["gh", "pr", "ready", str(number)], cwd=wt, timeout=300)
-        if rc != 0:  # unverified with a fine-grained PAT (2026-11-29); the maintainer can do it
-            comment_pr(number, wt, f"The factory couldn't mark this PR ready for review; please do: "
-                                   f"{tail(out + err, 3)}")
-    if unlabel:
-        remove_label(number, wt, pause_mod.LABEL)
-    if block is None:
-        update_pr(number, wt, body=pause_mod.with_block(body, None))
-    return pr["url"]
+    return publish.Intent(kind="resumed", worktree=wt, done=done, sha=head_sha(wt), branch=state["branch"],
+                          base=_base(state), title=title, body=body, number=resume["number"], url=resume["url"],
+                          lease=resume["head"], block=block, progress=publish.progress(state), ready=ready)
 
 
-def _resumed_end(state, title: str, body: str, ready: bool, status: str, done: str) -> dict:
-    try:
-        url = _publish_resumed(state, title, body, None, ready=ready, unlabel=True)
-    except _NotOurs as e:
-        return {"status": "already_handled", "history": [f"{e}; left as it is"]}
-    return {"pr_url": url, "status": status, "history": [f"{done}: {url}"]}
+def _resumed_end(state, title: str, body: str, ready: bool, done: str) -> dict:
+    return _publish(state, _resumed(state, title, body, None, ready=ready, done=f"{done}: {{url}}"))
 
 
 def _header_notes(state) -> str:
@@ -982,10 +927,9 @@ def open_pr(state):
         title, header = f"Compatibility with {v}", f"Widens compatibility to {v} ({state['target_build']})."
     body = _pr_body(state, header + _header_notes(state))
     if state.get("resume"):
-        return _resumed_end(state, title, body, ready=True, status="pr_opened", done="Paused PR finished")
+        return _resumed_end(state, title, body, ready=True, done="Paused PR finished")
     # Not a draft even under auto_gate: merging is the maintainer's gate.
-    url = _push_and_pr(state, title, body, draft=False)
-    return {"pr_url": url, "status": "pr_opened", "history": [f"PR opened: {url}"]}
+    return _publish(state, _new_pr(state, title, body, draft=False, done="PR opened: {url}"))
 
 
 def _what(state) -> str:
@@ -1023,19 +967,11 @@ def pause(state):
               f"{pause_mod.LABEL} label.")
     title, body = _title(state, "[paused] "), _pr_body(state, header + _header_notes(state))
     if state.get("resume"):
-        try:
-            url = _publish_resumed(state, title, body, block, ready=False, unlabel=False)
-        except _NotOurs as e:
-            return {"status": "already_handled", "history": [f"{e}; left as it is"]}
-        return {"pr_url": url, "status": "still_paused", "paused_at": first,
-                "history": [f"Paused again: {url} ({reason})"]}
-    url = _push_and_pr(state, title, pause_mod.with_block(body, block), draft=True)
-    number = int(url.rstrip("/").rsplit("/", 1)[1])
-    # The label at once: unlabelled, the draft would only mark its build handled, and no run would
-    # pick it up. A crash between the two calls leaves a draft titled [paused] to label by hand.
-    add_label(number, wt, pause_mod.LABEL, "The factory continues this PR on a nightly run")
-    update_pr(number, wt, title=title, body=pause_mod.with_block(body, block))  # when _push_and_pr found it (a retry)
-    return {"pr_url": url, "status": "paused", "paused_at": first, "history": [f"Paused as draft PR: {url} ({reason})"]}
+        return _publish(state, _resumed(state, title, body, block, ready=False,
+                                        done=f"Paused again: {{url}} ({reason})"), paused_at=first)
+    return _publish(state, _new_pr(state, title, pause_mod.with_block(body, block), draft=True,
+                                   done=f"Paused as draft PR: {{url}} ({reason})", label=pause_mod.LABEL,
+                                   label_text="The factory continues this PR on a nightly run"), paused_at=first)
 
 
 def hand_over(state):
@@ -1048,12 +984,11 @@ def hand_over(state):
         f"{budget.REASON} and the branch has nothing to ship" if state.get("out_of_time")
         else "the coder is still at its usage limit and the branch has nothing new to ship" if state.get("agent_unavailable")
         else "the resumed run found nothing more to do (no changes left against the base, or no cleanup progress)")
-    cwd = state.get("worktree") or _repo(state)
-    # The label first: a retry after it then doesn't post the comment twice (a 404 on removal is fine).
-    remove_label(resume["number"], cwd, pause_mod.LABEL)
-    comment_pr(resume["number"], cwd, f"The factory handed this paused PR over and won't continue it: {reason}.")
-    return {"pr_url": resume["url"], "status": "handed_over",
-            "history": [f"Handed over {resume['url']}: {reason}"]}
+    cwd = str(state.get("worktree") or _repo(state))
+    return _publish(state, publish.Intent(
+        kind="hand_over", worktree=cwd, done=f"Handed over {{url}}: {reason}",
+        number=resume["number"], url=resume["url"],
+        comment=f"The factory handed this paused PR over and won't continue it: {reason}."))
 
 
 def _stall_note(state) -> str:
@@ -1084,9 +1019,9 @@ def escalate(state):
         header = f"The factory could not finish {what} after {state.get('attempts', 0)} agent attempts."
     title, body = _title(state, "[needs human] "), _pr_body(state, header + _header_notes(state))
     if state.get("resume"):
-        return _resumed_end(state, title, body, ready=False, status="escalated", done="Paused PR escalated")
-    url = _push_and_pr(state, title, body, draft=True)
-    return {"pr_url": url, "status": "escalated", "history": [f"Escalated as draft PR: {url}"]}
+        return _resumed_end(state, title, body, ready=False, done="Paused PR escalated")
+    return _publish(state, _new_pr(state, title, body, draft=True,
+                                   done="Escalated as draft PR: {url}"))
 
 
 def cleanup_done(state):
@@ -1120,9 +1055,10 @@ def no_changes(state):
         return {"status": "already_compatible", "history": [f"Already compatible with {v}; nothing to ship"]}
     # Scheduled runs skip a build only if its tag or PR exists; without the tag the next run would
     # build and verify the same build again. HEAD is the base commit here.
-    sh(["git", "push", "origin", f"HEAD:refs/tags/{checked_tag(build)}"], cwd=state["worktree"], check=True)
-    return {"status": "already_compatible",
-            "history": [f"Already compatible with {v} ({build}); pushed tag {checked_tag(build)}"]}
+    wt = state["worktree"]
+    return _publish(state, publish.Intent(
+        kind="tag", worktree=wt, sha=head_sha(wt), tag=checked_tag(build),
+        done=f"Already compatible with {v} ({build}); pushed tag {checked_tag(build)}"))
 
 
 def finish(state):

@@ -282,6 +282,16 @@ The agents and Gradle get an environment without the GitHub token or the Actions
 Claude reviewer runs with `--safe-mode`, so hooks or a `CLAUDE.md` the coder wrote don't load; the Codex
 reviewer works in a clean checkout of HEAD.
 
+**Publishing is the run's last step, as data** ([publish.py](../factory/publish.py)). A run makes its GitHub
+writes in one terminal node: a new PR (opened, escalated, or a first pause), a resumed PR finished or paused
+again, a hand-over, or the checked tag. The node describes them as one intent: what to push, which PR, title,
+body, labels and the pause block. A local run carries it out at once. CI records it (`run.py start --intent`)
+and carries it out in a later `Publish` step (`run.py publish`), with the same retries; the notify step reads
+that step's outputs. The status comes from the kind of write, not from the record. The commit pushed is the
+one recorded, not whatever the worktree holds then. A resumed PR's progress block is completed from the PR's
+own block at publish time, as before. For now the step runs in the same job, so the risks below are
+unchanged; the intent is what lets publishing move to a job that runs no plugin code.
+
 Accepted risks (the defences are the guards, the reviewer and the human merge):
 - Code in the `compat` job, including Gradle code the coder edited, runs as the same user and can read that
   job's secrets (the AI logins, `FACTORY_GH_TOKEN`), replace the agent programs, or leave processes and
@@ -297,7 +307,8 @@ Accepted risks (the defences are the guards, the reviewer and the human merge):
   refresh and the save; in `compat` a refresh after a 401 mid-run is never saved, which the 2-day refresh
   margin makes unlikely.
 
-History: [CI login and risks][h-1124-codex], [notify step][h-1127-notify], [transcripts][h-1128].
+History: [CI login and risks][h-1124-codex], [notify step][h-1127-notify], [transcripts][h-1128],
+[publish step][h-1202-publish].
 
 ## CI setup
 
@@ -340,6 +351,7 @@ redacted ([operations](operations.md#see-what-the-coder-and-the-reviewer-did-on-
 
 History: [usage][h-1127-usage], [transcripts][h-1128].
 
+[h-1202-publish]: history.md#2026-12-02-ci-records-the-runs-github-write-and-a-later-step-carries-it-out
 [h-1201]: history.md#2026-12-01-in-a-cleanup-a-replacement-must-keep-what-callers-rely-on-or-the-usage-stays-a-non-deprecated-sibling-may-bridge-a-missing-successor
 [h-1130]: history.md#2026-11-30-spend-less-quota-per-pr-stop-stalled-review-loops-carry-notes-between-attempts-re-review-on-sol-pace-the-reviewer
 [h-1129-time]: history.md#2026-11-29-5-fix-attempts-with-a-guard-on-the-ci-jobs-time

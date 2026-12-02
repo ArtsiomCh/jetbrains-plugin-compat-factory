@@ -1,0 +1,131 @@
+"""The GitHub write as data (factory/publish.py) and `run.py publish`; the writes themselves are tested
+in test_pause (resumed PRs, hand-over), test_infra (push, tag) and test_cleanup."""
+import json
+import sys
+
+import pytest
+
+import run
+from factory import nodes, publish
+
+SHA = "c" * 40
+
+
+@pytest.fixture
+def head(monkeypatch):
+    monkeypatch.setattr(nodes, "head_sha", lambda wt: SHA)
+
+
+def state(**over):
+    return {"worktree": "wt", "branch": "compat/263.1", "base_branch": "main", "target_build": "263.1",
+            "target_version": "2026.3", "auto_gate": True, "attempts": 1, "history": [], **over}
+
+
+@pytest.mark.parametrize("node, extra, status", [
+    ("open_pr", {}, "pr_opened"),
+    ("escalate", {}, "escalated"),
+    ("pause", {"out_of_time": True, "work_to_ship": True}, "paused"),
+    ("hand_over", {"resume": {"number": 9, "url": "u", "head": SHA}, "hand_over": "conflicts"}, "handed_over"),
+    ("no_changes", {}, "already_compatible"),
+])
+def test_each_write_round_trips_and_names_its_status(head, tmp_path, node, extra, status):
+    path = tmp_path / "intent.json"
+    update = getattr(nodes, node)(state(intent_file=str(path), **extra))
+    assert update["status"] == publish.PENDING
+    intent = publish.load(path)
+    assert publish.status(intent) == status
+    publish.record(intent, path)
+    assert publish.load(path) == intent  # recorded again (a NET_RETRY): replaced, not appended
+
+
+def test_a_pause_keeps_paused_at_only_when_published(head, monkeypatch, tmp_path):
+    """A resumed PR taken over during the run (unlabelled): nothing published, nothing of the node's kept."""
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: {"number": 9, "url": "u", "state": "OPEN", "isDraft": True,
+                                                            "labels": [], "headRefOid": SHA, "baseRefName": "main"})
+    s = state(out_of_time=True, work_to_ship=True, resume={"number": 9, "url": "u", "head": SHA})
+    update = nodes.pause(s)
+    assert update["status"] == "already_handled" and "paused_at" not in update
+    assert "paused_at" in nodes.pause({**s, "intent_file": str(tmp_path / "i.json")})
+
+
+TAG = {"version": 1, "kind": "tag", "worktree": ".", "done": "", "sha": SHA, "tag": "compat-checked/263.1"}
+
+
+@pytest.mark.parametrize("data, error", [
+    ({**TAG, "version": 2}, "version 1"),
+    ({**TAG, "kind": "merge"}, "unknown kind"),
+    ({**TAG, "status": "pr_opened"}, "unknown field"),
+    # An empty source in a push refspec deletes the remote ref.
+    ({**TAG, "sha": ""}, "full sha"),
+    ({**TAG, "tag": "v1.0"}, "not a checked tag"),
+    ({**TAG, "kind": "pr", "branch": "main"}, "not a factory branch"),
+    ({**TAG, "kind": "resumed", "branch": "compat/263.1", "number": 9}, "no lease"),
+    ({**TAG, "kind": "hand_over", "sha": ""}, "no PR number"),
+])
+def test_an_unexpected_intent_is_refused(tmp_path, data, error):
+    path = tmp_path / "intent.json"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match=error):
+        publish.load(path)
+
+
+def test_start_with_an_intent_needs_the_auto_gate(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["run.py", "start", "--repo", ".", "--intent", "i.json"])
+    with pytest.raises(SystemExit) as e:
+        run.main()
+    assert e.value.code == 2
+
+
+def test_start_drops_an_earlier_runs_intent(monkeypatch, tmp_path):
+    stale = tmp_path / "intent.json"
+    stale.write_text("{}")
+    seen = {}
+
+    def drive(graph, inp, config, interactive):
+        seen["exists"], seen["inp"] = stale.exists(), inp
+        return "already_handled"
+
+    monkeypatch.setattr(run, "drive", drive)
+    monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", "--repo", ".",
+                                      "--auto-gate", "--intent", str(stale)])
+    assert run.main() == 0
+    assert seen["exists"] is False and seen["inp"]["intent_file"] == str(stale.resolve())
+
+
+def test_a_refused_start_keeps_a_waiting_intent(monkeypatch, tmp_path):
+    pending = tmp_path / "intent.json"
+    pending.write_text("{}")
+    monkeypatch.setattr(run, "thread_exists", lambda saver, config: True)
+    monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", "--repo", ".",
+                                      "--auto-gate", "--intent", str(pending), "--thread", "t1"])
+    with pytest.raises(SystemExit):
+        run.main()
+    assert pending.exists()
+
+
+def test_publish_does_the_recorded_write_and_reports_it(monkeypatch, tmp_path, capsys):
+    path = tmp_path / "intent.json"
+    publish.record(publish.Intent(kind="tag", worktree=".", done="pushed tag", sha=SHA, tag="compat-checked/263.1"), path)
+    tries = []
+
+    def execute(intent):
+        tries.append(intent)
+        if len(tries) == 1:
+            raise RuntimeError("gh: connection reset")
+        return {"status": "already_compatible", "history": [intent.done]}
+
+    monkeypatch.setattr(publish, "execute", execute)
+    monkeypatch.setattr(run.time, "sleep", lambda s: None)
+    out = tmp_path / "github_output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    monkeypatch.setattr(sys, "argv", ["run.py", "publish", "--intent", str(path)])
+    assert run.main() == 0
+    assert len(tries) == 2 and tries[1].tag == "compat-checked/263.1"
+    assert out.read_text() == "status=already_compatible\npr_url=\n"
+    assert "[publish] pushed tag" in capsys.readouterr().out
+    # A PR's URL goes to the notify step.
+    monkeypatch.setattr(publish, "execute", lambda i: {"status": "pr_opened", "pr_url": "https://x/pull/3",
+                                                       "history": ["PR opened"]})
+    out.write_text("")
+    assert run.main() == 0
+    assert out.read_text() == "status=pr_opened\npr_url=https://x/pull/3\n"

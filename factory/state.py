@@ -33,6 +33,7 @@ class FactoryState(TypedDict):
     resume_mode: NotRequired[str]      # due | any: with no new build, continue a paused draft (factory/pause.py)
     resume_pr: NotRequired[int]        # the paused PR the workflow's detect step chose ...
     resume_head: NotRequired[str]      # ... and the head it saw there
+    intent_file: NotRequired[str]      # CI: record the GitHub write here for `run.py publish` (factory/publish.py)
 
     # ---- working state -----------------------------------------------------
     branch: NotRequired[str]           # compat/<build>, or compat-cleanup/<build> with also_fix
@@ -73,7 +74,7 @@ class FactoryState(TypedDict):
     pr_url: NotRequired[str]
     # running | already_handled | already_compatible | pr_opened | escalated | rejected
     # | nothing_to_fix | goal_not_met (also_fix runs) | agent_unavailable | out_of_time | paused | still_paused
-    # | handed_over
+    # | handed_over | publish_pending (recorded to intent_file; `run.py publish` reports the final one)
     status: NotRequired[str]
 
     # Append-only audit log; every node adds lines, the PR body includes it.

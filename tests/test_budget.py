@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from factory import agents, budget, nodes, pause, routes
+from factory import agents, budget, nodes, pause, publish, routes
 from factory.repo_ops import TIMEOUT_RC
 
 
@@ -113,10 +113,10 @@ def test_a_review_that_cant_finish_isnt_started(monkeypatch, tmp_path):
 
 def test_a_time_pause_says_so(monkeypatch):
     monkeypatch.setattr(nodes, "head_sha", lambda wt: "c" * 40)
-    monkeypatch.setattr(nodes, "add_label", lambda *a, **k: None)
-    monkeypatch.setattr(nodes, "update_pr", lambda *a, **k: None)
+    monkeypatch.setattr(publish, "add_label", lambda *a, **k: None)
+    monkeypatch.setattr(publish, "update_pr", lambda *a, **k: None)
     opened = []
-    monkeypatch.setattr(nodes, "_push_and_pr", lambda s, t, body, draft: opened.append(body) or "https://x/pull/4")
+    monkeypatch.setattr(publish, "_push_and_pr", lambda i: opened.append(i.body) or "https://x/pull/4")
     state = {"worktree": ".", "branch": "compat/263.1", "base_branch": "main", "target_build": "263.1",
              "target_version": "2026.3", "attempts": 2, "out_of_time": True, "work_to_ship": True, "history": [],
              "verified_sha": "b" * 40}

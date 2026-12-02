@@ -313,7 +313,16 @@ jobs:
           fi
           python .factory/run.py --db "$RUNNER_TEMP/factory.sqlite" start $FACTORY_ARGS \
             --target-build "$DETECTED_BUILD" --target-version "$DETECTED_VERSION" \
-            --auto-gate $VERIFY_ONLY "${PAUSED[@]}"
+            --auto-gate $VERIFY_ONLY "${PAUSED[@]}" --intent "$RUNNER_TEMP/publish-intent.json"
+
+      # The run's GitHub write (a PR, a pause, a hand-over or the checked tag), which the factory step
+      # records instead of doing (factory/publish.py).
+      - name: Publish
+        id: publish
+        if: steps.factory.outputs.status == 'publish_pending'
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_GH_TOKEN }}
+        run: python .factory/run.py publish --intent "$RUNNER_TEMP/publish-intent.json"
 
       # The PR is opened with FACTORY_GH_TOKEN, your PAT, and GitHub doesn't notify you of your own
       # actions. A mention from github-actions[bot] does notify. One ping per outcome: a run opens at
@@ -322,15 +331,15 @@ jobs:
       # the owner with a person's login. A failed factory step or comment fails the run, which GitHub
       # reports to whoever last changed the schedule.
       - name: Notify the maintainer
-        if: ${{ !inputs.verify_only && steps.factory.outputs.pr_url != '' }}
+        if: ${{ !inputs.verify_only && steps.publish.outputs.pr_url != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_URL: ${{ steps.factory.outputs.pr_url }}
-          STATUS: ${{ steps.factory.outputs.status }}
+          PR_URL: ${{ steps.publish.outputs.pr_url }}
+          STATUS: ${{ steps.publish.outputs.status }}
           OWNER: ${{ github.repository_owner }}
         run: |
-          # Agent-edited build code ran in the factory step and could have written its own outputs
-          # (untrusted_env drops GITHUB_OUTPUT, but the file's path is guessable).
+          # Agent-edited build code ran in the factory step and could have written the publish step's
+          # outputs or its intent (untrusted_env drops GITHUB_OUTPUT, but the file's path is guessable).
           [[ "$PR_URL" =~ ^https://github\.com/$GITHUB_REPOSITORY/pull/([0-9]+)$ ]] || {
             echo "::error::unexpected PR URL: $PR_URL"; exit 1; }
           case "$STATUS" in

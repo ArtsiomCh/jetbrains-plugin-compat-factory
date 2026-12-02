@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from factory import agents, nodes
+from factory import agents, nodes, publish
 from factory.agents import run_coding_agent
 from factory.graph import transient
 from factory.repo_ops import (LAUNCH_FAILED_RC, TARGET_IDE_ENV, TIMEOUT_RC, SetupError, commit_all, guard_checks, parse_pr_url,
@@ -426,7 +426,7 @@ def test_push_and_pr_replaces_orphan_branch_and_reuses_pr(repo, monkeypatch, tmp
     git(wt, "commit", "-q", "--allow-empty", "-m", "new run")
 
     created = []
-    monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [
+    monkeypatch.setattr(publish, "open_prs", lambda cwd, repo=None: [
         {"headRefName": "compat/263.1", "url": "https://github.com/o/r/pull/9"}] if created else [])
 
     def fake_stdout(cmd, cwd=None, **kw):
@@ -434,12 +434,29 @@ def test_push_and_pr_replaces_orphan_branch_and_reuses_pr(repo, monkeypatch, tmp
         created.append(cmd)
         return "https://github.com/o/r/pull/9\n"
 
-    monkeypatch.setattr(nodes, "sh_stdout", fake_stdout)
-    assert nodes._push_and_pr(state, "t", "b", draft=False) == "https://github.com/o/r/pull/9"
+    monkeypatch.setattr(publish, "sh_stdout", fake_stdout)
+    intent = nodes._new_pr(state, "t", "b", draft=False, done="")
+    assert publish._push_and_pr(intent) == "https://github.com/o/r/pull/9"
     assert git(remote, "rev-parse", "compat/263.1") == git(wt, "rev-parse", "HEAD")
     # Retried after gh created the PR: reuses it instead of failing on "already exists".
-    assert nodes._push_and_pr(state, "t", "b", draft=False) == "https://github.com/o/r/pull/9"
+    assert publish._push_and_pr(intent) == "https://github.com/o/r/pull/9"
     assert len(created) == 1
+
+
+def test_push_and_pr_refuses_a_branch_moved_since_the_fetch(repo, tmp_path):
+    checkout, remote = repo
+    state = _state(checkout)
+    state.update(nodes.prepare_worktree(state))
+    wt = Path(state["worktree"])
+    git(wt, "commit", "-q", "--allow-empty", "-m", "this run")
+    other = tmp_path / "other"
+    git(tmp_path, "clone", "-q", str(remote), str(other))
+    git(other, "checkout", "-q", "-b", "compat/263.1")
+    git(other, "commit", "-q", "--allow-empty", "-m", "pushed meanwhile")
+    git(other, "push", "-q", "origin", "compat/263.1")
+    with pytest.raises(RuntimeError, match="stale info|rejected"):
+        publish._push_and_pr(nodes._new_pr(state, "t", "b", draft=False, done=""))
+    assert git(remote, "rev-parse", "compat/263.1") == git(other, "rev-parse", "HEAD")
 
 
 @pytest.mark.parametrize("output, rc, outcome", [

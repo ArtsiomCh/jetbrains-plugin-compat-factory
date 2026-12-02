@@ -37,7 +37,8 @@ flowchart TD
     V & F & R -.->|resumed run ending without a PR| HO
 ```
 
-Terminal nodes set `status` and, where something is published, `pr_url`. `run.py` maps statuses to exit
+Terminal nodes set `status` and, where something is published, `pr_url`; with `--intent`, the publishing ones
+set `publish_pending` and `run.py publish` reports the final status and URL. `run.py` maps statuses to exit
 codes (0 done, 1 `goal_not_met` / `agent_unavailable` / `out_of_time` / `verify_problems`, 2
 `setup_error`).
 
@@ -66,13 +67,15 @@ confirms. The routes loop until the review approves, attempts run out, or the re
 **Gate and publish.** Locally, `human_gate` interrupts with the diffstat and the review; `run.py resume`
 answers it. On CI (`auto_gate`) an approval goes straight to `open_pr`. `open_pr` and `escalate` push the
 branch with a lease and open a PR (escalations as drafts); the body comes from `_pr_body` (review, usages
-removed and left, the factory log). `no_changes` pushes the `compat-checked/<build>` tag on CI.
+removed and left, the factory log). `no_changes` pushes the `compat-checked/<build>` tag on CI. Each of
+these nodes, `pause` and `hand_over` describe their GitHub write as a `publish.Intent`, which `_publish`
+carries out ([publish.py](../factory/publish.py)) or, given `--intent`, records for `run.py publish`.
 
 **Pause and resume.** When a usage limit or the job's clock stops work that is worth keeping, `pause` opens
 (or updates) a draft labelled `compat-factory-paused` whose body ends in a hidden state block
 ([pause.py](../factory/pause.py)). A later run's `detect_target` restores the run state from that block,
 `prepare_worktree` checks the head is the factory's last push, and the normal flow continues. Publishing a
-resumed PR goes through `_publish_resumed`, ordered so a crash at any step leaves it resumable. A resumed
+resumed PR goes through `publish._publish_resumed`, ordered so a crash at any step leaves it resumable. A resumed
 draft the factory can't continue goes to `hand_over`.
 
 ## Modules
@@ -82,7 +85,8 @@ draft the factory can't continue goes to `hand_over`.
 | [graph.py](../factory/graph.py) | Wires nodes and edges; retry policies for network-bound nodes | none |
 | [routes.py](../factory/routes.py) | Edge routing as pure functions of state; attempt budget, stall rule | none |
 | [state.py](../factory/state.py) | `FactoryState`: inputs, working state, `history` (append-only) | none |
-| [nodes.py](../factory/nodes.py) | The graph's nodes, in flow order; PR bodies, titles and publishing | git, gh, Gradle, agents |
+| [nodes.py](../factory/nodes.py) | The graph's nodes, in flow order; PR bodies, titles and the publish intents | git, gh, Gradle, agents |
+| [publish.py](../factory/publish.py) | The run's GitHub write as data: record, load, carry out (push, PR, labels, pause block, hand-over, tag) | git, gh |
 | [agents.py](../factory/agents.py) | Coder and reviewer CLI commands, prompt assembly, commit-message handling, the review verdict | runs `claude` / `codex` |
 | [prompts/](../factory/prompts/) | The prompts' long sections as text files ([prompts.md](prompts.md)) | none |
 | [repo_ops.py](../factory/repo_ops.py) | Deterministic helpers: version bump, verifier report parsing, guards, git and gh wrappers, `untrusted_env` | git, gh |
@@ -93,8 +97,8 @@ draft the factory can't continue goes to `hand_over`.
 | [transcripts.py](../factory/transcripts.py) | Copies coder transcripts, edits patches and reviewer events to the artifact, redacted; tool counts | artifact directory |
 | [codex_login.py](../factory/codex_login.py) | CI's Codex login: restore, probe, refresh, save, upload | GitHub secrets |
 | [jetbrains.py](../factory/jetbrains.py) | Latest build and release version from JetBrains' releases feed | network |
-| [run.py](../run.py) | CLI: `start`, `resume`, `detect`; SQLite checkpoints; exit codes; step outputs for CI | |
-| [templates/compat-factory.yml](../templates/compat-factory.yml) | The workflow each plugin repo copies: `codex-login` job, then `compat` (detect, setup, factory run, notify, artifact) | |
+| [run.py](../run.py) | CLI: `start`, `resume`, `detect`, `publish`; SQLite checkpoints; exit codes; step outputs for CI | |
+| [templates/compat-factory.yml](../templates/compat-factory.yml) | The workflow each plugin repo copies: `codex-login` job, then `compat` (detect, setup, factory run, publish, notify, artifact) | |
 | [langgraph.json](../langgraph.json) | The graph for `langgraph dev` and LangSmith Deployment | |
 
 ## Files the coder writes
@@ -119,6 +123,7 @@ faked.
 | test_agents_codex.py | agent commands, reviewer prompts and verdicts |
 | test_prompt_golden.py | every prompt, byte for byte against tests/golden/ |
 | test_pause.py | state block, routes, pick-up, resumed worktree, publishing |
+| test_publish.py | publish intents: record, load, status, `run.py publish` |
 | test_budget.py, test_quota.py | job time guard, quota readings and fallback |
 | test_platform_sources.py | source roles, download, cache |
 | test_transcripts.py | transcript copy and redaction |

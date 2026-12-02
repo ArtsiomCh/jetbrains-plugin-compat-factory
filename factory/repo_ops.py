@@ -65,7 +65,7 @@ NO_VERIFIER_IDE = re.compile(r"No IDE resolved for verification with the Intelli
 GITHUB_SECRETS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 AI_SECRETS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY")
 # Actions' command files: through them, a step's processes set later steps' outputs, environment
-# and PATH (the workflow's notify step reads the factory step's outputs).
+# and PATH (the workflow's Publish and notify steps read the factory step's and Publish step's outputs).
 GITHUB_COMMAND_FILES = ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
 # The directory the workflow uploads as an artifact (transcripts.py). Dropped like the command files:
 # build code shouldn't be pointed at it, though its path stays guessable (docs/design.md, accepted risks).

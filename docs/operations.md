@@ -38,7 +38,7 @@ To see what the factory makes of a change a human already fixed, without touchin
    git -C origin.git update-ref refs/heads/main <PR base commit>
    git clone origin.git my-plugin
    ```
-2. A wrapper next to them that stubs GitHub and calls the runner: `nodes.open_prs` and `nodes.branch_prs` return `[]`, `nodes._push_and_pr` raises, then `sys.exit(run.main())` (put the factory repo on `sys.path` first).
+2. A wrapper next to them that stubs GitHub and calls the runner: `nodes.open_prs` and `nodes.branch_prs` return `[]`, `publish.execute` raises (every push and PR call goes through it), then `sys.exit(run.main())` (put the factory repo on `sys.path` first).
 3. Run it like CI, from Git Bash: `JAVA_HOME` set, `FACTORY_AGENT=claude:opus:high`, `FACTORY_REVIEWER=codex:gpt-6.2-astra:high`, then `python replay.py --db replay.sqlite start --repo my-plugin --base main --target-build <build> --target-version <version> --also-fix deprecated --no-wait`.
 4. It stops at `human_gate` with nothing pushed; compare `git diff origin/main...HEAD` in the worktree (`.compat-worktrees/` next to the clone) and the commit messages with the human fix.
 
@@ -96,7 +96,7 @@ A draft labelled `compat-factory-paused` holds work an AI's usage limit stopped 
    gh workflow run compat-factory.yml -R <owner>/<repo>
    gh run view <id> -R <owner>/<repo> --log-failed
    ```
-   A verify-only run exits 1 (`status=verify_problems`) on a failed build, a blocking verifier problem or no report for the target. A clean full run ends with `status=already_compatible` and pushes tag `compat-checked/<build>`.
+   A verify-only run exits 1 (`status=verify_problems`) on a failed build, a blocking verifier problem or no report for the target. A clean full run's factory step ends with `status=publish_pending`, and its `Publish` step with `status=already_compatible`, after pushing tag `compat-checked/<build>`.
    Once per plugin, also run `./gradlew verifyPluginProjectConfiguration`: it warns about setup the factory doesn't check, such as a since-build below the platform the plugin compiles against.
 5. Optional: remove deprecated (or other) API usages with a manual cleanup run. It needs no new IDE build, opens a PR from `compat-cleanup/<build>`, and exits 1 (`goal_not_met`) if the agent removed nothing. `also_fix` takes any combination of the non-blocking kinds, separated by spaces or commas, or `all`:
    ```bash
