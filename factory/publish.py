@@ -8,16 +8,23 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 from . import pause as pause_mod
-from .repo_ops import (add_label, comment_pr, has_label, open_prs, parse_pr_url, pr_view, remove_label, run, sh,
-                       sh_stdout, tail, update_pr)
+from .repo_ops import (add_label, comment_pr, guard_checks, has_label, head_prs, parse_pr_url, pr_view,
+                       protected_paths, remove_label, rev, run, sh, sh_stdout, tail, update_pr)
 
 VERSION = 1
 PENDING = "publish_pending"
 KINDS = ("pr", "resumed", "hand_over", "tag")
+LABEL_TEXT = "The factory continues this PR on a nightly run"
+
+
+def checked_tag(build: str) -> str:
+    """Marks a build verified with nothing to change. A tag, not a branch: one is pushed per
+    checked build, and tags stay out of the branch list."""
+    return f"compat-checked/{build}"
 
 
 @dataclass
@@ -79,10 +86,19 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 _BRANCH = re.compile(r"compat(-cleanup)?/\d+(\.\d+)+")
 
 
+_TYPES = {"draft": bool, "cleanup": bool, "ready": bool, "number": int, "progress": dict}
+
+
 def _invalid(i: Intent) -> str:
     """What a node never records: an empty sha would make a push refspec delete the ref."""
+    for f in fields(Intent):
+        value, wanted = getattr(i, f.name), _TYPES.get(f.name, str)
+        if not (type(value) is wanted or (f.name == "block" and value is None)):
+            return f"{f.name} isn't a {wanted.__name__}"
     if i.kind not in KINDS:
         return f"unknown kind {i.kind!r}"
+    if i.ready and i.block is not None:
+        return "a PR marked ready keeps no pause block"
     if i.kind != "hand_over" and not _SHA.fullmatch(i.sha):
         return f"a {i.kind} write needs the commit's full sha, not {i.sha!r}"
     if i.kind in ("pr", "resumed") and not _BRANCH.fullmatch(i.branch):
@@ -106,11 +122,13 @@ def status(i: Intent) -> str:
     return {"hand_over": "handed_over", "tag": "already_compatible"}[i.kind]
 
 
-def execute(i: Intent) -> dict:
+def execute(i: Intent, lease: str | None = None) -> dict:
     """The node's update: status, pr_url and the log line. Idempotent, so NET_RETRY (or `run.py publish`'s
-    own retry) can repeat it after any step succeeded."""
+    own retry) can repeat it after any step succeeded. lease: a new PR branch's expected tip ("" = must
+    not exist), from a prepared run (checked()); None leaves it to the fetched origin/<branch>."""
     if i.kind == "tag":
-        sh(["git", "push", "origin", f"{i.sha}:refs/tags/{i.tag}"], cwd=i.worktree, check=True, timeout=300)
+        sh(["git", "push", "--no-follow-tags", "origin", f"{i.sha}:refs/tags/{i.tag}"], cwd=i.worktree,
+           check=True, timeout=300)
         return {"status": status(i), "history": [i.done]}
     if i.kind == "hand_over":
         # The label first: a retry after it then doesn't post the comment twice (a 404 on removal is fine).
@@ -118,7 +136,7 @@ def execute(i: Intent) -> dict:
         comment_pr(i.number, i.worktree, i.comment)
         url = i.url
     elif i.kind == "pr":
-        url = _push_and_pr(i)
+        url = _push_and_pr(i, lease)
         if i.label:
             # At once: unlabelled, the draft would only mark its build handled, and no run would pick it
             # up. A crash between the two calls leaves a draft titled [paused] to label by hand.
@@ -133,26 +151,32 @@ def execute(i: Intent) -> dict:
     return {"pr_url": url, "status": status(i), "history": [i.done.replace("{url}", url)]}
 
 
-def _push_and_pr(i: Intent) -> str:
+def _branch_prs(i: Intent) -> list[dict]:
+    """This repo's open PRs from the branch: a fork's PR can have the same branch name."""
+    return [p for p in head_prs(i.branch, i.worktree) if p["headRefName"] == i.branch and not p.get("isCrossRepository")]
+
+
+def _push_and_pr(i: Intent, lease: str | None = None) -> str:
     wt = i.worktree
-    if i.cleanup:
-        # detect_target's open-PR check may be hours old (another run, or a PR reopened while this
-        # one waited at the gate), and the lease below accepts a tip fetched after that PR's push.
-        # A PR at our own HEAD is this write's earlier attempt (retry), not someone else's.
-        if theirs := [p for p in open_prs(wt) if p["headRefName"] == i.branch and p.get("headRefOid") != i.sha]:
-            raise RuntimeError(f"cleanup PR {theirs[0]['url']} was opened while this run worked; "
-                               "not overwriting it")
+    # detect_target's open-PR check may be hours old (another run, a PR reopened while this one waited
+    # at the gate), and the lease below accepts a tip fetched after that PR's push. A PR at our own
+    # commit is this write's earlier attempt (a retry), not someone else's.
+    if theirs := [p for p in _branch_prs(i) if p.get("headRefOid") != i.sha]:
+        raise RuntimeError(f"PR {theirs[0]['url']} from {i.branch} was opened while this run worked; "
+                           "not overwriting it")
     # The lease: a branch left by a run that died before opening its PR is factory-owned (detect_target
     # found no PR for it) and is replaced; the lease still refuses if the branch moved since
     # prepare_worktree's fetch (origin/<branch>, or none). The recorded commit, not whatever HEAD is now.
     # 5 min, not sh's hour: the job's time guard leaves budget.PUBLISH for the push and the PR calls.
-    sh(["git", "push", f"--force-with-lease={i.branch}", "origin", f"{i.sha}:refs/heads/{i.branch}"],
-       cwd=wt, check=True, timeout=300)
-    existing = [p for p in open_prs(wt) if p["headRefName"] == i.branch]
-    if existing:
+    expect = f"refs/heads/{i.branch}:{lease}" if lease is not None else i.branch
+    sh(["git", "push", "--no-follow-tags", f"--force-with-lease={expect}", "origin",
+        f"{i.sha}:refs/heads/{i.branch}"], cwd=wt, check=True, timeout=300)
+    if existing := [p for p in _branch_prs(i) if p.get("baseRefName", i.base) == i.base]:
         return existing[0]["url"]
-    out = sh_stdout(["gh", "pr", "create", "--base", i.base, "--head", i.branch,
-                     "--title", i.title, "--body", i.body] + (["--draft"] if i.draft else []), cwd=wt)
+    # The body on stdin: a failed call's error shows its command line, which the log would then show
+    # (a run's text must not reach workflow commands), and Windows limits a command line to 32k.
+    out = sh_stdout(["gh", "pr", "create", "--base", i.base, "--head", i.branch, "--title", i.title,
+                     "--body-file", "-"] + (["--draft"] if i.draft else []), cwd=wt, input=i.body)
     return parse_pr_url(out)
 
 
@@ -190,7 +214,7 @@ def _publish_resumed(i: Intent) -> str:
     if remote != local:
         update_pr(number, wt, body=pause_mod.with_block(pr["body"], _progress_block(i, prior, i.lease, local)))
         # The lease: the PR head this run started from. A merge commit or new commits fast-forward it.
-        sh(["git", "push", f"--force-with-lease={i.branch}:{i.lease}", "origin",
+        sh(["git", "push", "--no-follow-tags", f"--force-with-lease={i.branch}:{i.lease}", "origin",
             f"{local}:refs/heads/{i.branch}"], cwd=wt, check=True, timeout=300)
     update_pr(number, wt, title=i.title, body=pause_mod.with_block(i.body, i.block or _progress_block(i, prior, local)))
     if i.ready and pr.get("isDraft"):
@@ -202,3 +226,141 @@ def _publish_resumed(i: Intent) -> str:
         remove_label(number, wt, pause_mod.LABEL)
         update_pr(number, wt, body=pause_mod.with_block(i.body, None))
     return pr["url"]
+
+
+# ---------------------------------------------------------------- checked publishing (a prepared run)
+
+class Refused(Exception):
+    """The write a prepared run's offline part recorded doesn't fit what prepare recorded: nothing is
+    published. Not retried."""
+
+
+MAX_TITLE, MAX_TEXT = 256, 65_536  # GitHub's limits
+MAX_BUNDLE = 1 << 30
+_PROGRESS_KEYS = {f.name for f in fields(pause_mod.Paused)} - {*_PRIOR, "head", "pending_head"}
+
+
+def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[Intent, str | None]:
+    """The write to carry out, rebuilt from `record` (prep.json, trusted) and git, with only what `i`
+    (written next to agent-edited code, untrusted) may decide: which kind of end the run reached, the
+    commit (from `bundle`, checked to build on the prepared one), and the PR's text. `repo`: rebuilt
+    from prepare's bundle (prep.materialize), so origin and its refs are the prepared ones. Also
+    returns the new PR branch's lease.
+    Not checkable here: that the run verified and reviewed what it claims. A tampered run can still
+    publish code that passes the guards, or tag a build as checked; the merge stays the maintainer's."""
+    state, resume = record["state"], record["state"].get("resume")
+    if record["verify_only"]:
+        raise Refused("a verify-only run publishes nothing")
+    if i.kind not in (("resumed", "hand_over") if resume else ("pr", "tag")):
+        raise Refused(f"a {i.kind} write doesn't fit a {'resumed' if resume else 'new'} run")
+    for name, limit in (("title", MAX_TITLE), ("body", MAX_TEXT), ("comment", MAX_TEXT)):
+        if len(getattr(i, name)) > limit:
+            raise Refused(f"the {name} is over {limit} characters")
+    if re.search(r"[\x00-\x1f\x7f]", i.title):  # a title is on gh's command line, which errors show
+        raise Refused("the title has control characters")
+    # The PR's own block is the only one the next run may read: any other marker, even a broken one,
+    # could become a block once text around it changes.
+    allowed = _block_of(i.body) if i.kind == "pr" and i.label else ""
+    if any(_MARKER in text for text in (i.title, i.body.replace(allowed, "", 1), i.comment)):
+        raise Refused("the PR text holds a state block marker")
+    base_sha, branch, build = record["base_sha"], record["branch"], state["target_build"]
+    if i.kind == "tag":
+        if state.get("also_fix") or i.sha != base_sha:
+            raise Refused("a checked tag goes only on the prepared base, and never from a cleanup run")
+        tag = checked_tag(build)
+        return Intent(kind="tag", worktree=str(repo), sha=base_sha, tag=tag, done=f"Pushed tag {tag}"), None
+    if i.kind == "hand_over":
+        return Intent(kind="hand_over", worktree=str(repo), number=resume["number"], url=resume["url"],
+                      comment=i.comment, done="Handed over {url}"), None
+    if bundle is None:
+        raise Refused(f"a {i.kind} write needs the run's bundle")
+    sha = _import(repo, bundle, branch)
+    if i.sha != sha:
+        raise Refused(f"the bundle's {branch} is {sha[:7]}, not the recorded {i.sha[:7]}")
+    since = record["head"] if resume else base_sha  # a resumed run's head contains the PR's and the base merge
+    if sh(["git", "merge-base", "--is-ancestor", since, sha], cwd=repo)[0] != 0:
+        raise Refused(f"{sha[:7]} doesn't build on the prepared {since[:7]}")
+    names = sh_stdout(["git", "diff", "--no-renames", "--name-only", "-z", f"{base_sha}...{sha}"], cwd=repo)
+    issues = protected_paths(n for n in names.split("\0") if n)
+    if (i.kind == "pr" and not i.draft) or (i.kind == "resumed" and i.ready):
+        # As review guarded it: the diff from the merge base, which is the prepared base.
+        issues += guard_checks(sh_stdout(["git", "diff", f"{base_sha}...{sha}"], cwd=repo))
+    if issues:
+        raise Refused("the commits break the guards: " + "; ".join(sorted(set(issues))))
+    common = dict(worktree=str(repo), sha=sha, branch=branch, base=record["base"], title=i.title)
+    if i.kind == "pr":
+        if i.label and (i.label != pause_mod.LABEL or not i.draft):
+            raise Refused(f"label {i.label!r} on a {'draft' if i.draft else 'ready'} PR")
+        body = pause_mod.with_block(i.body, _canonical(_block_of(i.body), record, sha) if i.label else None)
+        out = Intent(kind="pr", **common, body=body, draft=i.draft, label=i.label,
+                     label_text=LABEL_TEXT if i.label else "", cleanup=bool(state.get("also_fix")), done="")
+        return replace(out, done=f"{status(out)}: {{url}}"), record["branch_sha"]
+    if set(i.progress) != _PROGRESS_KEYS:
+        raise Refused("the progress has other fields than a pause block's")
+    progress = {**i.progress, **_target(record), **_UNREVIEWED}
+    try:  # renders and parses as the PR's block will, with any prior pause
+        pause_mod.parse(pause_mod.render(pause_mod.Paused(**progress, role="time", cli="", reason="",
+                                                          resets_at=None, paused_at=0, head=sha)))
+    except Exception as e:  # anything a malformed field raises is a refusal, not a crash
+        raise Refused(f"the progress isn't a valid pause block: {e!r}"[:500]) from e
+    _keep_attempts(progress["attempts"], record)
+    block = _canonical(i.block, record, sha) if i.block is not None else None
+    out = Intent(kind="resumed", **common, body=i.body, number=resume["number"], url=resume["url"],
+                 lease=resume["head"], block=block, progress=progress, ready=i.ready, done="")
+    return replace(out, done=f"{status(out)}: {{url}}"), None
+
+
+def _import(repo: Path, bundle: Path, branch: str) -> str:
+    """The commit the run's bundle holds for `branch`, and nothing else from it."""
+    if bundle.stat().st_size > MAX_BUNDLE:
+        raise Refused(f"{bundle} is over {MAX_BUNDLE >> 20} MB")
+    rc, out = sh(["git", "bundle", "verify", "-q", str(bundle.resolve())], cwd=repo)
+    if rc != 0:
+        raise Refused(f"{bundle} isn't a usable bundle:\n{tail(out, 5)}")
+    rc, out = sh(["git", "fetch", "-q", "--no-tags", str(bundle.resolve()), f"+refs/heads/{branch}:refs/factory/result"],
+                 cwd=repo, timeout=1800)
+    if rc != 0 or not (sha := rev(repo, "refs/factory/result")):
+        raise Refused(f"{bundle} has no commit for {branch}:\n{tail(out, 5)}")
+    return sha
+
+
+def _target(record: dict) -> dict:
+    state = record["state"]
+    return {"build": state["target_build"], "version": state["target_version"],
+            "channel": state.get("channel", "release"), "also_fix": list(state.get("also_fix") or [])}
+
+
+# No review state from an untrusted run: pause.restore hands a recorded review to the next run, which
+# keeps a "current" verdict without reviewing, and re-reviews only what changed since a rejection's
+# commit (nodes._previous_review). A forged rejection at the pushed head would leave nothing to review.
+# The cost: a resumed run reviews its whole branch again.
+_UNREVIEWED = {"review": None, "reviewed_sha": "", "review_current": False}
+_MARKER = "compat-factory-state"
+
+
+def _keep_attempts(attempts, record: dict) -> None:
+    """A resumed run starts with the attempts prepare restored; fewer would buy the next run more."""
+    if not (type(attempts) is int and attempts >= record["state"].get("attempts", 0)):
+        raise Refused(f"attempts {attempts!r} is below the {record['state'].get('attempts', 0)} the run started with")
+
+
+def _block_of(body: str) -> str:
+    m = pause_mod.BLOCK.search(body)
+    if not m:
+        raise Refused("a first pause's body has no state block")
+    return m.group(0).strip()
+
+
+def _canonical(block: str, record: dict, head: str) -> str:
+    """The pause block as prepare's target, the pushed commit and the publisher's clock say (the first
+    pause's time: prepare's for a pause continued, now for a first one), with the run's own counts and
+    texts."""
+    try:
+        p = pause_mod.parse(block)
+        _keep_attempts(p.attempts, record)
+        return pause_mod.render(replace(p, **_target(record), **_UNREVIEWED, head=head, pending_head="",
+                                        paused_at=record["state"].get("paused_at") or pause_mod.now()))
+    except Refused:
+        raise
+    except Exception as e:
+        raise Refused(f"the pause block is unusable: {e!r}"[:500]) from e

@@ -39,7 +39,8 @@ Private: not part of the public export. Dates are when an item was found; the de
 - **AC (2026-12-02), publish retries, found while moving publishing into publish.py, unchanged by it:**
   - Finishing a resumed PR: when the label is removed but the last body update fails, the retry finds the PR unlabelled, reports `already_handled` (no notify) and leaves the state block in the body.
   - A hand-over comment is posted twice when its POST succeeds but the response is lost. A marker in the comment would let a retry see it.
-  - Both matter more once `run.py publish` runs in a job of its own (the hub plan): fix them there.
+  - Both matter more once `run.py publish` runs in a job of its own (the hub plan): next commit, with rechecking a hand-over's PR (open, labelled) before writing.
+  - `detect_target` counts a fork's PR from `compat/<build>` as handling that build (`branch_prs`, `open_prs` don't filter `isCrossRepository`). Only matters for a public plugin repo.
 - **AD (2026-12-02):** the template's `Publish` step (2026-12-02 log) hasn't run on CI. Both plugin repos have it (terminalinker dd560d0, ga_helper 3a55f4c): both run on the same new build at the same hour, so a canary repo would have protected little. On the first run that publishes, check its log: `Recorded the ... write`, then the `Publish` step's `[publish]` line, and the notify comment.
 
 ## Ideas

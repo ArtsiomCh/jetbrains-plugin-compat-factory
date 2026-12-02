@@ -80,21 +80,23 @@ def read(prep_dir: Path) -> dict:
     return record
 
 
-def materialize(record: dict, prep_dir: Path, repo: Path, wt: Path) -> None:
-    """A fresh repository at `repo` with exactly the prepared refs and the branch checked out at `wt`.
+def materialize(record: dict, prep_dir: Path, repo: Path, wt: Path | None) -> None:
+    """A fresh repository at `repo` with exactly the prepared refs and the branch checked out at `wt`
+    (None: no checkout, for publishing).
     origin is the plugin's own URL: the run doesn't fetch, holds no token to push with, and `run.py
     publish` then pushes there. A failed rebuild removes what it made, so a retry can start again."""
     bundle = (prep_dir / BUNDLE).resolve()
     if _sha256(bundle) != record["bundle_sha256"]:
         raise SetupError(f"{bundle} isn't the bundle {prep_dir / RECORD} was written with")
-    for path in (repo, wt):
+    paths = [p for p in (wt, repo) if p]
+    for path in paths:
         if path.exists() and any(path.iterdir()):
-            raise SetupError(f"{path} isn't empty; a prepared run starts in new directories (--repo and "
-                             f"the worktree next to it)")
+            raise SetupError(f"{path} isn't empty; the repository is rebuilt in a new directory each time "
+                             f"(--repo, and for a run the worktree next to it)")
     try:
         _rebuild(record, prep_dir, bundle, repo, wt)
     except BaseException:
-        for path in (wt, repo):
+        for path in paths:
             _remove(path)
         raise
 
@@ -112,7 +114,7 @@ def _remove(path: Path) -> None:
         pass
 
 
-def _rebuild(record: dict, prep_dir: Path, bundle: Path, repo: Path, wt: Path) -> None:
+def _rebuild(record: dict, prep_dir: Path, bundle: Path, repo: Path, wt: Path | None) -> None:
     branch, base = record["branch"], record["base"]
     repo.mkdir(parents=True, exist_ok=True)
     sh(["git", "init", "-q", str(repo)], check=True)
@@ -124,4 +126,11 @@ def _rebuild(record: dict, prep_dir: Path, bundle: Path, repo: Path, wt: Path) -
     if wrong := [ref for ref, sha in expected.items() if rev(repo, ref) != sha]:
         raise SetupError(f"the bundle's {', '.join(wrong)} don't match {prep_dir / RECORD}")
     sh(["git", "remote", "add", "origin", record["origin"]], cwd=repo, check=True)
-    sh(["git", "worktree", "add", str(wt), branch], cwd=repo, check=True)
+    if wt:
+        sh(["git", "worktree", "add", str(wt), branch], cwd=repo, check=True)
+
+
+def github_repo(origin: str) -> str:
+    """owner/name of a GitHub origin URL, "" for any other remote."""
+    m = re.search(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", origin)
+    return f"{m.group(1)}/{m.group(2)}" if m else ""

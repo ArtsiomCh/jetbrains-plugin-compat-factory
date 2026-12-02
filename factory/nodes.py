@@ -22,6 +22,7 @@ from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_DIFF_CHARS, MAX_NOTES_BY
                      summarize_agent_output, wrap_up_writes)
 from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
+from .publish import LABEL_TEXT, checked_tag
 from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError,
                        build_scripts_changed, branch_prs, bump_gradle_properties, branch_of, build_tuple,
                        commit_all, commits_ahead, discard_changes, get_prop, goal_texts, guard_checks, handles_build,
@@ -46,12 +47,6 @@ def _repo(state) -> Path:
         dest.parent.mkdir(parents=True, exist_ok=True)
         sh(["git", "clone", url, str(dest)], check=True)
     return dest
-
-
-def checked_tag(build: str) -> str:
-    """Marks a build verified with nothing to change. A tag, not a branch: one is pushed per
-    checked build, and tags stay out of the branch list."""
-    return f"compat-checked/{build}"
 
 
 def _same_ide_version(head_ref: str, build: str) -> bool:
@@ -975,7 +970,7 @@ def pause(state):
                                         done=f"Paused again: {{url}} ({reason})"), paused_at=first)
     return _publish(state, _new_pr(state, title, pause_mod.with_block(body, block), draft=True,
                                    done=f"Paused as draft PR: {{url}} ({reason})", label=pause_mod.LABEL,
-                                   label_text="The factory continues this PR on a nightly run"), paused_at=first)
+                                   label_text=LABEL_TEXT), paused_at=first)
 
 
 def hand_over(state):

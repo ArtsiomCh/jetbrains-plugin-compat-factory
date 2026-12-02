@@ -116,7 +116,7 @@ def test_a_time_pause_says_so(monkeypatch):
     monkeypatch.setattr(publish, "add_label", lambda *a, **k: None)
     monkeypatch.setattr(publish, "update_pr", lambda *a, **k: None)
     opened = []
-    monkeypatch.setattr(publish, "_push_and_pr", lambda i: opened.append(i.body) or "https://x/pull/4")
+    monkeypatch.setattr(publish, "_push_and_pr", lambda i, lease=None: opened.append(i.body) or "https://x/pull/4")
     state = {"worktree": ".", "branch": "compat/263.1", "base_branch": "main", "target_build": "263.1",
              "target_version": "2026.3", "attempts": 2, "out_of_time": True, "work_to_ship": True, "history": [],
              "verified_sha": "b" * 40}

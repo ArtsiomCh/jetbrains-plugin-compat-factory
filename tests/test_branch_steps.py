@@ -364,7 +364,7 @@ def test_a_failed_review_escalates_with_the_commits(branch_worktree, monkeypatch
     assert routes.after_review({**state, "auto_gate": False}) == "human_gate"
     assert routes.after_gate({"decision": {"action": "retry_review"}}) == "review"
     pushed = []
-    monkeypatch.setattr(publish, "_push_and_pr", lambda i: pushed.append((i.title, i.body, i.draft)) or "u")
+    monkeypatch.setattr(publish, "_push_and_pr", lambda i, lease=None: pushed.append((i.title, i.body, i.draft)) or "u")
     assert nodes.escalate(state)["status"] == "escalated"
     title, body, draft = pushed[0]
     assert draft and title == "[needs human] Compatibility with 2026.3"

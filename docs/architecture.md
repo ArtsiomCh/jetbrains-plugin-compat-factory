@@ -91,7 +91,7 @@ draft the factory can't continue goes to `hand_over`.
 | [state.py](../factory/state.py) | `FactoryState`: inputs, working state, `history` (append-only) | none |
 | [nodes.py](../factory/nodes.py) | The graph's nodes, in flow order; PR bodies, titles and the publish intents | git, gh, Gradle, agents |
 | [prep.py](../factory/prep.py) | A run split after `prepare_worktree`: the record and bundle `prepare` writes, the repository `start --from-prep` rebuilds | git, disk |
-| [publish.py](../factory/publish.py) | The run's GitHub write as data: record, load, carry out (push, PR, labels, pause block, hand-over, tag) | git, gh |
+| [publish.py](../factory/publish.py) | The run's GitHub write as data: record, load, carry out (push, PR, labels, pause block, hand-over, tag); `checked` rebuilds a prepared run's write from prepare's record | git, gh |
 | [agents.py](../factory/agents.py) | Coder and reviewer CLI commands, prompt assembly, commit-message handling, the review verdict | runs `claude` / `codex` |
 | [prompts/](../factory/prompts/) | The prompts' long sections as text files ([prompts.md](prompts.md)) | none |
 | [repo_ops.py](../factory/repo_ops.py) | Deterministic helpers: version bump, verifier report parsing, guards, git and gh wrappers, `untrusted_env` | git, gh |
@@ -129,7 +129,7 @@ faked.
 | test_prompt_golden.py | every prompt, byte for byte against tests/golden/ |
 | test_pause.py | state block, routes, pick-up, resumed worktree, publishing |
 | test_publish.py | publish intents: record, load, status, `run.py publish` |
-| test_prep.py | `prepare` then `start --from-prep`: record, bundle, rebuilt repository, hand-over in prepare |
+| test_prep.py | `prepare` then `start --from-prep` then checked `publish`: record, bundles, rebuilt repositories, hand-over in prepare, refused writes |
 | test_budget.py, test_quota.py | job time guard, quota readings and fallback |
 | test_platform_sources.py | source roles, download, cache |
 | test_transcripts.py | transcript copy and redaction |

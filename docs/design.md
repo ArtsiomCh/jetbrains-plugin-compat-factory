@@ -306,6 +306,31 @@ repository with its own token. No checkpoint travels, since it holds the first r
 a shallow checkout, and it decides verify-only, so a verify-only run never picks up a paused PR. CI doesn't use
 prepared runs yet.
 
+**Checked publishing** (`run.py publish --prep DIR --bundle FILE --repo NEWDIR`, `publish.checked`): what a
+prepared run recorded came from beside agent-edited code, so publishing it trusts only prepare's record and
+git.
+- **Where it comes from:** the repository is rebuilt from prepare's bundle. The commit is taken from the
+  run's bundle (`<intent>.bundle`) and must match the intent. Repository, branch, base, PR number, URL and
+  leases come from the record: a new branch must still be where prepare saw it, or absent.
+- **What must fit:** the kind of write (a resumed run may only update its PR or hand it over, a new one may
+  only open a PR or tag), the commit building on the prepared one, a tag only on the prepared base and
+  never from a cleanup run.
+- **Guards:** no push touching `.github/` or agent configuration, drafts included. All guards for a PR marked
+  ready.
+- **Pause blocks** are rewritten with prepare's target, the pushed commit, and the first pause's time
+  (prepare's for a pause continued, the publisher's clock for a first one). They carry no review state:
+  the next run would keep a "current" verdict, or re-review only what changed since a rejection, so a
+  resumed run reviews its whole branch. Attempts can't go below what prepare restored. No PR text may hold
+  another state marker, since removing one block can join text into another.
+- **Limits:** title and texts within GitHub's limits, and a title without control characters. The log line
+  and label text are the publisher's own, the body goes to gh on stdin (a failed command's line is in its
+  error), a refusal prints as one line, and gh's repository comes from the record (`GH_REPO`).
+
+A refusal exits 2 with `status=publish_refused` and isn't retried. Not checkable here: that the run verified
+and reviewed what it claims. A tampered run can still publish code that passes the guards, or tag a build as
+checked; the merge stays the maintainer's. The rebuilt repository has no credentials of its own: the job
+that publishes needs a credential helper for its token (`gh auth setup-git`).
+
 Accepted risks (the defences are the guards, the reviewer and the human merge):
 - Code in the `compat` job, including Gradle code the coder edited, runs as the same user and can read that
   job's secrets (the AI logins, `FACTORY_GH_TOKEN`), replace the agent programs, or leave processes and
@@ -322,7 +347,7 @@ Accepted risks (the defences are the guards, the reviewer and the human merge):
   margin makes unlikely.
 
 History: [CI login and risks][h-1124-codex], [notify step][h-1127-notify], [transcripts][h-1128],
-[publish step][h-1202-publish], [prepared runs][h-1202-prep].
+[publish step][h-1202-publish], [prepared runs][h-1202-prep], [checked publishing][h-1202-checked].
 
 ## CI setup
 
@@ -365,6 +390,7 @@ redacted ([operations](operations.md#see-what-the-coder-and-the-reviewer-did-on-
 
 History: [usage][h-1127-usage], [transcripts][h-1128].
 
+[h-1202-checked]: history.md#2026-12-02-a-prepared-runs-write-is-published-only-as-prepare-recorded-it-allows
 [h-1202-prep]: history.md#2026-12-02-a-run-can-be-split-after-its-worktree-is-prepared-and-continued-without-github
 [h-1202-publish]: history.md#2026-12-02-ci-records-the-runs-github-write-and-a-later-step-carries-it-out
 [h-1201]: history.md#2026-12-01-in-a-cleanup-a-replacement-must-keep-what-callers-rely-on-or-the-usage-stays-a-non-deprecated-sibling-may-bridge-a-missing-successor

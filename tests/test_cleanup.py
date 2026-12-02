@@ -153,7 +153,7 @@ def cleanup_run(tmp_path: Path, monkeypatch):
     git(checkout, "config", "user.email", "t@t")
     monkeypatch.setenv("FACTORY_REVIEWER", "none")
     pushed = []
-    monkeypatch.setattr(publish, "_push_and_pr", lambda i: pushed.append((i.title, i.body)) or "https://x/pull/3")
+    monkeypatch.setattr(publish, "_push_and_pr", lambda i, lease=None: pushed.append((i.title, i.body)) or "https://x/pull/3")
 
     def start(usages: str, agent):
         state = {"repo_path": str(checkout), "base_branch": "main", "branch": "compat-cleanup/263.1",
@@ -360,13 +360,13 @@ def test_push_refuses_a_cleanup_pr_opened_meanwhile(monkeypatch):
     monkeypatch.setattr(nodes, "head_sha", lambda wt: "ours")
     intent = nodes._new_pr(state, "t", "b", draft=False, done="")
     monkeypatch.setattr(publish, "sh", lambda *a, **k: pytest.fail("must not push"))
-    monkeypatch.setattr(publish, "open_prs", lambda cwd: [
+    monkeypatch.setattr(publish, "head_prs", lambda branch, cwd: [
         {"headRefName": "compat-cleanup/263.1", "headRefOid": "theirs", "url": "u/5"}])
-    with pytest.raises(RuntimeError, match="u/5 was opened while this run worked"):
+    with pytest.raises(RuntimeError, match="u/5 from compat-cleanup/263.1 was opened while this run worked"):
         publish._push_and_pr(intent)
     # A PR at our own HEAD is this write's earlier attempt: reused on retry.
     monkeypatch.setattr(publish, "sh", lambda *a, **k: (0, ""))
-    monkeypatch.setattr(publish, "open_prs", lambda cwd: [
+    monkeypatch.setattr(publish, "head_prs", lambda branch, cwd: [
         {"headRefName": "compat-cleanup/263.1", "headRefOid": "ours", "url": "u/5"}])
     assert publish._push_and_pr(intent) == "u/5"
 

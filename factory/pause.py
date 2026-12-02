@@ -17,7 +17,7 @@ LABEL = "compat-factory-paused"
 MAX_PAUSE_DAYS = 7
 # GitHub refuses a PR body over 65,536 characters.
 MAX_BODY = 65_000
-_BLOCK = re.compile(r"\n*<!-- compat-factory-state (\{.*?\}) -->", re.S)
+BLOCK = re.compile(r"\n*<!-- compat-factory-state (\{.*?\}) -->", re.S)
 _SHA = re.compile(r"[0-9a-f]{40}")
 _BUILD = re.compile(r"\d+(\.\d+)+")
 MAX_CONCERNS, MAX_TEXT, MAX_REASONS = 50, 2000, 200
@@ -73,6 +73,7 @@ def render(p: Paused) -> str:
     """Within BLOCK_BUDGET: what a resume can do without goes first, the review last (then the resumed
     run reviews afresh)."""
     data = asdict(p)
+    data["reason"] = str(p.reason)[:MAX_TEXT]
     if p.review:
         data["review"] = {"verdict": p.review.get("verdict"), "summary": str(p.review.get("summary", ""))[:MAX_TEXT],
                           "concerns": _cut(p.review.get("concerns") or [], MAX_CONCERNS),
@@ -104,13 +105,18 @@ def _str_list(value, name: str) -> list[str]:
     return value
 
 
+def _no_constant(name: str):
+    raise ValueError(f"{name} isn't a number")
+
+
 def parse(body: str) -> Paused:
     """The block in a PR body, checked. ValueError when it's missing or wrong."""
-    m = _BLOCK.search(body or "")
+    m = BLOCK.search(body or "")
     if not m:
         raise ValueError("no compat-factory-state block")
     try:
-        data = json.loads(m.group(1))
+        # NaN or Infinity as a time would keep a pause from ever expiring.
+        data = json.loads(m.group(1), parse_constant=_no_constant)
     except ValueError as e:
         raise ValueError(f"unreadable state block: {e}") from e
     if not isinstance(data, dict):
@@ -157,8 +163,12 @@ def parse(body: str) -> Paused:
 
 
 def with_block(body: str, block: str | None) -> str:
-    """The body with its state block replaced (None: removed), cut to fit GitHub's limit."""
-    text = _BLOCK.sub("", body or "").rstrip()
+    """The body with its state block replaced (None: removed), cut to fit GitHub's limit. Until none is
+    left: removing one block can join the text around it into another, which parse would read first."""
+    text = body or ""
+    while (stripped := BLOCK.sub("", text)) != text:
+        text = stripped
+    text = text.rstrip()
     room = max(MAX_BODY - (len(block) + 2 if block else 0), 1000)  # render keeps a block within BLOCK_BUDGET
     if len(text) > room:
         text = text[:room - 40].rstrip() + "\n\n... (cut to fit GitHub's limit)"

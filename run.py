@@ -39,7 +39,7 @@ from factory import prep, publish
 from factory.agents import parse_spec
 from factory.graph import build_graph, transient
 from factory.nodes import detect_target, worktree_path
-from factory.repo_ops import CLEANUP_KINDS, SetupError, default_branch, has_blocking, parse_also_fix
+from factory.repo_ops import CLEANUP_KINDS, SetupError, default_branch, has_blocking, parse_also_fix, sh
 from factory.routes import DEFAULT_MAX_FIX_ATTEMPTS
 
 FAILED_STATUSES = {"goal_not_met", "verify_problems", "agent_unavailable", "out_of_time"}
@@ -129,11 +129,26 @@ def detect(inp: dict, attempts: int = 3, wait: float = 5.0) -> bool:
     return work
 
 
-def publish_recorded(path: str, attempts: int = 3, wait: float = 5.0) -> str:
+def publish_recorded(path: str, checked: tuple[Path, Path, Path] | None = None, attempts: int = 3,
+                     wait: float = 5.0) -> str:
     """Does the GitHub write `start --intent` recorded. Writes status and pr_url to $GITHUB_OUTPUT, as
-    drive does for a run that published itself."""
-    intent = publish.load(path)
-    update = retried("publish", lambda: publish.execute(intent), attempts, wait)
+    drive does for a run that published itself. checked (prep dir, the run's bundle, a new repo dir):
+    the write of a run continued from `prepare`, rebuilt from prepare's record (publish.checked)."""
+    lease = None
+    if checked:
+        prep_dir, bundle, repo = checked
+        record = prep.read(prep_dir)
+        try:
+            intent = publish.load(path)
+        except (OSError, ValueError) as e:
+            raise publish.Refused(f"the recorded write is unusable: {e}") from e
+        prep.materialize(record, prep_dir, repo.resolve(), None)
+        if name := prep.github_repo(record["origin"]):
+            os.environ["GH_REPO"] = name  # gh's repository, whatever the checkout's remotes say
+        intent, lease = publish.checked(intent, record, repo.resolve(), bundle if bundle.exists() else None)
+    else:
+        intent = publish.load(path)
+    update = retried("publish", lambda: publish.execute(intent, lease), attempts, wait)
     for line in update["history"]:
         print(f"[publish] {line}")
     print(f"\nstatus={update['status']} pr={update.get('pr_url', '-')}")
@@ -179,6 +194,26 @@ def seed(graph, config, record: dict, prep_dir: Path, repo: Path, options: dict)
     graph.update_state(config, {**state, **options, "repo_path": str(repo), "worktree": str(wt),
                                 "history": [*state.get("history", []), f"Continued from the prepared run in {wt}"]},
                        as_node="prepare_worktree")
+
+
+def refusal_line(e: Exception) -> str:
+    """One bounded line: a refusal quotes the run's own values (field names, paths), and a line of them
+    starting with :: would be a workflow command."""
+    return " ".join(str(e).split())[:1000]
+
+
+def result_bundle(intent: str | Path) -> Path:
+    """Named after the whole intent file, so it can't be another file's sibling (w.json -> w.json.bundle)."""
+    return Path(f"{intent}.bundle")
+
+
+def bundle_result(intent: Path, repo: Path) -> None:
+    """The commit a prepared run's write pushes, for `publish --bundle`: the intent alone names a sha the
+    publishing job doesn't have. The whole branch, so the bundle needs nothing the publisher lacks."""
+    written = publish.load(intent)
+    if written.kind in ("pr", "resumed"):
+        sh(["git", "bundle", "create", str(result_bundle(intent).resolve()), f"refs/heads/{written.branch}"],
+           cwd=repo, check=True, timeout=1800)
 
 
 def step_output(outputs: dict[str, str]) -> None:
@@ -255,6 +290,10 @@ def main() -> int:
 
     pb = sub.add_parser("publish")
     pb.add_argument("--intent", required=True, metavar="FILE", help="what `start --intent` recorded")
+    pb.add_argument("--prep", metavar="DIR", help="a run continued from `prepare`: its record, which decides "
+                                                  "what may be published (with --bundle and --repo)")
+    pb.add_argument("--bundle", metavar="FILE", help="the bundle `start --from-prep` wrote next to the intent")
+    pb.add_argument("--repo", metavar="DIR", help="a new directory to rebuild the repository in")
 
     r = sub.add_parser("resume")
     r.add_argument("--thread", required=True)
@@ -299,7 +338,10 @@ def main() -> int:
         prepare_run(inp, Path(args.out), args.verify_only)
         return 0
     if args.cmd == "publish":
-        publish_recorded(args.intent)
+        given = [args.prep, args.bundle, args.repo]
+        if any(given) and not all(given):
+            ap.error("--prep, --bundle and --repo go together")
+        publish_recorded(args.intent, tuple(map(Path, given)) if all(given) else None)
         return 0
     with SqliteSaver.from_conn_string(args.db) as saver:
         verify_only = args.cmd == "start" and (args.verify_only or bool(record and record["verify_only"]))
@@ -319,6 +361,8 @@ def main() -> int:
                 # An earlier run's write must not be published for this one, which may end without any.
                 # After the thread check: a refused start keeps a write still waiting for `publish`.
                 Path(args.intent).unlink(missing_ok=True)
+                if record:
+                    result_bundle(args.intent).unlink(missing_ok=True)
                 options["intent_file"] = str(Path(args.intent).resolve())
             if record:
                 seed(graph, config, record, Path(args.from_prep), Path(args.repo).resolve(), options)
@@ -328,6 +372,8 @@ def main() -> int:
                 if args.paused_pr:
                     inp.update(resume_pr=args.paused_pr, resume_head=args.paused_head)
             status = drive(graph, inp, config, interactive=not (args.no_wait or args.auto_gate))
+            if record and status == publish.PENDING:
+                bundle_result(Path(args.intent), Path(args.repo).resolve())
         else:
             config = {"configurable": {"thread_id": args.thread}}
             status = drive(graph, Command(resume={"action": args.action, "note": args.note}), config,
@@ -340,4 +386,7 @@ if __name__ == "__main__":
         sys.exit(main())
     except SetupError as e:  # no traceback: the message says what to fix
         print(f"\nstatus=setup_error\n{e}", file=sys.stderr)
+        sys.exit(2)
+    except publish.Refused as e:
+        print(f"\nstatus=publish_refused\n{refusal_line(e)}", file=sys.stderr)
         sys.exit(2)

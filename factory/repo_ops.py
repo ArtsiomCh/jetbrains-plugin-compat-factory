@@ -257,6 +257,18 @@ _TEST_PATH = re.compile(r"(^|/)(test|tests|testData|test-data)/")
 _AGENT_CONFIG = re.compile(r"(^|/)(CLAUDE\.md|AGENTS(\.override)?\.md|\.claude/|\.codex/|\.agents/|\.mcp\.json)")
 
 
+def protected_paths(paths) -> list[str]:
+    """Changes no factory branch may carry, draft or not: CI config runs with the repo's secrets once
+    pushed, and agent configuration steers the next run's agents."""
+    issues = []
+    for p in paths:
+        if p.startswith(".github/"):
+            issues.append(f"CI config touched: {p}")
+        if _AGENT_CONFIG.search(p):
+            issues.append(f"Agent configuration touched: {p}")
+    return issues
+
+
 def guard_checks(diff: str) -> list[str]:
     """Hard rules the coding agent cannot talk its way around. Returns violations.
 
@@ -270,11 +282,7 @@ def guard_checks(diff: str) -> list[str]:
     for line in diff.splitlines():
         if m := _DIFF_HEADER.match(line):
             paths = m.groups()
-            for p in paths:
-                if p.startswith(".github/"):
-                    issues.append(f"CI config touched: {p}")
-                if _AGENT_CONFIG.search(p):
-                    issues.append(f"Agent configuration touched: {p}")
+            issues += protected_paths(paths)
             continue
         current = paths[-1] if paths else ""
         if line.startswith("deleted file mode") and _TEST_PATH.search(current):
@@ -416,6 +424,12 @@ def branch_prs(branch: str, cwd: str | Path | None, repo: str | None = None) -> 
 def open_prs(cwd: str | Path | None, repo: str | None = None) -> list[dict]:
     return _gh_pr_list(["--state", "open", "--limit", "200", "--json", "number,headRefName,headRefOid,url,labels"],
                        cwd, repo)
+
+
+def head_prs(branch: str, cwd: str | Path | None) -> list[dict]:
+    """Open PRs from `branch`, filtered by GitHub: a repo-wide list is capped and can miss one."""
+    return _gh_pr_list(["--head", branch, "--state", "open", "--limit", "100", "--json",
+                        "number,headRefName,headRefOid,baseRefName,isCrossRepository,url"], cwd, None)
 
 
 _PR_FIELDS = "number,url,state,isDraft,labels,headRefName,headRefOid,baseRefName,body"

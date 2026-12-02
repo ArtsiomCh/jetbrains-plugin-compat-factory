@@ -80,7 +80,9 @@ def test_a_prepared_run_continues_offline_and_publishes_from_the_rebuilt_repo(pl
     assert git(work, "rev-parse", "v1.0") == base_sha  # tags travel: a build may read them
 
     monkeypatch.setattr(repo_ops, "run", real_run)
-    assert main(monkeypatch, "publish", "--intent", intent) == 0
+    assert not run.result_bundle(intent).exists()  # a tag needs no commit from the run
+    assert main(monkeypatch, "publish", "--intent", intent, "--prep", out, "--bundle", run.result_bundle(intent),
+                "--repo", tmp_path / "publish" / "plugin") == 0
     assert git(remote, "rev-parse", "compat-checked/263.1") == base_sha
 
 
@@ -239,3 +241,233 @@ def test_verify_only_is_decided_by_prepare(plugin, monkeypatch, tmp_path):
     assert main(monkeypatch, "--db", tmp_path / "f.sqlite", "start", "--from-prep", out, "--repo",
                 tmp_path / "w" / "plugin", "--auto-gate", "--intent", intent) == 1  # verify_problems
     assert not intent.exists()
+
+
+# ---------------------------------------------------------------- checked publishing (publish --prep)
+
+def prepared(plugin, monkeypatch, tmp_path, *extra):
+    checkout, remote = plugin
+    out = tmp_path / "prep"
+    main(monkeypatch, "prepare", "--repo", checkout, "--base", "main", *TARGET, *extra, "--out", out)
+    return prep.read(out), out
+
+
+def forge(tmp_path, out, record, edit=None, orphan=False, **fields):
+    """What a tampered (or honest) offline run could hand the publisher: an intent and a bundle."""
+    work, wt = tmp_path / "forge" / "plugin", tmp_path / "forge" / "wt"
+    prep.materialize(record, out, work, wt)
+    if orphan:
+        tree = git(wt, "write-tree")
+        git(wt, "reset", "-q", "--hard", git(wt, "commit-tree", tree, "-m", "no parent"))
+    else:
+        for path, text in (edit or {"A.kt": "val a = 2\n"}).items():
+            (wt / path).parent.mkdir(parents=True, exist_ok=True)
+            (wt / path).write_text(text)
+        git(wt, "add", "-A")
+        git(wt, "commit", "-qm", "attempt")
+    sha = git(wt, "rev-parse", "HEAD")
+    bundle = tmp_path / "forge" / "result.bundle"
+    git(work, "bundle", "create", str(bundle), f"refs/heads/{record['branch']}")
+    values = {"kind": "pr", "worktree": "/elsewhere", "done": "::error::injected", "sha": sha,
+              "branch": record["branch"], "base": "main", "title": "Compatibility", "body": "b", **fields}
+    intent = tmp_path / "forge" / "intent.json"
+    publish.record(publish.Intent(**values), intent)
+    return intent, bundle, sha
+
+
+@pytest.fixture
+def gh(monkeypatch):
+    """GitHub for the publisher: open PRs appear once created; the push goes to the bare remote."""
+    created, real = [], publish.sh_stdout
+
+    def stdout(cmd, *a, **k):
+        if Path(cmd[0]).stem != "gh":
+            return real(cmd, *a, **k)
+        created.append([*cmd, "<stdin>", k.get("input")])
+        return "https://github.com/o/r/pull/3\n"
+
+    monkeypatch.setattr(publish, "sh_stdout", stdout)
+    monkeypatch.setattr(publish, "head_prs", lambda branch, cwd: [])
+    monkeypatch.setattr(run.time, "sleep", lambda s: None)
+    return created
+
+
+def checked_publish(monkeypatch, tmp_path, out, intent, bundle) -> int | str:
+    """0, or why it was refused (run.py exits 2 with it)."""
+    try:
+        return main(monkeypatch, "publish", "--intent", intent, "--prep", out, "--bundle", bundle,
+                    "--repo", tmp_path / "publish" / "plugin")
+    except publish.Refused as e:
+        return str(e)
+
+
+def test_a_checked_pr_pushes_the_bundled_commit_with_its_own_text(plugin, monkeypatch, tmp_path, gh, capsys):
+    checkout, remote = plugin
+    record, out = prepared(plugin, monkeypatch, tmp_path)
+    intent, bundle, sha = forge(tmp_path, out, record)
+    assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
+    assert git(remote, "rev-parse", "compat/263.1") == sha
+    create = gh[0]
+    assert create[create.index("--base") + 1] == "main" and "--draft" not in create
+    printed = capsys.readouterr().out
+    assert "::error::injected" not in printed and "[publish] pr_opened: https://github.com/o/r/pull/3" in printed
+
+
+@pytest.mark.parametrize("case, why", [
+    ("sha", "not the recorded"), ("orphan", "doesn't build on"), ("tag", "only on the prepared base"),
+    ("kind", "doesn't fit a new run"), ("guards", "since-build changed"), ("ci", "CI config touched"),
+    ("title", "title is over"), ("verify_only", "verify-only"),
+])
+def test_a_write_that_doesnt_fit_the_prepared_run_is_refused(plugin, monkeypatch, tmp_path, gh, case, why):
+    checkout, remote = plugin
+    record, out = prepared(plugin, monkeypatch, tmp_path, *(["--verify-only"] if case == "verify_only" else []))
+    fields = {"sha": {"sha": record["base_sha"]},  # not what the bundle holds
+              "tag": {"kind": "tag", "tag": "compat-checked/263.1"},  # at the run's commit, not the base
+              "kind": {"kind": "resumed", "number": 7, "lease": record["base_sha"]},
+              "title": {"title": "t" * 300}}.get(case, {})
+    edit = {"guards": {"gradle.properties": "pluginSinceBuild = 263\npluginUntilBuild =\n"},
+            "ci": {".github/workflows/ci.yml": "on: push\n"}}.get(case)
+    intent, bundle, sha = forge(tmp_path, out, record, edit=edit, orphan=case == "orphan", **fields)
+    assert why in checked_publish(monkeypatch, tmp_path, out, intent, bundle)
+    assert not git(remote, "branch", "--list", "compat/263.1") and not gh
+    assert sh(["git", "rev-parse", "-q", "--verify", "refs/tags/compat-checked/263.1"], cwd=remote)[0] != 0
+
+
+def test_a_draft_may_carry_guard_failures_but_never_ci_changes(plugin, monkeypatch, tmp_path, gh):
+    """An escalation shows the maintainer what the coder did; only what would run on push is refused."""
+    checkout, remote = plugin
+    record, out = prepared(plugin, monkeypatch, tmp_path)
+    intent, bundle, sha = forge(tmp_path, out, record, draft=True,
+                                edit={"gradle.properties": "pluginSinceBuild = 263\npluginUntilBuild =\n"})
+    assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
+    assert git(remote, "rev-parse", "compat/263.1") == sha and "--draft" in gh[0]
+
+
+def test_the_lease_is_the_prepared_tip(plugin, monkeypatch, tmp_path, gh):
+    """The branch didn't exist at prepare: a branch someone pushed since isn't overwritten."""
+    checkout, remote = plugin
+    record, out = prepared(plugin, monkeypatch, tmp_path)
+    intent, bundle, sha = forge(tmp_path, out, record)
+    other = tmp_path / "other"
+    git(tmp_path, "clone", "-q", str(remote), str(other))
+    git(other, "checkout", "-qb", "compat/263.1")
+    git(other, "commit", "-q", "--allow-empty", "-m", "theirs")
+    git(other, "push", "-q", "origin", "compat/263.1")
+    theirs = git(other, "rev-parse", "HEAD")
+    with pytest.raises(RuntimeError, match="stale info|rejected"):
+        checked_publish(monkeypatch, tmp_path, out, intent, bundle)
+    assert git(remote, "rev-parse", "compat/263.1") == theirs
+
+
+def test_a_first_pause_block_is_rewritten_from_the_prepared_run(plugin, monkeypatch, tmp_path, gh):
+    """The run's counts and texts stay; the target, the head and a kept approval don't come from it."""
+    checkout, remote = plugin
+    record, out = prepared(plugin, monkeypatch, tmp_path)
+    updates = []
+    monkeypatch.setattr(publish, "add_label", lambda n, cwd, name, d="": updates.append(("label", name, d)))
+    monkeypatch.setattr(publish, "update_pr", lambda n, cwd, **f: updates.append(("update", f)))
+    forged = pause.render(pause.Paused(
+        build="999.1", version="2099.1", channel="eap", also_fix=[], attempts=2, role="time", cli="", reason="r",
+        resets_at=None, paused_at=pause.now() + 10 ** 6, head="a" * 40, pending_head="b" * 40,
+        review={"verdict": "approve", "summary": "ok", "concerns": []}, reviewed_sha="a" * 40, review_current=True))
+    intent, bundle, sha = forge(tmp_path, out, record, draft=True, label=pause.LABEL, label_text="anything",
+                                body=f"Paused.\n\n{forged}")
+    assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
+    body = gh[0][gh[0].index("<stdin>") + 1]
+    p = pause.parse(body)
+    assert (p.build, p.version, p.channel, p.head, p.pending_head) == ("263.1", "2026.3", "release", sha, "")
+    assert p.attempts == 2 and abs(p.paused_at - pause.now()) < 600
+    assert (p.review, p.reviewed_sha, p.review_current) == (None, "", False)  # the next run reviews afresh
+    assert ("label", pause.LABEL, publish.LABEL_TEXT) in updates
+
+
+def resumed_prepared(plugin, monkeypatch, tmp_path, attempts=1):
+    """A paused draft (number 7) picked up by prepare. Returns the record, its dir and the PR's view."""
+    checkout, remote = plugin
+    git(checkout, "checkout", "-qb", "compat/263.1")
+    (checkout / "B.kt").write_text("val b = 1\n")
+    git(checkout, "add", "-A")
+    git(checkout, "commit", "-qm", "fix\n\nFactory-Attempt: 1")
+    git(checkout, "push", "-q", "origin", "compat/263.1")
+    head = git(checkout, "rev-parse", "HEAD")
+    git(checkout, "checkout", "-q", "main")
+    block = pause.render(pause.Paused(build="263.1", version="2026.3", channel="release", also_fix=[],
+                                      attempts=attempts, role="time", cli="", reason="r", resets_at=None,
+                                      paused_at=pause.now() - 60, head=head))
+    pr = {"number": 7, "url": "https://github.com/o/r/pull/7", "state": "OPEN", "isDraft": True,
+          "labels": [{"name": pause.LABEL}], "headRefName": "compat/263.1", "headRefOid": head, "baseRefName": "main",
+          "body": f"x\n\n{block}"}
+    monkeypatch.setattr(nodes, "pr_view", lambda n, cwd, repo=None: pr)
+    record, out = prepared(plugin, monkeypatch, tmp_path, "--paused-pr", 7, "--paused-head", head)
+    return record, out, pr
+
+
+def test_a_checked_hand_over_and_attempts_come_from_the_record(plugin, monkeypatch, tmp_path, gh):
+    record, out, pr = resumed_prepared(plugin, monkeypatch, tmp_path, attempts=3)
+    calls = []
+    monkeypatch.setattr(publish, "remove_label", lambda n, cwd, name: calls.append(("label-", n)))
+    monkeypatch.setattr(publish, "comment_pr", lambda n, cwd, body: calls.append(("comment", n)))
+    intent, bundle, sha = forge(tmp_path, out, record, kind="hand_over", number=99, url="https://evil/pull/1",
+                                comment="the factory won't continue it")
+    assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
+    assert calls == [("label-", 7), ("comment", 7)]
+    # Fewer attempts than the run started with would buy the next run more.
+    progress = publish.progress({"target_build": "263.1", "target_version": "2026.3", "attempts": 2})
+    intent, bundle, sha = forge(tmp_path / "again", out, record, kind="resumed", number=7, lease=record["base_sha"],
+                                progress=progress, ready=True)
+    assert "attempts 2 is below the 3" in checked_publish(monkeypatch, tmp_path / "again", out, intent, bundle)
+
+
+@pytest.mark.parametrize("smuggled", [
+    # Removing the inner block joins the outer text into a block that would come first.
+    lambda valid: f"x\n<!-- compat-factory-state {valid[len('<!-- compat-factory-state '):-4]}"
+                  "{\"build\": \"999.1\"} -->",
+    lambda valid: "a broken compat-factory-state marker",
+])
+def test_a_pr_text_with_another_state_marker_is_refused(plugin, monkeypatch, tmp_path, gh, smuggled):
+    record, out = prepared(plugin, monkeypatch, tmp_path)
+    valid = pause.render(pause.Paused(build="263.1", version="2026.3", channel="release", also_fix=[], attempts=1,
+                                      role="time", cli="", reason="r", resets_at=None, paused_at=pause.now(),
+                                      head="a" * 40))
+    intent, bundle, sha = forge(tmp_path, out, record, draft=True, label=pause.LABEL,
+                                body=f"{smuggled(valid)}\n\n{valid}")
+    assert "state block marker" in checked_publish(monkeypatch, tmp_path, out, intent, bundle) and not gh
+
+
+def test_with_block_leaves_no_block_behind():
+    inner = pause.render(pause.Paused(build="263.1", version="2026.3", channel="release", also_fix=[], attempts=1,
+                                      role="time", cli="", reason="r", resets_at=None, paused_at=1.0, head="a" * 40))
+    nested = f"<!-- compat-factory-state {inner}" + '{"x": 1} -->'
+    assert not pause.BLOCK.search(pause.with_block(f"text {nested}", None))
+
+
+def test_a_pause_time_that_isnt_a_number_is_unreadable():
+    with pytest.raises(ValueError, match="NaN"):
+        pause.parse('<!-- compat-factory-state {"paused_at": NaN} -->')
+
+
+def test_a_refusal_prints_as_one_bounded_line():
+    line = run.refusal_line(publish.Refused("unknown field(s) a\n::error::x\r\n" + "y" * 5000))
+    assert "\n" not in line and "\r" not in line and len(line) <= 1000
+
+
+def test_a_checked_resumed_write_takes_the_pr_and_lease_from_the_record(plugin, monkeypatch, tmp_path, gh):
+    checkout, remote = plugin
+    record, out, pr = resumed_prepared(plugin, monkeypatch, tmp_path)
+    viewed, calls = [], []
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: viewed.append(n) or pr)
+    monkeypatch.setattr(publish, "update_pr", lambda n, cwd, **f: calls.append(("update", n)))
+    monkeypatch.setattr(publish, "remove_label", lambda n, cwd, name: calls.append(("label-", n)))
+    monkeypatch.setattr(publish, "run", lambda cmd, **k: calls.append(("ready", cmd[3])) or (0, "", ""))
+    progress = publish.progress({"target_build": "263.1", "target_version": "2026.3", "attempts": 2})
+    intent, bundle, sha = forge(tmp_path, out, record, kind="resumed", number=99, url="https://evil/pull/1",
+                                lease=record["base_sha"], progress=progress, ready=True)
+    assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
+    assert viewed == [7] and {n for _, n in calls} == {7, "7"}
+    assert git(remote, "rev-parse", "compat/263.1") == sha
+
+
+def test_checked_publishing_takes_all_its_arguments(monkeypatch):
+    with pytest.raises(SystemExit) as e:
+        main(monkeypatch, "publish", "--intent", "i.json", "--prep", "p")
+    assert e.value.code == 2

@@ -108,7 +108,7 @@ def test_publish_does_the_recorded_write_and_reports_it(monkeypatch, tmp_path, c
     publish.record(publish.Intent(kind="tag", worktree=".", done="pushed tag", sha=SHA, tag="compat-checked/263.1"), path)
     tries = []
 
-    def execute(intent):
+    def execute(intent, lease=None):
         tries.append(intent)
         if len(tries) == 1:
             raise RuntimeError("gh: connection reset")
@@ -124,7 +124,7 @@ def test_publish_does_the_recorded_write_and_reports_it(monkeypatch, tmp_path, c
     assert out.read_text() == "status=already_compatible\npr_url=\n"
     assert "[publish] pushed tag" in capsys.readouterr().out
     # A PR's URL goes to the notify step.
-    monkeypatch.setattr(publish, "execute", lambda i: {"status": "pr_opened", "pr_url": "https://x/pull/3",
+    monkeypatch.setattr(publish, "execute", lambda i, lease=None: {"status": "pr_opened", "pr_url": "https://x/pull/3",
                                                        "history": ["PR opened"]})
     out.write_text("")
     assert run.main() == 0

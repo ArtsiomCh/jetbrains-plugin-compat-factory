@@ -248,7 +248,7 @@ def paused_state(**over):
 
 def test_a_first_pause_opens_a_labelled_draft(gh, monkeypatch):
     opened = []
-    monkeypatch.setattr(publish, "_push_and_pr", lambda i: opened.append((i.title, i.body, i.draft))
+    monkeypatch.setattr(publish, "_push_and_pr", lambda i, lease=None: opened.append((i.title, i.body, i.draft))
                         or "https://github.com/o/r/pull/9")
     update = nodes.pause(paused_state())
     title, body, draft = opened[0]

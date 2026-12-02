@@ -426,11 +426,13 @@ def test_push_and_pr_replaces_orphan_branch_and_reuses_pr(repo, monkeypatch, tmp
     git(wt, "commit", "-q", "--allow-empty", "-m", "new run")
 
     created = []
-    monkeypatch.setattr(publish, "open_prs", lambda cwd, repo=None: [
-        {"headRefName": "compat/263.1", "url": "https://github.com/o/r/pull/9"}] if created else [])
+    monkeypatch.setattr(publish, "head_prs", lambda branch, cwd: [
+        {"headRefName": "compat/263.1", "headRefOid": git(wt, "rev-parse", "HEAD").strip(), "baseRefName": "main",
+         "url": "https://github.com/o/r/pull/9"}] if created else [])
 
     def fake_stdout(cmd, cwd=None, **kw):
         assert cmd[:3] == ["gh", "pr", "create"]
+        assert "b" not in cmd and kw["input"] == "b"  # the body on stdin, never in an error's command line
         created.append(cmd)
         return "https://github.com/o/r/pull/9\n"
 
@@ -441,10 +443,21 @@ def test_push_and_pr_replaces_orphan_branch_and_reuses_pr(repo, monkeypatch, tmp
     # Retried after gh created the PR: reuses it instead of failing on "already exists".
     assert publish._push_and_pr(intent) == "https://github.com/o/r/pull/9"
     assert len(created) == 1
+    # A fork's PR from a branch of the same name is neither someone else's nor ours to reuse.
+    created.clear()
+    monkeypatch.setattr(publish, "head_prs", lambda branch, cwd: [
+        {"headRefName": "compat/263.1", "headRefOid": "f" * 40, "isCrossRepository": True, "url": "fork"}])
+    assert publish._push_and_pr(intent) == "https://github.com/o/r/pull/9" and len(created) == 1
+    # One of this repo's, at another commit, opened while the run worked: any run, not only a cleanup.
+    monkeypatch.setattr(publish, "head_prs", lambda branch, cwd: [
+        {"headRefName": "compat/263.1", "headRefOid": "f" * 40, "baseRefName": "main", "url": "u/8"}])
+    with pytest.raises(RuntimeError, match="u/8 from compat/263.1 was opened while this run worked"):
+        publish._push_and_pr(intent)
 
 
-def test_push_and_pr_refuses_a_branch_moved_since_the_fetch(repo, tmp_path):
+def test_push_and_pr_refuses_a_branch_moved_since_the_fetch(repo, tmp_path, monkeypatch):
     checkout, remote = repo
+    monkeypatch.setattr(publish, "head_prs", lambda branch, cwd: [])
     state = _state(checkout)
     state.update(nodes.prepare_worktree(state))
     wt = Path(state["worktree"])
