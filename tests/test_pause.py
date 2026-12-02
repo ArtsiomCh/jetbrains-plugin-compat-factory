@@ -10,6 +10,7 @@ from factory.repo_ops import sh
 
 SHA_A, SHA_B, SHA_C = "a" * 40, "b" * 40, "c" * 40
 NOW = 1_800_000_000.0
+RUN = "e" * 32  # the run's id, in its write's done marker
 
 
 def block(**over) -> pause.Paused:
@@ -239,7 +240,7 @@ def gh(monkeypatch):
 
 def paused_state(**over):
     state = {"worktree": ".", "branch": "compat/263.1", "base_branch": "main", "target_build": "263.1",
-             "target_version": "2026.3", "auto_gate": True, "attempts": 1, "history": [],
+             "target_version": "2026.3", "auto_gate": True, "attempts": 1, "history": [], "run_id": RUN,
              "review_unavailable": "codex is at its usage limit", "reviewer_limit": {"cli": "codex", "resets_at": NOW},
              "review": {"verdict": "request_changes", "concerns": ["c"], "summary": "s", "model_reviewed": True},
              "reviewed_sha": SHA_B}
@@ -272,8 +273,8 @@ def test_a_resumed_publish_records_the_head_before_pushing(gh, monkeypatch):
     assert pending.pending_head == SHA_C and pushes[0][1] == 1  # recorded, then pushed
     assert f"--force-with-lease=compat/263.1:{SHA_A}" in pushes[0][0]
     assert gh[1][2]["title"] == "Compatibility with 2026.3" and pause.parse(gh[1][2]["body"]).head == SHA_C
-    assert gh[-2] == ("label-", 9, pause.LABEL)  # the block only goes once the label has
-    assert "compat-factory-state" not in gh[-1][2]["body"]
+    # The label goes last, after the body says this write finished; the hidden block stays.
+    assert gh[-1] == ("label-", 9, pause.LABEL) and publish.done_marker(RUN) in gh[-2][2]["body"]
 
 
 def test_a_retried_publish_doesnt_push_twice(gh, monkeypatch):
@@ -286,8 +287,22 @@ def test_a_retried_publish_doesnt_push_twice(gh, monkeypatch):
     state = paused_state(resume={"number": 9, "url": "u", "head": SHA_A}, review_unavailable="",
                          reviewer_limit=None, review={"verdict": "approve", "concerns": [], "summary": "ok"})
     assert nodes.open_pr(state)["status"] == "pr_opened" and pushes == []
-    assert "compat-factory-state" in gh[0][2]["body"]  # kept until the label is gone
-    assert gh[-2] == ("label-", 9, pause.LABEL) and "compat-factory-state" not in gh[-1][2]["body"]
+    assert gh[-1] == ("label-", 9, pause.LABEL)
+
+
+def test_a_finished_write_retried_after_a_lost_response_changes_nothing(gh, monkeypatch):
+    """The label went and the response was lost: the PR, unlabelled with this write's marker, is done."""
+    done = {**pr(9, block(head=SHA_C)), "labels": [], "headRefOid": SHA_C, "isDraft": False}
+    done["body"] += "\n\n" + publish.done_marker(RUN)
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: done)
+    monkeypatch.setattr(publish, "sh", lambda cmd, **k: pytest.fail("no push"))
+    state = paused_state(resume={"number": 9, "url": "u", "head": SHA_A}, review_unavailable="",
+                         reviewer_limit=None, review={"verdict": "approve", "concerns": [], "summary": "ok"})
+    update = nodes.open_pr(state)
+    assert (update["status"], update["pr_url"], gh) == ("pr_opened", done["url"], [])
+    # Without the marker it's the maintainer's takeover: left alone.
+    done["body"] = done["body"].replace(publish.done_marker(RUN), "")
+    assert nodes.open_pr(state)["status"] == "already_handled" and gh == []
 
 
 def test_the_recorded_progress_survives_a_crash_after_the_push(gh, monkeypatch):
@@ -338,13 +353,92 @@ def test_a_resumed_pr_that_changed_hands_is_left_alone(gh, monkeypatch):
     assert nodes.escalate(state)["status"] == "already_handled" and gh == []
 
 
-def test_a_hand_over_unlabels_then_comments(gh):
-    update = nodes.hand_over({"worktree": ".", "resume": {"number": 9, "url": "u"}, "hand_over": "merging main conflicts"})
-    assert update["status"] == "handed_over" and gh[0] == ("label-", 9, pause.LABEL)
-    assert gh[1][0] == "comment" and "conflicts" in gh[1][2]
+def test_the_done_marker_survives_the_cut_to_githubs_limit(gh, monkeypatch):
+    monkeypatch.setattr(publish, "sh", lambda cmd, **k: (0, ""))
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: pr(9, block(head=SHA_A)))
+    monkeypatch.setattr(publish, "run", lambda cmd, **k: (0, "", ""))
+    monkeypatch.setattr(nodes, "_pr_body", lambda state, header: "x" * 70_000)
+    state = paused_state(resume={"number": 9, "url": "u", "head": SHA_A}, reviewer_limit=None)
+    nodes.escalate(state)
+    final = gh[-2][2]["body"]
+    assert final.endswith(publish.done_marker(RUN)) and len(final) <= 65_536
+
+
+def test_a_takeover_after_the_final_update_isnt_read_as_this_write(gh, monkeypatch):
+    """Unlabelled with this write's marker, but someone pushed since: not this write's finished PR."""
+    moved = {**pr(9, block(head=SHA_C)), "labels": [], "headRefOid": SHA_B}
+    moved["body"] += "\n\n" + publish.done_marker(RUN)
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: moved)
+    state = paused_state(resume={"number": 9, "url": "u", "head": SHA_A}, reviewer_limit=None)
+    assert nodes.escalate(state)["status"] == "already_handled" and gh == []
+
+
+def test_a_labelled_draft_a_run_already_finished_is_handed_over_not_resumed():
+    finished = pr(9, block(resets_at=NOW - 60))
+    finished["body"] += "\n\n" + publish.done_marker(RUN)
+    update = nodes._resume_update(finished, "main", NOW, any_time=False)
+    assert "already finished it" in update["hand_over"]
+
+
+@pytest.mark.parametrize("still_draft, commented, comments", [(True, False, 1), (True, True, 0), (False, False, 0)])
+def test_a_failed_gh_pr_ready_asks_the_maintainer_once(gh, monkeypatch, still_draft, commented, comments):
+    """A lost response looks like a failure: only a PR still a draft gets the comment, and only once."""
+    views = iter([pr(9, block(head=SHA_A)), {**pr(9), "isDraft": still_draft}])
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: next(views))
+    monkeypatch.setattr(publish, "sh", lambda cmd, **k: (0, ""))
+    monkeypatch.setattr(publish, "run", lambda cmd, **k: (1, "", "HTTP 502"))
+    note = f"<!-- compat-factory-ready {RUN} -->"
+    monkeypatch.setattr(publish, "comments_text", lambda n, cwd: note if commented else "")
+    state = paused_state(resume={"number": 9, "url": "u", "head": SHA_A}, review_unavailable="",
+                         reviewer_limit=None, review={"verdict": "approve", "concerns": [], "summary": "ok"})
+    nodes.open_pr(state)
+    posted = [c for c in gh if c[0] == "comment"]
+    assert len(posted) == comments and all(note in c[2] for c in posted)
+
+
+@pytest.fixture
+def paused_pr(monkeypatch):
+    """The paused draft as GitHub shows it, with the comments posted so far."""
+    view, comments = {**pr(9), "headRefOid": SHA_A}, []
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: view)
+    monkeypatch.setattr(publish, "comments_text", lambda n, cwd: "\n".join(comments))
+    return view, comments
+
+
+def test_a_hand_over_comments_then_unlabels(gh, paused_pr):
+    resume = {"number": 9, "url": "u", "head": SHA_A}
+    update = nodes.hand_over({"worktree": ".", "resume": resume, "hand_over": "merging main conflicts", "run_id": RUN})
+    assert update["status"] == "handed_over" and gh[-1] == ("label-", 9, pause.LABEL)
+    assert gh[0][0] == "comment" and "conflicts" in gh[0][2] and publish.done_marker(RUN) in gh[0][2]
     # Routed by routes._ends, with no reason set: no KeyError.
-    nodes.hand_over({"worktree": ".", "resume": {"number": 9, "url": "u"}})
-    assert "nothing more to do" in gh[-1][2]
+    nodes.hand_over({"worktree": ".", "resume": resume, "run_id": "1" * 32})
+    assert "nothing more to do" in gh[-2][2]
+
+
+def test_a_hand_over_retried_after_its_comment_doesnt_comment_again(gh, paused_pr):
+    view, comments = paused_pr
+    comments.append("handed over\n\n" + publish.done_marker(RUN))
+    state = {"worktree": ".", "resume": {"number": 9, "url": "u", "head": SHA_A}, "hand_over": "x", "run_id": RUN}
+    assert nodes.hand_over(state)["status"] == "handed_over" and gh == [("label-", 9, pause.LABEL)]
+    # Then the label went too and that response was lost: done, nothing written.
+    view["labels"], gh[:] = [], []
+    assert nodes.hand_over(state)["status"] == "handed_over" and gh == []
+    # Or someone pushed after the comment, before the label went: the comment handed it over already.
+    view.update(labels=[{"name": pause.LABEL}], headRefOid=SHA_B)
+    assert nodes.hand_over(state)["status"] == "handed_over" and gh == [("label-", 9, pause.LABEL)]
+
+
+def test_every_run_gets_its_id_at_detect(monkeypatch):
+    monkeypatch.setattr(nodes, "_detect", lambda state: {"status": "already_handled", "history": []})
+    first, given = nodes.detect_target({}), nodes.detect_target({"run_id": RUN})
+    assert len(first["run_id"]) == 32 and given["run_id"] == RUN
+
+
+@pytest.mark.parametrize("change", [{"labels": []}, {"state": "CLOSED"}, {"isDraft": False}, {"headRefOid": SHA_B}])
+def test_a_hand_over_of_a_pr_that_changed_hands_writes_nothing(gh, paused_pr, change):
+    paused_pr[0].update(change)
+    state = {"worktree": ".", "resume": {"number": 9, "url": "u", "head": SHA_A}, "hand_over": "x", "run_id": RUN}
+    assert nodes.hand_over(state)["status"] == "already_handled" and gh == []
 
 
 def test_the_block_stays_within_its_budget():

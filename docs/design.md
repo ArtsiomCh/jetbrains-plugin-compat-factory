@@ -250,12 +250,20 @@ reviewed again.
   coder's subscription is kept free in the day.
 - **Publishing a resumed PR** records the commit about to be pushed and this run's progress in the block
   first, pushes with a lease on the head it started from, then updates title and body, marks it ready, and
-  removes the label and the block last. A run that dies before marking it ready leaves the PR resumable, its
-  push recognised and its attempts counted; one that dies after leaves a finished PR whose label and block
-  the maintainer removes. When `gh pr ready` fails, the run comments asking the maintainer to mark it ready.
-- **Hand-over** (label removed, a comment that mentions the owner): a merge conflict, a head the factory
-  didn't push, a PR retargeted to another base, an unreadable block, more than 7 days paused, or a resumed
-  run that would end without a PR. Removing the label, closing or marking it ready takes it over silently.
+  removes the label last. A run that dies before marking it ready leaves the PR resumable, its push
+  recognised and its attempts counted; one that dies after leaves a finished PR whose label the maintainer
+  removes. When `gh pr ready` fails, the run comments asking the maintainer to mark it ready. A finished PR
+  keeps its hidden block (no run picks an unlabelled PR).
+- **Hand-over** (a comment that mentions the owner, then the label removed): a merge conflict, a head the
+  factory didn't push, a PR retargeted to another base, an unreadable block, more than 7 days paused, or a
+  resumed run that would end without a PR. Only while the PR is still an open, labelled draft at the head the
+  run saw. Removing the label, closing or marking it ready takes it over silently.
+- **Retries after a lost response:** the write that unlabels a PR first leaves a hidden marker with the run's
+  random id (in the body when finishing, in the comment when handing over). A retry that finds the PR
+  unlabelled with that marker, at the commit it pushed, knows its own write finished. Without it, the PR was
+  taken over, and nothing is written. A labelled draft holding a marker (its label wouldn't come off) is
+  handed over, not resumed. Not told apart: a takeover in the seconds between the check and the hand-over
+  comment (it still gets the comment), or between the final update and the label removal.
 
 Not done: restoring the SQLite checkpoint (it holds the old runner's paths), a branch without a PR (the next
 run overwrites it), authenticating the block (a hand edit can change timing or PR text, not code).

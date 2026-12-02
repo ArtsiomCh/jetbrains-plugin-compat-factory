@@ -8,11 +8,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import uuid
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 from . import pause as pause_mod
-from .repo_ops import (add_label, comment_pr, guard_checks, has_label, head_prs, parse_pr_url, pr_view,
+from .repo_ops import (add_label, comment_pr, comments_text, guard_checks, has_label, head_prs, parse_pr_url, pr_view,
                        protected_paths, remove_label, rev, run, sh, sh_stdout, tail, update_pr)
 
 VERSION = 1
@@ -43,8 +44,9 @@ class Intent:
     cleanup: bool = False   # pr: a cleanup PR someone opened meanwhile is refused
     number: int = 0         # resumed, hand_over
     url: str = ""
-    lease: str = ""         # resumed: the PR head the run started from
-    block: str | None = None  # resumed: the state block to leave; None ends the pause (label and block go)
+    lease: str = ""         # resumed, hand_over: the PR head the run started from
+    op: str = ""            # resumed, hand_over: this write's id, in its done marker (done_marker)
+    block: str | None = None  # resumed: the state block to leave; None ends the pause (the label goes)
     progress: dict = field(default_factory=dict)  # resumed: see progress()
     ready: bool = False
     comment: str = ""       # hand_over
@@ -109,7 +111,24 @@ def _invalid(i: Intent) -> str:
         return f"no PR number: {i.number!r}"
     if i.kind == "resumed" and not _SHA.fullmatch(i.lease):
         return f"no lease: {i.lease!r}"
+    if i.kind in ("resumed", "hand_over") and not re.fullmatch(r"[0-9a-f]{32}", i.op):
+        return f"no write id: {i.op!r}"
     return ""
+
+
+def new_op() -> str:
+    return uuid.uuid4().hex
+
+
+def done_marker(op: str) -> str:
+    """Left by a write that unlabels a paused PR, just before the label goes: a retry that finds the PR
+    unlabelled tells its own finished write (the marker) from the maintainer's takeover (none) without
+    touching the PR, and detect_target doesn't resume a draft that holds one. The run's random id: only
+    those who can read its artifacts know it before it's posted."""
+    return f"<!-- compat-factory-done {op} -->"
+
+
+DONE = "<!-- compat-factory-done "
 
 
 def status(i: Intent) -> str:
@@ -131,9 +150,9 @@ def execute(i: Intent, lease: str | None = None) -> dict:
            check=True, timeout=300)
         return {"status": status(i), "history": [i.done]}
     if i.kind == "hand_over":
-        # The label first: a retry after it then doesn't post the comment twice (a 404 on removal is fine).
-        remove_label(i.number, i.worktree, pause_mod.LABEL)
-        comment_pr(i.number, i.worktree, i.comment)
+        if not _hand_over(i):
+            return {"status": "already_handled",
+                    "history": [f"PR {i.url} is no longer the factory's paused draft; left as it is"]}
         url = i.url
     elif i.kind == "pr":
         url = _push_and_pr(i, lease)
@@ -149,6 +168,25 @@ def execute(i: Intent, lease: str | None = None) -> dict:
         except NotOurs as e:
             return {"status": "already_handled", "history": [f"{e}; left as it is"]}
     return {"pr_url": url, "status": status(i), "history": [i.done.replace("{url}", url)]}
+
+
+def _hand_over(i: Intent) -> bool:
+    """Comment, then unlabel: the label goes last, so a retry finds its own comment (the marker) on a
+    PR still labelled and only unlabels it. False: the PR changed hands, nothing written. Not covered:
+    a takeover between the check and the comment leaves the comment; a label that can't be removed
+    leaves a commented draft the next run may resume."""
+    pr, marker = pr_view(i.number, i.worktree), done_marker(i.op)
+    labelled = pr["state"] == "OPEN" and has_label(pr, pause_mod.LABEL)
+    if not (labelled and pr.get("isDraft") and pr.get("headRefOid") == i.lease):
+        if marker not in comments_text(i.number, i.worktree):
+            return False
+        if labelled:  # this write's comment already handed it over (a push since changes nothing)
+            remove_label(i.number, i.worktree, pause_mod.LABEL)
+        return True
+    if marker not in comments_text(i.number, i.worktree):
+        comment_pr(i.number, i.worktree, f"{i.comment}\n\n{marker}")
+    remove_label(i.number, i.worktree, pause_mod.LABEL)
+    return True
 
 
 def _branch_prs(i: Intent) -> list[dict]:
@@ -195,12 +233,21 @@ def _progress_block(i: Intent, prior: pause_mod.Paused, head: str, pending_head:
 def _publish_resumed(i: Intent) -> str:
     """Updates the resumed draft. Each step is safe to repeat (NET_RETRY, or the next night after a
     crash): the commit about to be pushed and this run's progress are recorded first, so a later run
-    accepts the push as the factory's (prepare_worktree) and keeps the attempts it used; the block stays
-    until the PR is ready and unlabelled, and the label goes last, so a run that dies early leaves the
-    PR resumable. block None: finishing (ready or escalated), the block goes at the end."""
+    accepts the push as the factory's (prepare_worktree) and keeps the attempts it used. block None:
+    finishing (ready or escalated); the label goes last, after the body gets this write's done marker,
+    so a run that dies early leaves the PR resumable, and a retry that finds it unlabelled knows its own
+    finished write from a takeover. The hidden block stays in the finished PR: no run picks an
+    unlabelled one."""
     wt, number, local = i.worktree, i.number, i.sha
     pr = pr_view(number, wt)
     remote = pr["headRefOid"]
+    done = done_marker(i.op)
+    if (i.block is None and pr["state"] == "OPEN" and not has_label(pr, pause_mod.LABEL)
+            and done in (pr.get("body") or "") and remote == local and pr.get("baseRefName") == i.base
+            and not (i.ready and pr.get("isDraft"))):
+        # This write finished; its response was lost. Not told apart: a takeover in the seconds
+        # between the final body update and the label removal.
+        return pr["url"]
     if pr["state"] != "OPEN" or not has_label(pr, pause_mod.LABEL) or pr.get("baseRefName") != i.base:
         raise NotOurs(f"PR {pr['url']} is no longer open, labelled {pause_mod.LABEL} and based on {i.base}")
     if remote not in (i.lease, local):  # local: this write's own push, before a retry
@@ -216,15 +263,21 @@ def _publish_resumed(i: Intent) -> str:
         # The lease: the PR head this run started from. A merge commit or new commits fast-forward it.
         sh(["git", "push", "--no-follow-tags", f"--force-with-lease={i.branch}:{i.lease}", "origin",
             f"{local}:refs/heads/{i.branch}"], cwd=wt, check=True, timeout=300)
-    update_pr(number, wt, title=i.title, body=pause_mod.with_block(i.body, i.block or _progress_block(i, prior, local)))
+    body = pause_mod.with_block(i.body, i.block or _progress_block(i, prior, local))
+    if i.block is None:
+        body += f"\n\n{done}"  # after the cut to GitHub's limit, which would drop it from the end
+    update_pr(number, wt, title=i.title, body=body)
     if i.ready and pr.get("isDraft"):
         rc, out, err = run(["gh", "pr", "ready", str(number)], cwd=wt, timeout=300)
-        if rc != 0:  # unverified with a fine-grained PAT (2026-11-29); the maintainer can do it
-            comment_pr(number, wt, f"The factory couldn't mark this PR ready for review; please do: "
-                                   f"{tail(out + err, 3)}")
+        # A lost response fails too: look again. One comment per write, retries included.
+        # Unverified with a fine-grained PAT (2026-11-29); the maintainer can do it.
+        if rc != 0 and pr_view(number, wt).get("isDraft"):
+            note = f"<!-- compat-factory-ready {i.op} -->"
+            if note not in comments_text(number, wt):
+                comment_pr(number, wt, f"The factory couldn't mark this PR ready for review; please do: "
+                                       f"{tail(out + err, 3)}\n\n{note}")
     if i.block is None:
         remove_label(number, wt, pause_mod.LABEL)
-        update_pr(number, wt, body=pause_mod.with_block(i.body, None))
     return pr["url"]
 
 
@@ -261,8 +314,8 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
     # The PR's own block is the only one the next run may read: any other marker, even a broken one,
     # could become a block once text around it changes.
     allowed = _block_of(i.body) if i.kind == "pr" and i.label else ""
-    if any(_MARKER in text for text in (i.title, i.body.replace(allowed, "", 1), i.comment)):
-        raise Refused("the PR text holds a state block marker")
+    if any(m in text for m in _MARKERS for text in (i.title, i.body.replace(allowed, "", 1), i.comment)):
+        raise Refused("the PR text holds a factory marker")
     base_sha, branch, build = record["base_sha"], record["branch"], state["target_build"]
     if i.kind == "tag":
         if state.get("also_fix") or i.sha != base_sha:
@@ -271,7 +324,7 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
         return Intent(kind="tag", worktree=str(repo), sha=base_sha, tag=tag, done=f"Pushed tag {tag}"), None
     if i.kind == "hand_over":
         return Intent(kind="hand_over", worktree=str(repo), number=resume["number"], url=resume["url"],
-                      comment=i.comment, done="Handed over {url}"), None
+                      lease=resume["head"], op=_run_id(record), comment=i.comment, done="Handed over {url}"), None
     if bundle is None:
         raise Refused(f"a {i.kind} write needs the run's bundle")
     sha = _import(repo, bundle, branch)
@@ -306,7 +359,7 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
     _keep_attempts(progress["attempts"], record)
     block = _canonical(i.block, record, sha) if i.block is not None else None
     out = Intent(kind="resumed", **common, body=i.body, number=resume["number"], url=resume["url"],
-                 lease=resume["head"], block=block, progress=progress, ready=i.ready, done="")
+                 lease=resume["head"], block=block, progress=progress, ready=i.ready, op=_run_id(record), done="")
     return replace(out, done=f"{status(out)}: {{url}}"), None
 
 
@@ -335,7 +388,16 @@ def _target(record: dict) -> dict:
 # commit (nodes._previous_review). A forged rejection at the pushed head would leave nothing to review.
 # The cost: a resumed run reviews its whole branch again.
 _UNREVIEWED = {"review": None, "reviewed_sha": "", "review_current": False}
-_MARKER = "compat-factory-state"
+_MARKERS = ("compat-factory-state", "compat-factory-done", "compat-factory-ready")
+
+
+def _run_id(record: dict) -> str:
+    """Prepare's: a run's id chosen by the run could be an earlier write's, whose marker on the PR would
+    pass for this write's."""
+    op = record["state"].get("run_id", "")
+    if not re.fullmatch(r"[0-9a-f]{32}", op):
+        raise Refused("the prepared run has no run id")
+    return op
 
 
 def _keep_attempts(attempts, record: dict) -> None:

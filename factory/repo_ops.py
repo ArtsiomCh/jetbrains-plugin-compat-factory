@@ -463,6 +463,12 @@ def update_pr(number: int, cwd: str | Path, **fields: str) -> None:
     gh_api(f"repos/{{owner}}/{{repo}}/pulls/{number}", cwd, "PATCH", fields)
 
 
+def comments_text(number: int, cwd: str | Path) -> str:
+    """Every comment body on a PR, joined: enough to find a marker in."""
+    return sh_stdout(["gh", "api", "--paginate", f"repos/{{owner}}/{{repo}}/issues/{number}/comments",
+                      "--jq", ".[].body"], cwd=cwd, timeout=300)
+
+
 def comment_pr(number: int, cwd: str | Path, body: str) -> None:
     gh_api(f"repos/{{owner}}/{{repo}}/issues/{number}/comments", cwd, "POST", {"body": body})
 

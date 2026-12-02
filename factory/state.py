@@ -34,6 +34,7 @@ class FactoryState(TypedDict):
     resume_pr: NotRequired[int]        # the paused PR the workflow's detect step chose ...
     resume_head: NotRequired[str]      # ... and the head it saw there
     intent_file: NotRequired[str]      # CI: record the GitHub write here for `run.py publish` (factory/publish.py)
+    run_id: NotRequired[str]           # random, one per run: its write's id (publish.done_marker)
 
     # ---- working state -----------------------------------------------------
     branch: NotRequired[str]           # compat/<build>, or compat-cleanup/<build> with also_fix

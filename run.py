@@ -331,8 +331,9 @@ def main() -> int:
         detect(target_input(args))
         return 0
     if args.cmd == "prepare":
-        inp = {**target_input(args), "base_branch": args.base or retried("default_branch",
-                                                                         lambda: default_branch(args.repo))}
+        # detect_target's run_id travels in the record: the continuing run's write is this run's.
+        inp = {**target_input(args),
+               "base_branch": args.base or retried("default_branch", lambda: default_branch(args.repo))}
         if args.paused_pr:
             inp.update(resume_pr=args.paused_pr, resume_head=args.paused_head)
         prepare_run(inp, Path(args.out), args.verify_only)

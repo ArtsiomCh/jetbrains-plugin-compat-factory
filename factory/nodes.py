@@ -63,7 +63,11 @@ def _same_ide_version(head_ref: str, build: str) -> bool:
 def detect_target(state):
     """New work first; with none, a paused draft whose limit has reset (resume_mode, nightly and empty
     manual CI runs). resume_pr: the paused PR the workflow's detect step chose, pinned with the head it
-    saw."""
+    saw. Also the run's id, here so every way into the graph has one before any write (publish.done_marker)."""
+    return {**_detect(state), "run_id": state.get("run_id") or publish.new_op()}
+
+
+def _detect(state):
     if state.get("resume_pr"):
         return _pinned_resume(state)
     found = _detect_build(state)
@@ -81,6 +85,10 @@ def _resume_update(pr: dict, base: str, now: float, any_time: bool) -> dict | No
     if pr.get("baseRefName") != base:  # retargeted: the run would merge and review against the wrong branch
         return {"status": "running", "resume": resume,
                 "hand_over": f"it now targets {pr.get('baseRefName')}, not {base}"}
+    if publish.DONE in (pr.get("body") or ""):
+        # A run finished it (escalated) but couldn't remove the label: resuming would redo finished work.
+        return {"status": "running", "resume": resume,
+                "hand_over": "a run already finished it, but its label couldn't be removed"}
     m = _PAUSED_BRANCH.fullmatch(pr["headRefName"])
     try:
         p = pause_mod.parse(pr.get("body") or "")
@@ -896,7 +904,15 @@ def _resumed(state, title: str, body: str, block: str | None, ready: bool, done:
     wt, resume = state["worktree"], state["resume"]
     return publish.Intent(kind="resumed", worktree=wt, done=done, sha=head_sha(wt), branch=state["branch"],
                           base=_base(state), title=title, body=body, number=resume["number"], url=resume["url"],
-                          lease=resume["head"], block=block, progress=publish.progress(state), ready=ready)
+                          lease=resume["head"], block=block, progress=publish.progress(state), ready=ready,
+                          op=_op(state))
+
+
+def _op(state) -> str:
+    """The same for every attempt of the run's one write (NET_RETRY rebuilds the intent), so a retry finds
+    the marker an earlier attempt left. detect_target sets run_id; only a thread checkpointed before it
+    did falls back to a new id per attempt."""
+    return state.get("run_id") or publish.new_op()
 
 
 def _resumed_end(state, title: str, body: str, ready: bool, done: str) -> dict:
@@ -986,7 +1002,7 @@ def hand_over(state):
     cwd = str(state.get("worktree") or _repo(state))
     return _publish(state, publish.Intent(
         kind="hand_over", worktree=cwd, done=f"Handed over {{url}}: {reason}",
-        number=resume["number"], url=resume["url"],
+        number=resume["number"], url=resume["url"], lease=resume["head"], op=_op(state),
         comment=f"The factory handed this paused PR over and won't continue it: {reason}."))
 
 

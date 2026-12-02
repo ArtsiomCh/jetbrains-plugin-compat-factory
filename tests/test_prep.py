@@ -165,9 +165,11 @@ def test_a_hand_over_is_published_by_prepare_and_leaves_no_record(plugin, monkey
     block = pause.render(pause.Paused(build="263.1", version="2026.3", channel="release", also_fix=[], attempts=1,
                                       role="time", cli="", reason="r", resets_at=None, paused_at=pause.now(),
                                       head="a" * 40))
-    monkeypatch.setattr(nodes, "pr_view", lambda n, cwd, repo=None: {
-        "number": 7, "url": "https://x/pull/7", "state": "OPEN", "isDraft": True, "labels": [{"name": pause.LABEL}],
-        "headRefName": "compat/263.1", "headRefOid": head, "baseRefName": "main", "body": f"x\n\n{block}"})
+    view = {"number": 7, "url": "https://x/pull/7", "state": "OPEN", "isDraft": True, "labels": [{"name": pause.LABEL}],
+            "headRefName": "compat/263.1", "headRefOid": head, "baseRefName": "main", "body": f"x\n\n{block}"}
+    monkeypatch.setattr(nodes, "pr_view", lambda n, cwd, repo=None: view)
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: view)
+    monkeypatch.setattr(publish, "comments_text", lambda n, cwd: "")
     calls = []
     monkeypatch.setattr(publish, "remove_label", lambda n, cwd, name: calls.append(("label-", n)))
     monkeypatch.setattr(publish, "comment_pr", lambda n, cwd, body: calls.append(("comment", n)))
@@ -178,7 +180,7 @@ def test_a_hand_over_is_published_by_prepare_and_leaves_no_record(plugin, monkey
     monkeypatch.setenv("GITHUB_OUTPUT", str(github_output))
     main(monkeypatch, "prepare", "--repo", checkout, "--base", "main", "--paused-pr", 7, "--paused-head", head,
          "--out", out)
-    assert calls == [("label-", 7), ("comment", 7)] and not (out / prep.RECORD).exists()
+    assert calls == [("comment", 7), ("label-", 7)] and not (out / prep.RECORD).exists()
     assert "work=false\nstatus=handed_over\npr_url=https://x/pull/7\n" in github_output.read_text()
 
 
@@ -268,7 +270,7 @@ def forge(tmp_path, out, record, edit=None, orphan=False, **fields):
     sha = git(wt, "rev-parse", "HEAD")
     bundle = tmp_path / "forge" / "result.bundle"
     git(work, "bundle", "create", str(bundle), f"refs/heads/{record['branch']}")
-    values = {"kind": "pr", "worktree": "/elsewhere", "done": "::error::injected", "sha": sha,
+    values = {"kind": "pr", "worktree": "/elsewhere", "done": "::error::injected", "sha": sha, "op": "f" * 32,
               "branch": record["branch"], "base": "main", "title": "Compatibility", "body": "b", **fields}
     intent = tmp_path / "forge" / "intent.json"
     publish.record(publish.Intent(**values), intent)
@@ -405,12 +407,14 @@ def resumed_prepared(plugin, monkeypatch, tmp_path, attempts=1):
 def test_a_checked_hand_over_and_attempts_come_from_the_record(plugin, monkeypatch, tmp_path, gh):
     record, out, pr = resumed_prepared(plugin, monkeypatch, tmp_path, attempts=3)
     calls = []
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: calls.append(("view", n)) or pr)
+    monkeypatch.setattr(publish, "comments_text", lambda n, cwd: "")
     monkeypatch.setattr(publish, "remove_label", lambda n, cwd, name: calls.append(("label-", n)))
     monkeypatch.setattr(publish, "comment_pr", lambda n, cwd, body: calls.append(("comment", n)))
     intent, bundle, sha = forge(tmp_path, out, record, kind="hand_over", number=99, url="https://evil/pull/1",
-                                comment="the factory won't continue it")
+                                lease="d" * 40, comment="the factory won't continue it")
     assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
-    assert calls == [("label-", 7), ("comment", 7)]
+    assert calls == [("view", 7), ("comment", 7), ("label-", 7)]  # the record's PR, at the record's head
     # Fewer attempts than the run started with would buy the next run more.
     progress = publish.progress({"target_build": "263.1", "target_version": "2026.3", "attempts": 2})
     intent, bundle, sha = forge(tmp_path / "again", out, record, kind="resumed", number=7, lease=record["base_sha"],
@@ -431,7 +435,7 @@ def test_a_pr_text_with_another_state_marker_is_refused(plugin, monkeypatch, tmp
                                       head="a" * 40))
     intent, bundle, sha = forge(tmp_path, out, record, draft=True, label=pause.LABEL,
                                 body=f"{smuggled(valid)}\n\n{valid}")
-    assert "state block marker" in checked_publish(monkeypatch, tmp_path, out, intent, bundle) and not gh
+    assert "factory marker" in checked_publish(monkeypatch, tmp_path, out, intent, bundle) and not gh
 
 
 def test_with_block_leaves_no_block_behind():
@@ -454,9 +458,9 @@ def test_a_refusal_prints_as_one_bounded_line():
 def test_a_checked_resumed_write_takes_the_pr_and_lease_from_the_record(plugin, monkeypatch, tmp_path, gh):
     checkout, remote = plugin
     record, out, pr = resumed_prepared(plugin, monkeypatch, tmp_path)
-    viewed, calls = [], []
+    viewed, calls, bodies = [], [], []
     monkeypatch.setattr(publish, "pr_view", lambda n, cwd: viewed.append(n) or pr)
-    monkeypatch.setattr(publish, "update_pr", lambda n, cwd, **f: calls.append(("update", n)))
+    monkeypatch.setattr(publish, "update_pr", lambda n, cwd, **f: calls.append(("update", n)) or bodies.append(f["body"]))
     monkeypatch.setattr(publish, "remove_label", lambda n, cwd, name: calls.append(("label-", n)))
     monkeypatch.setattr(publish, "run", lambda cmd, **k: calls.append(("ready", cmd[3])) or (0, "", ""))
     progress = publish.progress({"target_build": "263.1", "target_version": "2026.3", "attempts": 2})
@@ -465,6 +469,10 @@ def test_a_checked_resumed_write_takes_the_pr_and_lease_from_the_record(plugin, 
     assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
     assert viewed == [7] and {n for _, n in calls} == {7, "7"}
     assert git(remote, "rev-parse", "compat/263.1") == sha
+    # The done marker carries prepare's run id, not the one the run wrote ("f" * 32).
+    run_id = record["state"]["run_id"]
+    assert len(run_id) == 32 and run_id != "f" * 32
+    assert bodies[-1].endswith(publish.done_marker(run_id))
 
 
 def test_checked_publishing_takes_all_its_arguments(monkeypatch):
