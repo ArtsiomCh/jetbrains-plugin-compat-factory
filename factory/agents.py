@@ -65,7 +65,7 @@ def _add_dirs(read_dirs) -> list[str]:
     return [arg for d in read_dirs for arg in ("--add-dir", str(d))]
 
 
-# 80 ran out on ga_helper's 5-usage deprecated cleanup (2026-11-28: 81 turns in 14 min, mostly
+# 80 ran out on a 5-usage deprecated cleanup (2026-11-28: 81 turns in 14 min, mostly
 # reading both builds' sources per METHOD). A capped attempt gets one wrap-up of WRAP_UP_TURNS.
 MAX_TURNS = 160
 WRAP_UP_TURNS = 20
@@ -113,7 +113,7 @@ _LOGIN_FAILED = re.compile(r"^(Not logged in · Please run /login|Failed to auth
 
 # A subscription's usage limit, as claude (2.1.332 -p on CI, 2026-11-29: "You've hit your 5-hour limit ·
 # resets 4:40pm (UTC)"; in the binary also "usage limit reached", "<window> limit reached · resets ...")
-# and codex (0.166, 2026-11-28 ga_helper review: "You've hit your usage limit ... try again at 3:20 PM")
+# and codex (0.166, a 2026-11-28 CI review: "You've hit your usage limit ... try again at 3:20 PM")
 # word it. Not a bare 429 or rate_limit_error: a short-lived throttle that a retry may pass.
 # "limit reached" alone would take claude's context limit ("Context limit reached · /compact") for
 # a quota: a fresh session has context again.
@@ -234,7 +234,7 @@ def run_coding_agent(worktree: str, prompt: str, read_dirs=(), target_ide: str |
                      wrap_up: str = "", wrap_up_writes: tuple[str, ...] = (), spec: str | None = None,
                      timeout: int = AGENT_TIMEOUT) -> AgentRun:
     """wrap_up: the prompt for one resumed session after the built-in claude hits the turn limit, so
-    the attempt's work isn't discarded (ga_helper cleanup, 2026-11-28). A resume counts its own
+    the attempt's work isn't discarded (a capped cleanup lost it all, 2026-11-28). A resume counts its own
     turns and cost (2.1.332) and keeps the session id. wrap_up_writes: worktree files the wrap-up is
     asked to write, deleted first, so a message or reasons written before the cap can't stand for
     what the wrap-up kept or undid. spec: replaces FACTORY_AGENT (agent_command). timeout: the
@@ -332,7 +332,7 @@ def recover_commit_message(worktree: str, session: str, staged_diff: str, spec: 
 # name per agent call, so a file the plugin tracks or one left by an interrupted call is never read.
 COMMIT_MSG_FILE = ".factory-commit-msg"
 MAX_SUBJECT = 72
-# The body carries the per-call-site reasoning the reviewer checks; 15 lines cut both PR 1 replay
+# The body carries the per-call-site reasoning the reviewer checks; 15 lines cut both of a replay's
 # commits mid-sentence (2026-11-22).
 MAX_MSG_BYTES = 8192
 MAX_BODY_LINES = 40
@@ -365,8 +365,8 @@ def new_commit_msg_file() -> str:
 
 
 # The coder's working notes, for the next attempt: each started cold and searched the same plugin and
-# platform sources again (ga_helper PR 3, 2026-11-28: the same plugin file read whole in both
-# attempts). Read and deleted like the message file, a fresh name per attempt for the same reason.
+# platform sources again (2026-11-28: the same plugin file read whole in both attempts). Read and
+# deleted like the message file, a fresh name per attempt for the same reason.
 NOTES_FILE = ".factory-notes"
 MAX_NOTES_BYTES = 16_384
 
@@ -424,7 +424,7 @@ def read_message_file(path: Path, limit: int = MAX_MSG_BYTES) -> str:
 def agent_message(text: str, trailer: str) -> str | None:
     """The agent's commit message, or None unless it says both what (subject) and why (body).
     Checked before formatting: a cut subject moves into the body and `trailer` is appended, either
-    of which would pass for a body (ga_helper nightly, 2026-11-27: a subject-only fallback commit).
+    of which would pass for a body (2026-11-27: a subject-only fallback commit).
 
     Only a fenced block's contents count when there is one. `Subject:` or `#` prefixes, stray fence
     lines and trailer-like lines are dropped (`trailer` is the
@@ -480,8 +480,8 @@ def _report_ide(source: str) -> str:
 def oldest_ide_usages(state, problems: list[dict]) -> tuple[str, set[str]]:
     """(the oldest verified IDE, the --also-fix usages in `problems` that it and the newest verified IDE
     both report), or ("", set()) when the oldest is on the target's branch. Such a usage isn't new on
-    the target, so replacing it is optional (ga_helper PR 3: createTextAttributesKey, deprecated before
-    233). The verifier writes the same line for a usage on every IDE."""
+    the target, so replacing it is optional (e.g. createTextAttributesKey, deprecated before 233). The
+    verifier writes the same line for a usage on every IDE."""
     wt, target = state.get("worktree"), state.get("target_build")
     ides = verified_ides(Path(wt) / "build" / "reports" / "pluginVerifier") if wt and target else []
     if not ides:
@@ -650,8 +650,8 @@ def _report_branch(source: str) -> int:
 def _notices(state) -> str:
     """What the fixes answer: the problems in the current state are what is left. Target first and
     deduplicated: the verifier repeats a usage per IDE and its reports sort oldest IDE first, so a
-    plain cut dropped exactly the notices new on the target (PR 1's runReadAction). Only the kinds
-    the run fixes: shown other notices, the ga_helper reviewer (2026-11-27) requested changes over
+    plain cut dropped exactly the notices new on the target (a replay's prompt lost the target-only
+    runReadAction notice). Only the kinds the run fixes: shown other notices, a reviewer (2026-11-27) requested changes over
     experimental APIs the diff never touched."""
     kinds = BLOCKING_KINDS | set(state.get("also_fix") or [])
     problems = sorted((p for p in state.get("start_problems") or [] if p["kind"] in kinds),
@@ -681,8 +681,8 @@ def _leftovers(state) -> str:
 
 
 def _verified_note(state) -> str:
-    """Unsaid, the Codex reviewer asked for a verifier run on the exact target build (TerminaLinker
-    PR 1 CI replay, 2026-11-25), though target_verified accepts a newer build of its branch."""
+    """Unsaid, the Codex reviewer asked for a verifier run on the exact target build (a CI replay,
+    2026-11-25), though target_verified accepts a newer build of its branch."""
     wt = state.get("worktree")
     ides = verified_ides(Path(wt) / "build" / "reports" / "pluginVerifier") if wt else []
     if not ides:
@@ -832,7 +832,7 @@ def summarize_agent_output(out: str) -> str:
 
 def review_history(review: dict, attempt: int) -> str:
     """Every review's concerns in the run log: only the last review's reach the PR body, and the
-    ones that drove earlier attempts were lost (ga_helper nightly, 2026-11-27)."""
+    ones that drove earlier attempts were lost (2026-11-27)."""
     concerns = review.get("concerns") or []
     by = f" by {review['reviewer']}" if review.get("reviewer") else ""
     # Usage below the first line: the PR body's factory log takes only first lines.

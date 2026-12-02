@@ -165,7 +165,7 @@ NOTICES = [{"kind": "compatibility", "text": "getEditorTabTitleAsync missing on 
 def test_fix_prompt_keeps_to_the_blocking_problems():
     prompt = agents.build_fix_prompt({"problems": NOTICES})
     assert "getEditorTabTitleAsync" in prompt and "Scope: fix only the blocking problems below" in prompt
-    assert "PsiUsage" not in prompt and "runReadAction" not in prompt  # ga_helper nightly, 2026-11-27
+    assert "PsiUsage" not in prompt and "runReadAction" not in prompt  # a nightly run, 2026-11-27
     assert "reflection" in agents.RULES
     retry = agents.build_fix_prompt({"problems": NOTICES[1:], "review": {"concerns": ["A.kt:3 lost the guard"]}})
     assert "fix only the reviewer concerns below" in retry and "earlier attempt introduced" in retry

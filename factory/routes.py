@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from .repo_ops import goal_texts, has_blocking, reason_for
 
-# 3 ran out on ga_helper's deprecated cleanup with real concerns left (PR 3, 2026-11-29); the job's
+# 3 ran out on a deprecated cleanup with real concerns left (2026-11-29); the job's
 # time guard (budget.py) keeps 5 within its 6 hours by pausing what doesn't fit.
 DEFAULT_MAX_FIX_ATTEMPTS = 5
 
@@ -13,7 +13,7 @@ STALL_REVIEWS = 3
 
 def stalled(state) -> str:
     """The reviews stopped converging: the last two re-reviews raised no fewer concerns than the review
-    before each. ga_helper PR 3 (2026-11-28..30) raised 3, 3, 3, 4 as the coder rewrote the same
+    before each. A cleanup's reviews (2026-11-28..30) raised 3, 3, 3, 4 as the coder rewrote the same
     searcher each round, mostly new concerns each time, and used all 5 attempts and as many Astra reviews.
     Counts, not concern identity: a reviewer rewords what it repeats. Returns the counts for the
     maintainer ("3, 3, 3"), "" while the reviews converge."""
@@ -88,7 +88,7 @@ def _after_clean_cleanup_verify(state) -> str:
     in the oldest supported build."""
     baseline, count, prev = state.get("goal_baseline", 0), state.get("goal_count", 0), state.get("goal_prev")
     # Usages the coder explained leaving stay as they are in another attempt, which then only uses
-    # up one the review could need (TerminaLinker PR 1 CI replay, 2026-11-25: attempt 2 changed nothing).
+    # up one the review could need (a CI replay, 2026-11-25: attempt 2 changed nothing).
     reasons = state.get("leftover_reasons") or {}
     left = goal_texts(state.get("problems", []), state.get("also_fix", []))
     explained = bool(left) and all(reason_for(reasons, t) for t in left)

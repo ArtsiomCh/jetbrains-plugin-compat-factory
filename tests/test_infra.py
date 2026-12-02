@@ -525,13 +525,13 @@ def test_verify_tells_gradle_the_target_ide(repo, monkeypatch):
 
 
 def test_build_failure_excerpt():
-    out = "\n".join(["> Task :test", "LinkerTest > windowsPath() FAILED",
-                     "    AssertionError at LinkerTest.kt:42", "noise"] + ["x"] * 50 +
+    out = "\n".join(["> Task :test", "FooTest > path() FAILED",
+                     "    AssertionError at FooTest.kt:42", "noise"] + ["x"] * 50 +
                     ["FAILURE: Build failed with an exception.", "", "* What went wrong:",
                      "Execution failed for task ':test'.", "> There were failing tests.", "",
                      "* Try:", "> Run with --stacktrace"])
     excerpt = nodes.build_failure_excerpt(out)
-    assert "LinkerTest > windowsPath() FAILED" in excerpt and "There were failing tests" in excerpt
+    assert "FooTest > path() FAILED" in excerpt and "There were failing tests" in excerpt
     assert "* Try:" not in excerpt and "noise" not in excerpt
     assert nodes.build_failure_excerpt("a\nb\nc").endswith("a\nb\nc")  # no markers: the tail
 

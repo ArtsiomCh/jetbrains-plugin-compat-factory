@@ -266,7 +266,7 @@ def verify_command(wt: Path, windows: bool = os.name == "nt") -> list[str]:
         return [str(wt / "gradlew.bat"), *args]
     wrapper = wt / "gradlew"
     # Repos committed from Windows store gradlew without the executable bit (mode 100644), so
-    # exec fails with EACCES on Linux CI (TerminaLinker, 2026-11-20). sh runs it either way.
+    # exec fails with EACCES on Linux CI (2026-11-20). sh runs it either way.
     launcher = [str(wrapper)] if os.access(wrapper, os.X_OK) else ["sh", str(wrapper)]
     return [*launcher, *args]
 
@@ -527,7 +527,7 @@ def fix(state):
     limited = agent.stopped == USAGE_LIMIT
     discarded = True
     if agent.stopped:
-        # ga_helper nightly (2026-11-27): a capped attempt's half-done edits were committed.
+        # 2026-11-27: a capped attempt's half-done edits were committed.
         saved = _save_edits(wt, attempt)
         discard_changes(wt)
         why = f"turn limit, then the wrap-up: {agent.stopped}" if agent.wrapped_up else agent.stopped
@@ -788,7 +788,7 @@ def _review_unavailable(attempt: int, notes: list[str], sources: dict, reason: s
                         limit: dict | None = None) -> dict:
     """The last review that ran stays in `review` (the next re-review builds on it); the run pauses
     (a usage limit, `limit`) or escalates the commits as they are (routes.after_review), never loses
-    them. ga_helper cleanup (2026-11-28): Codex's usage limit at the second review crashed the run, and
+    them. A cleanup run (2026-11-28): Codex's usage limit at the second review crashed the run, and
     both attempts' commits were lost with the runner."""
     update = {"review_unavailable": reason, "reviewer_limit": limit,
               "history": [*notes, f"Review of attempt {attempt}: not run, {reason}"]}

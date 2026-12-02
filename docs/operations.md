@@ -8,12 +8,12 @@ claude /login && codex login    # once; both run on your subscription
 cp .env.example .env            # FACTORY_AGENT, FACTORY_REVIEWER, ...
 export $(grep -v '^#' .env | xargs)
 
-python run.py start --repo ../terminalinker --base master --verify-only   # check only: no agent, no PR
-python run.py start --repo ../terminalinker --base master                 # full run; asks you at the gate
-python run.py start --repo ../terminalinker --base master --no-wait       # pause at the gate and exit
-python run.py start --repo ../terminalinker --base master --channel eap   # track EAP builds instead
-python run.py start --repo ../terminalinker --base master --verify-cmd "./gradlew verifyPlugin"
-python run.py start --repo ../terminalinker --base master --also-fix deprecated   # cleanup PR from compat-cleanup/<build>
+python run.py start --repo ../my-plugin --base main --verify-only   # check only: no agent, no PR
+python run.py start --repo ../my-plugin --base main                 # full run; asks you at the gate
+python run.py start --repo ../my-plugin --base main --no-wait       # pause at the gate and exit
+python run.py start --repo ../my-plugin --base main --channel eap   # track EAP builds instead
+python run.py start --repo ../my-plugin --base main --verify-cmd "./gradlew verifyPlugin"
+python run.py start --repo ../my-plugin --base main --also-fix deprecated   # cleanup PR from compat-cleanup/<build>
 python run.py resume --thread compat-1a2b3c4d --action revise --note "use the new ProjectActivity API"
 python run.py resume --thread compat-1a2b3c4d --action retry_review   # the reviewer failed; try it again
 pytest
@@ -30,23 +30,23 @@ pytest
 
 ## Replay a past PR locally
 
-To see what the factory makes of a change a human already fixed (used for TerminaLinker PR 1, 2026-11-22 and 24), without touching GitHub:
+To see what the factory makes of a change a human already fixed, without touching GitHub:
 
 1. A bare clone of the plugin with its default branch set to the PR's base, and a working clone of that:
    ```bash
-   git clone --bare ../terminalinker origin.git
-   git -C origin.git update-ref refs/heads/master <PR base commit>
-   git clone origin.git terminalinker
+   git clone --bare ../my-plugin origin.git
+   git -C origin.git update-ref refs/heads/main <PR base commit>
+   git clone origin.git my-plugin
    ```
 2. A wrapper next to them that stubs GitHub and calls the runner: `nodes.open_prs` and `nodes.branch_prs` return `[]`, `nodes._push_and_pr` raises, then `sys.exit(run.main())` (put the factory repo on `sys.path` first).
-3. Run it like CI, from Git Bash: `JAVA_HOME` set, `FACTORY_AGENT=claude:opus:high`, `FACTORY_REVIEWER=codex:gpt-6.2-astra:high`, then `python replay.py --db replay.sqlite start --repo terminalinker --base master --target-build <build> --target-version <version> --also-fix deprecated --no-wait`.
-4. It stops at `human_gate` with nothing pushed; compare `git diff origin/master...HEAD` in the worktree (`.compat-worktrees/` next to the clone) and the commit messages with the human fix.
+3. Run it like CI, from Git Bash: `JAVA_HOME` set, `FACTORY_AGENT=claude:opus:high`, `FACTORY_REVIEWER=codex:gpt-6.2-astra:high`, then `python replay.py --db replay.sqlite start --repo my-plugin --base main --target-build <build> --target-version <version> --also-fix deprecated --no-wait`.
+4. It stops at `human_gate` with nothing pushed; compare `git diff origin/main...HEAD` in the worktree (`.compat-worktrees/` next to the clone) and the commit messages with the human fix.
 
 A replay costs ~40 min of Opus usage. The local coder also loads your user-level CLAUDE.md, which CI doesn't ([gotchas](gotchas.md)).
 
 ## Replay a past PR on CI
 
-The real workflow on the plugin repo, with its own secrets, Codex login and Codex review (TerminaLinker PR 1, 2026-11-25). Don't rewind the default branch instead: that's two force-pushes of published history.
+The real workflow on the plugin repo, with its own secrets, Codex login and Codex review. Don't rewind the default branch instead: that's two force-pushes of published history.
 
 1. A branch at the PR's base with the current workflow, pushed: `git worktree add ../<repo>-replay-base <PR base> -b replay-base`, then in it `git checkout <default branch> -- .github/workflows/compat-factory.yml`, commit and push.
 2. Add `replay-base` to the `compat-factory` environment's deployment branches (Settings > Environments), then `gh repo edit <owner>/<repo> --default-branch replay-base`: detect takes the base from the default branch.
@@ -54,7 +54,7 @@ The real workflow on the plugin repo, with its own secrets, Codex login and Code
 4. Once the compat job's "Anything to do?" step has finished, set the default branch back. The base is in `FACTORY_ARGS` by then and the factory passes it explicitly; the nightly schedule then stays on the real default branch.
 5. After the run: remove the environment rule, close the PR (it targets `replay-base`), delete the `compat-cleanup/<build>` and `replay-base` branches, and remove the local worktree.
 
-The PR 1 replay took 47 min (3 attempts, 3 Codex reviews) of the maintainer's Claude and ChatGPT usage; run it at night when you can.
+A replay with 3 attempts and 3 Codex reviews took 47 min of Claude and ChatGPT usage; run it at night when you can.
 
 ## Rerun a build, keeping its PR
 
@@ -104,7 +104,7 @@ A draft labelled `compat-factory-paused` holds work an AI's usage limit stopped 
    gh workflow run compat-factory.yml -R <owner>/<repo> -f also_fix="deprecated override-only"
    ```
 
-Live: terminalinker (since 2026-11-20; Codex reviewer on CI's own login, secrets in the `compat-factory` environment, since 2026-11-25) and ga_helper (since 2026-11-26, set up that way from the start). The schedule is 22:17 UTC daily (night for the maintainer, so runs don't use the maintainer's Claude limits during the day), but GitHub has started it up to 8 hours late; scheduled runs use only the default branch's copy.
+The template's schedule is 22:17 UTC daily; pick a time that is night where you are, so runs don't use the coder's subscription limits during your day. GitHub has started scheduled runs up to 8 hours late, and they use only the default branch's copy of the workflow.
 
 ### Log Codex in for CI
 

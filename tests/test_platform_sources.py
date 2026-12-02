@@ -217,6 +217,9 @@ def test_no_download_for_a_guard_only_review(monkeypatch):
     monkeypatch.setenv("FACTORY_REVIEWER", "none")
     monkeypatch.setattr(nodes, "platform_sources", lambda s: pytest.fail("must not fetch sources"))
     monkeypatch.setattr(nodes, "sh", lambda cmd, cwd=None: (0, ""))
+    # No real git: the worktree isn't a checkout with origin/<base> (an export copy has none).
+    monkeypatch.setattr(nodes, "sh_stdout", lambda *a, **kw: "")
+    monkeypatch.setattr(nodes, "head_sha", lambda wt: "h")
     assert nodes.review({"worktree": "."})["review"]["verdict"] == "approve"
 
 

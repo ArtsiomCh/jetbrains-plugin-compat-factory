@@ -56,7 +56,7 @@ class SetupError(RuntimeError):
 GRADLE_RAN = re.compile(r"^(> Task |FAILURE: |BUILD (FAILED|SUCCESSFUL))", re.M)
 # Failures of the machine, not the plugin, even though Gradle ran: the agent can't fix them.
 MACHINE_FAILURE = re.compile(r"No space left on device")
-# IPGP 2.x verifyPlugin when pluginVerification ides resolve nothing (ga_helper, 2026-11-26): build
+# IPGP 2.x verifyPlugin when pluginVerification ides resolve nothing (2026-11-26): build
 # setup the maintainer owns, so it mustn't reach the fixer as a 'build' problem.
 NO_VERIFIER_IDE = re.compile(r"No IDE resolved for verification with the IntelliJ Plugin Verifier")
 
@@ -75,7 +75,7 @@ TRANSCRIPTS_ENV = "FACTORY_TRANSCRIPTS"
 # Gradle reads ORG_GRADLE_PROJECT_<name> as project property <name>, also in the agent's own Gradle
 # runs and a custom --verify-cmd. A plugin's pluginVerification block can verify exactly this IDE: a
 # newest-release lookup in Gradle resolves the version's first build (2026.3 -> 263.7307.200), which
-# target_verified rejects for a bugfix target (ga_helper, 2026-11-26).
+# target_verified rejects for a bugfix target (2026-11-26).
 TARGET_IDE_ENV = "ORG_GRADLE_PROJECT_compatFactoryTargetIde"
 
 
@@ -376,7 +376,7 @@ def _gh_pr_list(args: list[str], cwd: str | Path | None, repo: str | None) -> li
 
 
 # A maintainer's way to rerun a build, keeping its PR as a reference: GitHub can't delete a PR, and
-# renaming its branch closes it but may leave its old head name. ga_helper PR 1, 2026-11-27.
+# renaming its branch closes it but may leave its old head name (2026-11-27).
 IGNORE_LABEL = "compat-factory-ignore"
 
 

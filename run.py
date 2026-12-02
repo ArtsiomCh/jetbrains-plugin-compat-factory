@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Run the factory locally with a SQLite checkpointer, so a paused run can be resumed later.
 
-  python run.py start  --repo ../terminalinker --base master   # detect latest IDE, run, ask at the gate
-  python run.py start  --repo ../terminalinker --base master --target-build 253.28294.334 --target-version 2025.3
+  python run.py start  --repo ../my-plugin --base main   # detect latest IDE, run, ask at the gate
+  python run.py start  --repo ../my-plugin --base main --target-build 253.28294.334 --target-version 2025.3
   python run.py start  --repo . --auto-gate   # CI: no prompt; merging the PR is the gate
-  python run.py start  --repo ../terminalinker --base master --no-wait   # pause at the gate and exit
-  python run.py start  --repo ../terminalinker --base master --also-fix deprecated   # manual cleanup run
+  python run.py start  --repo ../my-plugin --base main --no-wait   # pause at the gate and exit
+  python run.py start  --repo ../my-plugin --base main --also-fix deprecated   # manual cleanup run
   python run.py resume --thread <id> --action approve|revise|reject|retry_review [--note "..."]
   python run.py start  --repo . --auto-gate --paused due   # CI: continue a paused draft when nothing is new
-  python run.py detect --repo . --base master   # CI: is there a build to check? Prints work=true|false
+  python run.py detect --repo . --base main   # CI: is there a build to check? Prints work=true|false
 
 Exit codes: 0 done (including a PR, a draft escalation, a pause or a hand-over), 1 goal_not_met (--also-fix removed
 nothing), agent_unavailable or out_of_time (the coder's usage limit or the CI job's time ran out
@@ -154,7 +154,7 @@ def target_input(args) -> dict:
 
 
 def main() -> int:
-    # A pipe (CI) makes stdout block-buffered: the ga_helper nightly (2026-11-27) printed its whole
+    # A pipe (CI) makes stdout block-buffered: a nightly run (2026-11-27) printed its whole
     # hour of progress in the last second.
     sys.stdout.reconfigure(line_buffering=True)
     ap = argparse.ArgumentParser()

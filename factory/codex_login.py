@@ -209,7 +209,7 @@ def save(home: Path, repo: str, attempts: int = 3) -> None:
 def _upload(data: bytes, repo: str, attempts: int) -> tuple[int, str]:
     check(data)  # never overwrite the secret with a logged-out or broken file
     # One line: GitHub masks a multi-line secret line by line, so codex's indented file turned every
-    # "{" and "}" in the job's log into *** (TerminaLinker, 2026-11-25).
+    # "{" and "}" in the job's log into *** (2026-11-25).
     return _set_secret(SECRET, repo, json.dumps(json.loads(data), separators=(",", ":")), attempts)
 
 

@@ -1,6 +1,6 @@
 """IntelliJ Platform sources for both agents, so a fix follows what the platform intends (why an API
 is deprecated, what its replacement expects of the caller) and not just what Plugin Verifier flags.
-Without them, on TerminaLinker PR 1 (2026-11-22) the coder swapped a deprecated read action for the
+Without them, on a real cleanup (2026-11-22) the coder swapped a deprecated read action for the
 same blocking read under another name and the reviewer approved it.
 
 Downloaded only when an agent is about to run, then reused from FACTORY_PLATFORM_SOURCES. Optional:
