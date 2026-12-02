@@ -24,6 +24,8 @@ If you changed files, write the commit message to .factory-commit-msg-0123456789
 
 Keep working notes in .factory-notes-0123456789ab.md in the repository root as you go, for the next attempt if this one isn't accepted: platform facts you checked (file:line, on which build), the callers you traced with their thread and lock, and approaches you tried and why they failed. At most 150 lines; facts, not a diary. It is never committed.
 
+When you finish, if a specific question about this change remains open that you could not settle from the code and whose answer could make the change wrong (an interaction you couldn't trace, such as a caller through a lambda or whether a platform call asserts its thread or lock, or two observations that contradict each other), make the first line of .factory-notes-0123456789ab.md `deep-review: ` followed by that question, naming the code involved (file:line). A stronger reviewer then checks it. Not for a change that is merely large or touches many files; leave the line out when nothing is open.
+
 Notes from an earlier attempt (its claims, not checked by the factory; where the code changed since, check a fact again before relying on it):
 From attempt 1:
 - Foo.kt:12 runs on the EDT (Foo.kt:30 caller)

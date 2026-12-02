@@ -55,6 +55,7 @@ class FactoryState(TypedDict):
     earlier_concerns: NotRequired[list[str]]  # concerns of the reviews before the latest, since a full one
     concern_counts: NotRequired[list[int]]  # concerns per model review that requested changes (routes.stalled)
     coder_notes: NotRequired[str]      # the latest attempt's working notes, for the next one (nodes.fix)
+    deep_review_question: NotRequired[str]  # the latest attempt's open question for a deeper review (nodes.review)
     attempts: NotRequired[int]
     review: NotRequired[dict]          # the latest review that ran
     review_unavailable: NotRequired[str]  # why the latest review didn't run ("" once one does)

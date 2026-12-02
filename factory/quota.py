@@ -1,7 +1,8 @@
 """Subscription quota readings for the coder's claude and the reviewer's codex, and the model switch
-they drive: at FACTORY_QUOTA_THRESHOLD percent of any window, or for the reviewer with the weekly window
-spent faster than evenly (ahead_of_pace), a call uses its *_FALLBACK spec; at the limit it isn't made
-at all (the caller treats the AI as unavailable). A reading that fails is unknown and changes nothing. Neither probe spends a coding turn's worth of quota."""
+they drive: the coder uses FACTORY_AGENT_FALLBACK at FACTORY_QUOTA_THRESHOLD percent of any window; the
+reviewer picks a tier (reviewer_tier). At the limit no call is made at all (the caller treats the AI as
+unavailable). A reading that fails is unknown and changes nothing. Neither probe spends a coding turn's
+worth of quota."""
 from __future__ import annotations
 
 import json
@@ -16,8 +17,8 @@ from dataclasses import dataclass
 
 from .repo_ops import run, untrusted_env
 
-# A CI run (2026-11-29): one Astra review took ~25 points of Codex's 5-hour window
-# (49 -> 75 -> 100) and one Opus attempt ~20 of Claude's (56 -> 75), so at 90 the switch came too late.
+# The coder's switch (the reviewer has reviewer_tier). A CI run (2026-11-29): one Opus attempt took ~20
+# points of Claude's 5-hour window (56 -> 75), so at 90 the switch came too late.
 DEFAULT_THRESHOLD = 75
 PROBE_TIMEOUT = 120
 
@@ -37,6 +38,7 @@ class Quota:
     text: str = "unknown"      # for the run log, e.g. "5h 92%, 7d 40%"
     resets_at: float | None = None  # epoch seconds when every window at its limit has reset
     long: tuple[tuple[str, _Window], ...] = ()  # the windows of a day or more, for the pace rule
+    windows: tuple[tuple[str, _Window], ...] = ()  # all of them, for reviewer_tier
 
 
 def _env_float(name: str, default: float) -> float:
@@ -93,7 +95,8 @@ def _quota(windows: dict[str, _Window], limited: bool) -> Quota:
     if limited:
         text += f", at the limit until {utc(resets)}"
     long = tuple((name, w) for name, w in windows.items() if (w.minutes or 0) >= PACE_MIN_MINUTES)
-    return Quota(max((w.used for w in windows.values()), default=None), limited, text, resets, long)
+    return Quota(max((w.used for w in windows.values()), default=None), limited, text, resets, long,
+                 tuple(windows.items()))
 
 
 _CLAUDE_WINDOWS = {"five_hour": ("5h", 300), "seven_day": ("7d", 7 * 24 * 60)}
@@ -142,7 +145,10 @@ _CODEX_WINDOWS = {"primary": "5h", "secondary": "7d"}
 def parse_codex_limits(result: dict) -> Quota:
     """app-server's account/rateLimits/read result (codex-cli 0.166): rateLimits.primary/secondary
     .usedPercent (0..100); rateLimitReachedType or ordinaryUsageAllowed false at the limit."""
-    limits = result.get("rateLimits") if isinstance(result, dict) else None
+    # The Codex bucket when the server lists several: the general one may allow what Codex's doesn't.
+    by_id = result.get("rateLimitsByLimitId") if isinstance(result, dict) else None
+    limits = ((by_id.get("codex") if isinstance(by_id, dict) else None)
+              or (result.get("rateLimits") if isinstance(result, dict) else None))
     if not isinstance(limits, dict):
         return Quota()
     windows = {}
@@ -251,15 +257,42 @@ def read(spec: str, role: str = "") -> Quota:
         return Quota()
 
 
-def choose(spec: str, fallback: str | None, reading: Quota, paced: bool = False,
-           now: float | None = None) -> tuple[str, str]:
-    """The spec to call and a note for the log. The fallback only below the limit: at the limit
-    the caller makes no call. paced: also fall back when ahead_of_pace; the reviewer only, since a
-    weaker coder can take more attempts and spend what the switch saved."""
+def choose(spec: str, fallback: str | None, reading: Quota) -> tuple[str, str]:
+    """The coder's spec to call and a note for the log. The fallback only below the limit: at the limit
+    the caller makes no call. No pace rule: a weaker coder can take more attempts and spend what the
+    switch saved."""
     if not fallback or fallback == spec or reading.used is None or reading.limited:
         return spec, spec
     if reading.used >= threshold():
         return fallback, f"{fallback} instead of {spec} (at {threshold():.0f}% of a window)"
-    if paced and (pace := ahead_of_pace(reading, now)):
-        return fallback, f"{fallback} instead of {spec} ({pace}, ahead of pace)"
     return spec, spec
+
+
+# The reviewer's tiers use the thresholds of the maintainer's interactive Codex use, since CI's login
+# draws on the same account's limits: the deep model only while both windows have room and the weekly one
+# isn't spent ahead of the week, the fallback near a limit, the main model otherwise.
+DEEP_SHORT_CAP = 85
+DEEP_LONG_CAP = 90
+FALLBACK_AT = 95
+
+
+def reviewer_tier(reading: Quota, now: float | None = None) -> tuple[str, str]:
+    """("deep" | "main" | "fallback", why). The caller makes no call at all when reading.limited."""
+    if reading.used is None:
+        return "main", "limits unknown"
+    for name, w in reading.windows:
+        if w.used >= FALLBACK_AT:
+            return "fallback", f"{name} at {w.used:.0f}%"
+    short = next((w for _, w in reading.windows if w.minutes and w.minutes < PACE_MIN_MINUTES), None)
+    if short and short.used >= DEEP_SHORT_CAP:
+        return "main", f"5h at {short.used:.0f}% (deep only below {DEEP_SHORT_CAP}%)"
+    if not reading.long:
+        return "main", "weekly limit unknown"
+    name, weekly = reading.long[0]
+    if weekly.used >= DEEP_LONG_CAP:
+        return "main", f"{name} at {weekly.used:.0f}% (deep only below {DEEP_LONG_CAP}%)"
+    if not weekly.resets_at or not weekly.minutes:
+        return "main", f"{name} reset time unknown"
+    if pace := ahead_of_pace(reading, now):
+        return "main", f"{pace}, ahead of pace"
+    return "deep", f"deep allowed: {reading.text}"

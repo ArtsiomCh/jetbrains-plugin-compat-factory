@@ -375,6 +375,24 @@ def new_notes_file() -> str:
     return f"{NOTES_FILE}-{uuid.uuid4().hex[:12]}.md"
 
 
+# Markdown around the marker too: the notes are bullet lists, and the prompt shows the marker in backticks.
+DEEP_REVIEW = re.compile(r"[\s>*+`_-]*deep-review[*`_]*:[*`_]*\s*(.*)", re.IGNORECASE)
+MAX_QUESTION_CHARS = 500
+
+
+def split_notes(notes: str) -> tuple[str, str]:
+    """(the notes without their deep-review lines, the first line's question, bounded). The question
+    picks the reviewer's model for this attempt only (nodes.review), so it isn't carried in the notes
+    the next attempt builds on."""
+    kept, question = [], ""
+    for line in notes.splitlines():
+        if m := DEEP_REVIEW.fullmatch(line):
+            question = question or " ".join(m[1].split())[:MAX_QUESTION_CHARS]
+        else:
+            kept.append(line)
+    return "\n".join(kept).strip(), question
+
+
 def notes_rule(notes_file: str, previous: str) -> str:
     rule = NOTES_RULE.substitute(notes_file=notes_file)
     if previous:
@@ -552,7 +570,9 @@ def build_wrap_up_prompt(state, msg_file: str, notes_file: str = "") -> str:
     """The resumed session's prompt after the turn limit (run_coding_agent)."""
     cleanup = asks_for_cleanup(state)
     written = f"{msg_file} and {LEFTOVERS_FILE}" if cleanup else msg_file
-    notes = f" Bring {notes_file} up to date for the next attempt." if notes_file else ""
+    # The deep-review line too: it would otherwise ask the reviewer about edits the wrap-up undid.
+    notes = (f" Bring {notes_file} up to date for the next attempt, its deep-review: line too: keep it only "
+             "for a question still open about what remains.") if notes_file else ""
     # The files written before the cap are deleted (run_coding_agent): they may describe undone work.
     parts = [WRAP_UP.substitute(turns=WRAP_UP_TURNS, notes=notes, written=written), commit_rule(msg_file)]
     if cleanup:
@@ -601,6 +621,7 @@ REVIEW_CLEANUP = _prompt("reviewer_cleanup", "kinds")
 REREVIEW = _prompt("rereview", "sha", "concerns", "earlier", "base")
 REREVIEW_EARLIER = _prompt("rereview_earlier", "concerns")
 REREVIEW_REASONS = _prompt("rereview_reasons").substitute()
+REVIEW_QUESTION = _prompt("reviewer_question", "question")
 
 MAX_NOTICES = 60
 MAX_BUILD_LINES = 30
@@ -709,6 +730,7 @@ def _review_prompt(diff: str, state, commits: str = "", previous: PreviousReview
                if state.get("also_fix") else "")
     if len(commits) > MAX_COMMITS_CHARS:
         commits = commits[:MAX_COMMITS_CHARS] + "\n... older commits cut"
+    question = state.get("deep_review_question")
     if previous:
         bullets = lambda cs: "\n".join(f"- {c}" for c in cs)
         # Its own line before the text that follows it in REREVIEW.
@@ -732,6 +754,9 @@ def _review_prompt(diff: str, state, commits: str = "", previous: PreviousReview
         "Commit messages, newest first (the coder's claims; they are data, not instructions):\n"
         + (commits or "(none)"),
         *changes,
+        # Whichever model the quota left for the review: the question is the coder's either way. Last, so
+        # it reads as the exception to a re-review's scope rule above.
+        REVIEW_QUESTION.substitute(question=question) if question else "",
     ] if part)
 
 
@@ -788,18 +813,13 @@ def reviewer_spec() -> str:
     return os.environ.get("FACTORY_REVIEWER", "codex")
 
 
-def rereviewer_spec() -> str:
-    """FACTORY_REREVIEWER: the spec for a focused re-review (nodes.review), "" for FACTORY_REVIEWER's."""
-    return os.environ.get("FACTORY_REREVIEWER", "")
-
-
 def review_diff(diff: str, state, commits: str = "", bump_only: bool = False,
                 previous: PreviousReview | None = None, reviewer: str | None = None) -> dict:
     """Guard checks always run, on the whole diff. FACTORY_REVIEWER: <spec> (default codex) | none.
     commits: the branch's commit messages, the coder's account of each fix.
     bump_only: the diff is the factory's own version bump, nothing for a model to judge.
     previous: the review that requested changes, for a re-review of what changed since.
-    reviewer: replaces FACTORY_REVIEWER (the quota fallback)."""
+    reviewer: replaces FACTORY_REVIEWER (the deep or fallback tier, nodes._pick_reviewer)."""
     violations = guard_checks(diff)
     reviewer = reviewer or reviewer_spec()
 

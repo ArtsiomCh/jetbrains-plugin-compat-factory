@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -153,24 +154,26 @@ def test_a_re_review_falls_back_to_a_full_one(branch_worktree, monkeypatch):
     assert seen[-1] is None and len(seen) == 3
 
 
-def test_a_cheaper_re_reviewers_approval_is_confirmed(branch_worktree, monkeypatch):
+def _codex_limits(weekly: float, week_elapsed: float, short: float = 10) -> quota.Quota:
+    now, week = time.time(), 7 * 24 * 60
+    windows = (("5h", quota._Window(short, now + 3600, False, 300)),
+               ("7d", quota._Window(weekly, now + (1 - week_elapsed / 100) * week * 60, False, week)))
+    return quota.Quota(max(weekly, short), False, f"5h {short}%, 7d {weekly}%", long=windows[1:], windows=windows)
+
+
+def test_the_coders_open_question_picks_the_deep_reviewer_for_one_review(branch_worktree, monkeypatch):
     state, wt = branch_worktree
-    monkeypatch.setenv("FACTORY_REVIEWER", "codex:astra")
-    monkeypatch.setenv("FACTORY_REREVIEWER", "codex:sol")
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex:sol")
+    monkeypatch.setenv("FACTORY_REVIEWER_DEEP", "codex:astra")
+    monkeypatch.setenv("FACTORY_REVIEWER_FALLBACK", "codex:luna")
     monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
-    calls, verdicts = [], iter([
-        ("request_changes", ["A.kt:1 wrong"]),  # the first, full review: astra
-        ("approve", []), ("request_changes", ["A.kt:1 still"]),  # sol approves, astra doesn't
-        ("approve", []), ("approve", []),  # both approve
-        ("approve", []), RuntimeError("codex reviewer failed (1):\nboom"), RuntimeError("again"),
-    ])
+    limits = {"now": _codex_limits(20, 50)}
+    monkeypatch.setattr(quota, "codex_quota", lambda: limits["now"])
+    calls = []
 
     def review_diff(diff, st, commits, previous=None, reviewer=None, **k):
         calls.append((reviewer, previous is not None))
-        v = next(verdicts)
-        if isinstance(v, Exception):
-            raise v
-        return {"verdict": v[0], "concerns": v[1], "summary": "", "model_reviewed": True}
+        return {"verdict": "request_changes", "concerns": ["A.kt:1 wrong"], "summary": "", "model_reviewed": True}
 
     monkeypatch.setattr(nodes, "review_diff", review_diff)
 
@@ -179,26 +182,81 @@ def test_a_cheaper_re_reviewers_approval_is_confirmed(branch_worktree, monkeypat
         git(wt, "commit", "-qam", text)
 
     state = {**state, "attempts": 1, **nodes.review({**state, "attempts": 1})}
-    assert calls == [("codex:astra", False)] and state["concern_counts"] == [1]
+    assert calls == [("codex:sol", False)]  # no question: the main model
+    assert any("reviewer codex:sol (no open question from the coder)" in h for h in state["history"])
     commit("val a = 2\n")
+    state = {**state, "deep_review_question": "Does Foo.kt:3 run under the read lock its caller takes?"}
     state = {**state, **nodes.review(state)}
-    assert calls[1:] == [("codex:sol", True), ("codex:astra", True)]
-    assert state["review"]["reviewer"] == "codex:astra" and state["review"]["verdict"] == "request_changes"
-    assert state["concern_counts"] == [1, 1]
-    assert any("by codex:sol: approve" in h for h in state["history"])
+    # One review, on the deep model, still focused on what changed: the stall series goes on.
+    assert calls[1:] == [("codex:astra", True)] and state["concern_counts"] == [1, 1]
+    assert any("reviewer codex:astra (the coder's open question)" in h for h in state["history"])
     commit("val a = 3\n")
+    limits["now"] = _codex_limits(70, 50)  # the week spent ahead of its pace
     state = {**state, **nodes.review(state)}
-    assert state["review"]["verdict"] == "approve" and state["concern_counts"] == []
-    # After a rejection the main model didn't make, it confirms on the whole branch; failing twice,
-    # the cheaper approval stands, logged.
-    state["review"] = {"verdict": "request_changes", "concerns": ["x"], "model_reviewed": True,
-                       "reviewer": "codex:sol"}
+    assert calls[2:] == [("codex:sol", True)]
+    assert any("the coder's open question, but 7d 70% used at 50% of its window, ahead of pace" in h
+               for h in state["history"])
     commit("val a = 4\n")
-    monkeypatch.setattr(nodes, "REVIEW_RETRY_WAIT", 0)
-    update = nodes.review(state)
-    assert calls[-3:] == [("codex:sol", True), ("codex:astra", False), ("codex:astra", False)]
-    assert update["review"]["reviewer"] == "codex:sol" and update["review"]["verdict"] == "approve"
-    assert any("stands unconfirmed by codex:astra: it failed: again" in h for h in update["history"])
+    limits["now"] = _codex_limits(96, 99)
+    nodes.review(state)
+    assert calls[3:] == [("codex:luna", True)]
+
+
+@pytest.mark.parametrize("line", [
+    "deep-review: Is X on the EDT?", "`deep-review:` Is X on the EDT?", "- deep-review: Is X on the EDT?",
+    "**deep-review:** Is X on the EDT?", "  > Deep-Review:   Is X   on the EDT?",
+])
+def test_split_notes_finds_the_question_however_it_is_marked_up(line):
+    assert agents.split_notes(f"- a fact\n{line}\n- another") == ("- a fact\n- another", "Is X on the EDT?")
+
+
+def test_split_notes_drops_an_empty_marker_and_ignores_the_word_elsewhere():
+    assert agents.split_notes("deep-review:\n- why a deep-review: line is missing") == (
+        "- why a deep-review: line is missing", "")
+
+
+@pytest.mark.parametrize("env, limits, expected, why", [
+    ({}, (20, 50), "codex:sol", "no FACTORY_REVIEWER_DEEP"),                          # an older workflow copy
+    ({"FACTORY_REVIEWER_DEEP": "codex:astra"}, (96, 99), "codex:luna", "7d at 96%"),  # near a limit
+    ({"FACTORY_REVIEWER_DEEP": "codex:astra", "FACTORY_REVIEWER_FALLBACK": ""}, (96, 99), "codex:sol", "7d at 96%"),
+])
+def test_pick_reviewer_with_a_question_but_no_deep_tier(monkeypatch, env, limits, expected, why):
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex:sol")
+    monkeypatch.setenv("FACTORY_REVIEWER_FALLBACK", "codex:luna")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(quota, "codex_quota", lambda: _codex_limits(*limits))
+    notes = []
+    spec, _ = nodes._pick_reviewer({"deep_review_question": "Is X on the EDT?"}, notes)
+    assert spec == expected and notes[0].endswith(f"reviewer {expected} ({why})")
+
+
+def test_a_new_question_on_an_unchanged_branch_gets_a_review(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
+    monkeypatch.setattr(quota, "codex_quota", lambda: quota.Quota())
+    calls = []
+    monkeypatch.setattr(nodes, "review_diff", lambda *a, **k: calls.append(1) or
+                        {"verdict": "request_changes", "concerns": ["c"], "summary": "", "model_reviewed": True})
+    state = {**state, "attempts": 1, **nodes.review({**state, "attempts": 1})}
+    nodes.review(state)
+    assert len(calls) == 1  # nothing new: the verdict stands
+    nodes.review({**state, "deep_review_question": "Is X on the EDT?"})
+    assert len(calls) == 2
+
+
+def test_an_attempts_question_replaces_the_last_one_and_leaves_the_notes(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    notes = "- Foo.kt:3 runs on a pooled thread\ndeep-review: Is   Foo.kt:9's lambda called on the EDT?\n"
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent("Fix A\n\nWhy.", notes=notes))
+    update = nodes.fix({**state, "deep_review_question": "an earlier one"})
+    assert update["deep_review_question"] == "Is Foo.kt:9's lambda called on the EDT?"
+    assert "deep-review" not in update["coder_notes"] and "pooled thread" in update["coder_notes"]
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent("Fix A\n\nWhy.", notes="- nothing open\n"))
+    assert nodes.fix({**state, **update})["deep_review_question"] == ""
+    # A discarded attempt's question was about edits that are gone.
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent(None, stopped="turn limit", notes=notes))
+    assert nodes.fix({**state, **update})["deep_review_question"] == ""
 
 
 def _agent(write=None, stopped="", session="", commit=False, wrapped=False, notes=None, prompts=None):
@@ -376,8 +434,8 @@ def test_a_failed_review_escalates_with_the_commits(branch_worktree, monkeypatch
 def test_reviewer_quota_picks_the_model_or_skips_the_call(branch_worktree, monkeypatch):
     state, wt = branch_worktree
     state = _reviewed_once(state, wt)
-    monkeypatch.setenv("FACTORY_REVIEWER", "codex:gpt-6.2-astra:high")
-    monkeypatch.setenv("FACTORY_REVIEWER_FALLBACK", "codex:gpt-6.2-sol:high")
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex:gpt-6.2-sol:high")
+    monkeypatch.setenv("FACTORY_REVIEWER_FALLBACK", "codex:gpt-6-luna:high")
     monkeypatch.setattr(nodes, "platform_sources", lambda s: pytest.fail("no sources for a review that won't run"))
     monkeypatch.setattr(quota, "codex_quota", lambda: quota.Quota(100, True, "5h 100%, at the limit"))
     monkeypatch.setattr(nodes, "review_diff", lambda *a, **k: pytest.fail("no call at the limit"))
@@ -385,14 +443,14 @@ def test_reviewer_quota_picks_the_model_or_skips_the_call(branch_worktree, monke
     assert update["review_unavailable"] == "codex is at its usage limit: 5h 100%, at the limit"
 
     monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
-    monkeypatch.setattr(quota, "codex_quota", lambda: quota.Quota(93, False, "5h 93%, 7d 40%"))
+    monkeypatch.setattr(quota, "codex_quota", lambda: _codex_limits(40, 50, short=96))
     seen = {}
     monkeypatch.setattr(nodes, "review_diff", lambda *a, reviewer=None, **k: seen.update(reviewer=reviewer) or
                         {"verdict": "approve", "concerns": [], "summary": ""})
     update = nodes.review(state)
-    assert seen["reviewer"] == "codex:gpt-6.2-sol:high"
-    assert ("Codex quota before the review: 5h 93%, 7d 40%; reviewer codex:gpt-6.2-sol:high instead of "
-            "codex:gpt-6.2-astra:high (at 75% of a window)") in update["history"]
+    assert seen["reviewer"] == "codex:gpt-6-luna:high"
+    assert ("Codex quota before the review: 5h 96%, 7d 40%; reviewer codex:gpt-6-luna:high (5h at 96%)"
+            in update["history"])
 
 
 @pytest.mark.parametrize("earlier_work", [False, True])

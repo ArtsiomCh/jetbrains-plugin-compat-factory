@@ -185,9 +185,15 @@ History: [commit messages][h-1122-messages], [unfinished attempts][h-1127-scope]
   In a cleanup run it rechecks every leftover reason, since the coder may have changed any. A full review instead: the first one, after an approval, after a guard-only
   rejection, when the reviewed commit left the branch or a merge came in, or when the diffs would exceed
   60,000 characters.
-- **Cheaper re-reviewer:** a focused re-review may run on `FACTORY_REREVIEWER`; its approval is confirmed by
-  `FACTORY_REVIEWER`, so every approval comes from the main model unless that can't run (its quota, the
-  job's time, two failures; logged).
+- **One review per round, its model picked first:** `FACTORY_REVIEWER` (Sol at high effort on CI) unless the
+  latest attempt's coder left an open question. That is a `deep-review:` line in its notes naming a specific
+  interaction it couldn't settle from the code and that could make the change wrong; size alone doesn't
+  qualify. The coder knows what it couldn't settle, so it picks the depth before the one review, as a caller
+  picks a model before asking; a second review confirming the first would duplicate it. With a question, `FACTORY_REVIEWER_DEEP` (Astra at medium effort) reviews when the
+  limits allow it (see quota back pressure below). The question goes to whichever model reviews, as the
+  coder's unchecked claim, last in the prompt, so a focused re-review may read outside the changed files to
+  settle it. An attempt that writes no question, or whose edits are discarded, clears the last one; it isn't
+  kept in a paused PR. Full or focused depends on the branch, as above, never on the model.
 - **Diff cap:** a full review sees the first 60,000 characters of the diff (`MAX_DIFF_CHARS`); a larger PR
   has no full-diff model review before the maintainer's.
 
@@ -195,7 +201,7 @@ Not done: Codex's automatic GitHub PR review as the second vendor (it lacked the
 evidence and missed a real problem; removed).
 
 History: [platform intent][h-1122-intent], [no Codex PR review][h-1126], [re-review][h-1127-rereview],
-[bump-only][h-1127-usage], [cheaper re-reviewer][h-1130].
+[bump-only][h-1127-usage], [cheaper re-reviewer][h-1130], [reviewer tiers][h-1202-tiers].
 
 ## Bounded loops
 
@@ -227,13 +233,17 @@ History: [normal PRs][h-1120-prs].
   factory's bump ends `agent_unavailable` with no PR or tag, since a bump-only draft would stop scheduled runs
   from retrying the build.
 - **Quota back pressure:** before each coder attempt and model review the factory reads that CLI's quota
-  ([quota.py](../factory/quota.py)). At `FACTORY_QUOTA_THRESHOLD` percent (default 75) of either window the
-  call uses `FACTORY_AGENT_FALLBACK` / `FACTORY_REVIEWER_FALLBACK`; the reviewer also falls back once a window
-  of a day or more runs `FACTORY_QUOTA_PACE_SLACK` points (default 10) ahead of an even spend. At the limit
-  the call isn't made. A failed reading changes nothing. Not done for the coder's pace: a weaker coder can
-  take more attempts and spend what the switch saved.
+  ([quota.py](../factory/quota.py)). At the limit the call isn't made. A failed reading changes nothing.
+  - **Coder:** `FACTORY_AGENT_FALLBACK` at `FACTORY_QUOTA_THRESHOLD` percent (default 75) of either window.
+    No pace rule: a weaker coder can take more attempts and spend what the switch saved.
+  - **Reviewer** (`reviewer_tier`), the same thresholds as the maintainer's interactive Codex use, since CI's
+    Codex login draws on the same account. `FACTORY_REVIEWER_FALLBACK` (Luna) at 95% of either window. The
+    deep model only while the 5-hour window is under 85%, the weekly one under 90% and no more than
+    `FACTORY_QUOTA_PACE_SLACK` points (default 10) ahead of the week's even spend. An unknown weekly window
+    or reset time allows no deep review; a missing 5-hour window leaves the weekly one to decide. The main
+    model otherwise.
 
-History: [unavailable AI][h-1129-unavailable], [pace][h-1130].
+History: [unavailable AI][h-1129-unavailable], [pace][h-1130], [reviewer tiers][h-1202-tiers].
 
 ## Pause and resume (CI)
 
@@ -433,6 +443,7 @@ redacted ([operations](operations.md#see-what-the-coder-and-the-reviewer-did-on-
 
 History: [usage][h-1127-usage], [transcripts][h-1128].
 
+[h-1202-tiers]: history.md#2026-12-02-the-coder-picks-the-reviews-depth-sol-by-default-astra-for-an-open-question-luna-near-a-limit
 [h-1202-hub]: history.md#2026-12-02-the-hub-workflow-runs-each-plugin-as-prepare-compute-and-publish-jobs-off-until-enabled
 [h-1202-checked]: history.md#2026-12-02-a-prepared-runs-write-is-published-only-as-prepare-recorded-it-allows
 [h-1202-prep]: history.md#2026-12-02-a-run-can-be-split-after-its-worktree-is-prepared-and-continued-without-github

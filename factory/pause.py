@@ -198,9 +198,16 @@ def restore(p: Paused) -> dict:
     if p.review and p.reviewed_sha:
         update.update(review=p.review, reviewed_sha=p.reviewed_sha)
         if p.review_current:
-            # As nodes.review keys it: an unchanged head and reasons keep the verdict (request_changes -> fix).
-            update["reviewed"] = p.reviewed_sha + json.dumps(reasons, sort_keys=True)
+            # An unchanged head and reasons keep the verdict (request_changes -> fix); no question is
+            # carried through a pause.
+            update["reviewed"] = review_key(p.reviewed_sha, reasons)
     return update
+
+
+def review_key(head: str, reasons: dict, question: str = "") -> str:
+    """What nodes.review compares to skip a review of unchanged inputs: the head, the coder's reasons for
+    usages it left and its open question. A string: tuples come back from a checkpoint as lists."""
+    return head + json.dumps(reasons, sort_keys=True) + question
 
 
 def from_state(state: dict, *, role: str, cli: str, reason: str, resets_at: float | None, paused_at: float,
@@ -208,7 +215,8 @@ def from_state(state: dict, *, role: str, cli: str, reason: str, resets_at: floa
     """The block for the run's current progress."""
     reasons = state.get("leftover_reasons") or {}
     review, sha = state.get("review") or None, state.get("reviewed_sha", "")
-    current = bool(review and sha and state.get("reviewed") == sha + json.dumps(reasons, sort_keys=True))
+    current = bool(review and sha and state.get("reviewed") == review_key(sha, reasons,
+                                                                          state.get("deep_review_question") or ""))
     kinds = set(state.get("also_fix") or [])
     seen, answered = set(), []
     for q in state.get("start_problems") or []:  # what the reviewer is shown (agents._notices)

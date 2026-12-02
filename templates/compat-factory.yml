@@ -278,16 +278,15 @@ jobs:
           # strips it from the agents' and Gradle's environment (repo_ops.untrusted_env).
           GH_TOKEN: ${{ secrets.FACTORY_GH_TOKEN }}
           FACTORY_AGENT: claude:opus:high
-          # Another vendor than the coder.
-          FACTORY_REVIEWER: codex:gpt-6.2-astra:high
-          # A re-review of what changed since a rejection; an approval from it is confirmed by
-          # FACTORY_REVIEWER (factory/nodes.py, review).
-          FACTORY_REREVIEWER: codex:gpt-6.2-sol:high
+          # Another vendor than the coder, one review per round. FACTORY_REVIEWER_DEEP instead when the
+          # coder leaves an open question and the limits have room; FACTORY_REVIEWER_FALLBACK near a
+          # limit (factory/quota.py, reviewer_tier).
+          FACTORY_REVIEWER: codex:gpt-6.2-sol:high
+          FACTORY_REVIEWER_DEEP: codex:gpt-6.2-astra:medium
+          FACTORY_REVIEWER_FALLBACK: codex:gpt-6-luna:high
           # Used instead once a subscription window is at FACTORY_QUOTA_THRESHOLD percent (default
-          # 75), read before each attempt and review (factory/quota.py); the reviewer's also once the
-          # weekly window runs FACTORY_QUOTA_PACE_SLACK points (default 10) ahead of an even spend.
+          # 75), read before each attempt (factory/quota.py).
           FACTORY_AGENT_FALLBACK: claude:sonnet:high
-          FACTORY_REVIEWER_FALLBACK: codex:gpt-6.2-sol:high
           VERIFY_ONLY: ${{ inputs.verify_only && '--verify-only' || '' }}
           # The build detect found: a release shipped during the setup mustn't replace it unchecked.
           DETECTED_BUILD: ${{ steps.detect.outputs.target_build }}

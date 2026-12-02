@@ -48,6 +48,7 @@ def _cleanup(tmp_path):
 PREVIOUS = agents.PreviousReview(concerns=["Foo.kt:12 drops the null check a caller relies on"],
                                  sha="e3d1338abcdef0123", since="diff --git a/src/Foo.kt\n+    if (x == null) return",
                                  touched=DIFF, files=" src/Foo.kt | 2 +-", earlier=["Bar.kt:3 lost the guard"])
+QUESTION = "Does the lambda at Foo.kt:30 run on the EDT, where Foo.kt:12 now takes a read action?"
 REASONS_ONLY = agents.PreviousReview(["A.kt:3 reruns the processor on a restart"], "0123456789abcdef", "", "",
                                      " src/A.kt | 4 ++--")
 
@@ -93,6 +94,9 @@ CASES = {
     "review_cleanup": lambda tmp, mp: agents._review_prompt(DIFF, _cleanup(tmp), COMMITS),
     "review_blocked_cleanup_cut": lambda tmp, mp: _cut_review(mp),
     "rereview_compat": lambda tmp, mp: agents._review_prompt(DIFF, _compat(), COMMITS, PREVIOUS),
+    "review_question": lambda tmp, mp: agents._review_prompt(DIFF, {**_compat(), "deep_review_question": QUESTION}, COMMITS),
+    "rereview_question": lambda tmp, mp: agents._review_prompt(
+        DIFF, {**_compat(), "deep_review_question": QUESTION}, COMMITS, PREVIOUS),
     "rereview_nothing_touched": lambda tmp, mp: agents._review_prompt(
         DIFF, _compat(), COMMITS, agents.PreviousReview(["Foo.kt:12 drops the null check"], "e3d1338abcdef0123",
                                                         "diff --git a/README.md\n+note", "", " README.md | 1 +")),

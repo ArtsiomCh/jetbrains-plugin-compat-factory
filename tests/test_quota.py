@@ -66,25 +66,57 @@ def test_choose_switches_at_the_threshold(monkeypatch, reading, fallback, thresh
 WEEK = 7 * 24 * 60
 
 
-def _weekly(used: float, elapsed_pct: float, now: float = 1_800_000_000) -> Quota:
+NOW = 1_800_000_000
+
+
+def _weekly(used: float, elapsed_pct: float, short: float | None = None, now: float = NOW) -> Quota:
     resets = now + (1 - elapsed_pct / 100) * WEEK * 60
-    return Quota(used, False, f"7d {used}%", long=(("7d", quota._Window(used, resets, False, WEEK)),))
+    weekly = ("7d", quota._Window(used, resets, False, WEEK))
+    windows = ((("5h", quota._Window(short, now + 3600, False, 300)),) if short is not None else ()) + (weekly,)
+    return Quota(max(w.used for _, w in windows), False, "test", long=(weekly,), windows=windows)
 
 
-@pytest.mark.parametrize("used, elapsed, slack, expected", [
-    (64, 53, None, "codex:sol"),    # 11 points ahead of an even spend
-    (63, 53, None, "codex:astra"),  # within the default 10
-    (40, 20, "25", "codex:astra"),
-    (20, 5, None, "codex:sol"),     # early in the week too
+@pytest.mark.parametrize("used, elapsed, short, slack, tier", [
+    (20, 15, 10, None, "deep"),
+    (26, 15, 10, None, "main"),       # 11 points ahead of an even spend
+    (25, 15, 10, None, "deep"),       # within the default 10
+    (40, 20, 10, "25", "deep"),
+    (20, 15, 85, None, "main"),       # the 5-hour window at its cap for the deep model
+    (20, 15, 84, None, "deep"),
+    (90, 95, 10, None, "main"),       # weekly at its cap, even behind the week's pace
+    (94, 99, 10, None, "main"),
+    (95, 99, 10, None, "fallback"),   # near a limit
+    (20, 15, 95, None, "fallback"),
+    (20, 15, None, None, "deep"),     # no 5-hour window reported: the weekly one decides
 ])
-def test_choose_switches_ahead_of_pace(monkeypatch, used, elapsed, slack, expected):
+def test_reviewer_tier_follows_the_consult_skills_limits(monkeypatch, used, elapsed, short, slack, tier):
     if slack:
         monkeypatch.setenv("FACTORY_QUOTA_PACE_SLACK", slack)
-    spec, note = quota.choose("codex:astra", "codex:sol", _weekly(used, elapsed), paced=True, now=1_800_000_000)
-    assert spec == expected
-    assert ("ahead of pace" in note) == (expected == "codex:sol")
-    # The coder isn't paced (quota.choose).
-    assert quota.choose("codex:astra", "codex:sol", _weekly(used, elapsed), now=1_800_000_000)[0] == "codex:astra"
+    assert quota.reviewer_tier(_weekly(used, elapsed, short), now=NOW)[0] == tier
+
+
+def test_reviewer_tier_falls_back_on_any_window_near_its_limit_even_of_unknown_length():
+    odd = Quota(96, False, "x", windows=(("x", quota._Window(96, None, False, None)),))
+    assert quota.reviewer_tier(odd, now=NOW) == ("fallback", "x at 96%")
+
+
+def test_codex_limits_prefer_the_codex_bucket():
+    window = lambda used: {"usedPercent": used, "windowDurationMins": 300, "resetsAt": NOW}
+    result = {"rateLimits": {"primary": window(10)}, "rateLimitsByLimitId": {"codex": {"primary": window(97)}}}
+    assert quota.parse_codex_limits(result).used == 97
+
+
+def test_reviewer_tier_without_a_readable_weekly_window_never_goes_deep():
+    assert quota.reviewer_tier(Quota()) == ("main", "limits unknown")
+    short_only = Quota(10, False, "5h 10%", windows=(("5h", quota._Window(10, NOW, False, 300)),))
+    assert quota.reviewer_tier(short_only, now=NOW) == ("main", "weekly limit unknown")
+    no_reset = Quota(10, False, "7d 10%", long=(("7d", w := quota._Window(10, None, False, WEEK)),),
+                     windows=(("7d", w),))
+    assert quota.reviewer_tier(no_reset, now=NOW) == ("main", "7d reset time unknown")
+
+
+def test_the_coder_isnt_paced():
+    assert quota.choose("claude:opus", "claude:sonnet", _weekly(60, 10, 10))[0] == "claude:opus"
 
 
 def test_pace_needs_a_reset_time_and_a_long_window():

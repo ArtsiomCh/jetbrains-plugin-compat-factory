@@ -61,8 +61,8 @@ goal usages (`goal_baseline`, `goal_prev`, `goal_count`). `fix` reads the coder'
 sources, builds the prompt (`agents.build_fix_prompt`) and runs the coder (`agents.run_coding_agent`). It
 then reads the message, notes and leftovers files the coder wrote, and commits one attempt or discards it.
 `review` runs the guards and, unless they fail, a model review (`agents.review_diff`): a full review or a
-focused re-review (`_previous_review`), possibly on a cheaper model whose approval the main reviewer
-confirms. The routes loop until the review approves, attempts run out, or the review loop stalls.
+focused re-review (`_previous_review`), once, on the model `_pick_reviewer` chose from the quota and the
+coder's `deep-review:` question. The routes loop until the review approves, attempts run out, or the review loop stalls.
 
 **Gate and publish.** Locally, `human_gate` interrupts with the diffstat and the review; `run.py resume`
 answers it. On CI (`auto_gate`) an approval goes straight to `open_pr`. `open_pr` and `escalate` push the
@@ -95,7 +95,7 @@ draft the factory can't continue goes to `hand_over`.
 | [agents.py](../factory/agents.py) | Coder and reviewer CLI commands, prompt assembly, commit-message handling, the review verdict | runs `claude` / `codex` |
 | [prompts/](../factory/prompts/) | The prompts' long sections as text files ([prompts.md](prompts.md)) | none |
 | [repo_ops.py](../factory/repo_ops.py) | Deterministic helpers: version bump, verifier report parsing, guards, git and gh wrappers, `untrusted_env` | git, gh |
-| [quota.py](../factory/quota.py) | Reads each CLI's usage windows; picks the main or fallback model | one Haiku turn (claude), app-server call (codex) |
+| [quota.py](../factory/quota.py) | Reads each CLI's usage windows; the coder's fallback switch and the reviewer's tier (deep, main, fallback) | one Haiku turn (claude), app-server call (codex) |
 | [budget.py](../factory/budget.py) | The CI job's remaining time and per-phase reserves | none |
 | [pause.py](../factory/pause.py) | The paused PR's state block: render, parse, restore, eligibility | none |
 | [platform_sources.py](../factory/platform_sources.py) | Downloads and caches IntelliJ sources per branch, read-only | network, disk cache |

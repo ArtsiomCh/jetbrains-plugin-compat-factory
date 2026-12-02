@@ -1,4 +1,4 @@
-You reached the turn limit and have at most 20 more turns. Stop exploring. Finish the change you are in the middle of if a few edits do it; otherwise undo it, so that what remains is complete and compiles. Run `./gradlew --console=plain test` again only if you changed code since its last passing run. Bring .factory-notes-0123456789ab.md up to date for the next attempt.
+You reached the turn limit and have at most 20 more turns. Stop exploring. Finish the change you are in the middle of if a few edits do it; otherwise undo it, so that what remains is complete and compiles. Run `./gradlew --console=plain test` again only if you changed code since its last passing run. Bring .factory-notes-0123456789ab.md up to date for the next attempt, its deep-review: line too: keep it only for a question still open about what remains.
 
 Any .factory-commit-msg-0123456789ab you wrote earlier has been deleted; write it again for what remains.
 

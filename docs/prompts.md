@@ -19,7 +19,7 @@ leftover-reason notes.
 | coder_scope.md | fix: what to change and what to leave | `$what`, `$note` |
 | coder_method.md | fix: how to choose a replacement per call site | |
 | coder_rules.md | fix: hard rules, how to check, how to read | |
-| coder_notes.md | fix: the working-notes file | `$notes_file` |
+| coder_notes.md | fix: the working-notes file and its `deep-review:` line | `$notes_file` |
 | coder_cleanup.md | fix, cleanup runs: the numbered usages | `$kinds`, `$marks`, `$leftovers_file`, `$usages` |
 | coder_concerns.md | fix: the reviewer's concerns | `$revert`, `$concerns` |
 | wrap_up.md | the resumed session after the turn limit | `$turns`, `$notes`, `$written` |
@@ -28,6 +28,7 @@ leftover-reason notes.
 | rereview.md | focused re-reviews | `$sha`, `$concerns`, `$earlier`, `$base` |
 | rereview_earlier.md | re-reviews after earlier re-reviews | `$concerns` |
 | rereview_reasons.md | re-reviews of cleanup runs | |
+| reviewer_question.md | any review after an attempt that left a `deep-review:` question, last in the prompt | `$question` |
 
 ## Format
 
@@ -76,3 +77,4 @@ Most reasons came from a run that went wrong without the rule.
 | reviewer_cleanup.md, reasons hold up | Not shown the coder's reason for keeping a blocking read on the EDT, a reviewer requested changes and got a click handler rewritten as async. |
 | reviewer_cleanup.md, revert instead of a new mechanism | Concerns answered with new machinery drew new concerns each round ([cleanup runs](design.md#cleanup-runs---also-fix)). |
 | rereview*.md | [Focused re-reviews](design.md#review): a re-review of a small fix re-read a whole branch the first review had already judged. |
+| coder_notes.md, the `deep-review:` line; reviewer_question.md | [One review per round](design.md#review): the coder knows what it couldn't settle, and that question picks the deeper reviewer instead of a second review confirming the first. The examples (a caller through a lambda, whether a platform call asserts its thread) are the two misses neither agent caught in an earlier replay. Size is excluded: a large change isn't a hard one. |
