@@ -4,14 +4,15 @@ Private: not part of the public export. The dated decision log, newest first, wi
 each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
-## Status (2026-12-02)
+## Status (2026-12-03)
 
 Live from this repo's hub workflow since the cutover (2026-12-02, about 19:44 UTC), daily at 22:17 UTC for
 terminalinker and ga_helper, one after the other, with a GitHub App; their own workflows are disabled and wait
 for deletion (open item AE). A day with no new build ends after prepare's detect. Claude codes; Codex reviews
 on the hub's own ChatGPT login, Sol by default, Astra for a coder's `deep-review:` question, Luna near a limit.
-Not yet exercised from the hub: publishing, the notify comment, a pause and its resume (the ga_helper test run
-of 2026-12-02 is under way), a login refresh. Both agents read
+Publishing, the App's notify comments, a pause and a manual resume worked from the hub on 2026-12-03 (a replay
+of TerminaLinker PR 1, closed); not yet exercised: a scheduled run (the cron didn't fire on its first night),
+the nightly's resume, a login refresh. Both agents read
 the IntelliJ sources and are judged on the platform's intent. Merged so far: TerminaLinker PR 1 (after a
 human rework, c2aa83e) and ga_helper PR 2, a 6-line compatibility fix. ga_helper PR 3, a deprecated-API
 cleanup, escalated after 5 attempts that patched a behaviour-changing replacement; the maintainer reworked it,
@@ -23,6 +24,15 @@ Live repos: terminalinker (since 2026-11-20) and ga_helper (since 2026-11-26), f
 the 2026-12-02 cutover.
 
 ## Log
+
+### 2026-12-03: The hub's pause, publish and resume work end to end, shown on a replay of TerminaLinker PR 1.
+Why: the hub hadn't published yet (open item AD, closed by this entry), and the ga_helper pause test (hub run 46956755589, `also_fix=deprecated`, FACTORY_FAKE_LIMIT=reviewer) ended `goal_not_met` without a PR: the coder left both usages with reasons (no replacement exists on both 233 and 263). ga_helper's one override-only usage (`AnAction.actionPerformed`, new on 263) ends the same way: a local rehearsal on the factory's rendered first-attempt prompt, with the 233 and 263 sources, left it with a reason (`ActionUtil.performAction` is missing on 233, 233's siblings are deprecated on 263, `ActionManager.tryToExecute` drops the calling dialog's data context), as an independent check had concluded. Neither plugin had a cleanup that reaches a review.
+How (repeatable): terminalinker's default branch pointed at PR 1's base (`replay/pr1-base` at 75d7e40, whose only workflow is the disabled `compat-factory.yml`); FACTORY_FAKE_LIMIT=reviewer as a `factory-ai` environment variable, deleted by a watcher a second after compute's factory step started (a step's `env` is evaluated when it starts); a dispatch with `plugin=ArtsiomCh/terminalinker also_fix=deprecated target_build=263.7307.353`; then one with only `plugin` (`--paused any`), with the default branch restored once that run's prepare had finished: a resume hands over a PR whose base isn't the default branch (`nodes._resume_update`), and the later jobs use prepare's recorded base. Both runs finished before the nightly, so a new build that night couldn't publish against the old base (Codex's grill, Sol).
+Result:
+- Pause run 47096536126: one Opus attempt (10 min, $2.45 at list price) removed both deprecated `runReadAction` calls; the review hit the faked limit; compute logged `Recorded the pr write` and `publish_pending`; publish `[publish] paused`: PR 3, a draft by the App, labelled `compat-factory-paused`, based on `replay/pr1-base`, with the App's mention.
+- Resume run 47101313675: prepare picked up PR 3. Sol asked for changes twice: after attempt 1, a click-time lookup sent through a background-only read (fails with lock-free typing on 263) and a wrong lock claim in the commit message; after attempt 2, a test that captured the lock-release helper's return value, `Unit` on 263 (the same miss as the 2026-11-25 replay, open item W). It approved attempt 3. Three Opus attempts, about $3.70 at list price in all; Codex's weekly window at 3%. Publish `pr_opened`: ready, unlabelled, the review in the body, a second App comment.
+- PR 3 closed and both branches deleted. Its commits stay at `refs/pull/3/head` (2a0baf4) for later evaluations, next to PR 1's merged fix (c2aa83e) and PR 2.
+Not exercised: the nightly's `--paused due` path; the schedule itself didn't fire on 2026-12-02, its first night.
 
 ### 2026-12-02: The coder picks the review's depth: Sol by default, Astra for an open question, Luna near a limit.
 Why: the maintainer's own Codex use (the consult skill) runs Sol by default, Astra only when the caller can name a specific unresolved interaction and the limits allow, and Luna near the limits; CI's Codex login draws on the same account. The factory ran Astra (high) on every full review and confirmed each Sol re-review's approval with Astra, about 25 points of the 5-hour window per Astra review (2026-11-29), and a confirmation duplicated the review it confirmed.
