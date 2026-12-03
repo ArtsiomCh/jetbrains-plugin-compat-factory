@@ -8,7 +8,7 @@
   python run.py start  --repo ../my-plugin --base main --also-fix deprecated   # manual cleanup run
   python run.py resume --thread <id> --action approve|revise|reject|retry_review [--note "..."]
   python run.py start  --repo . --auto-gate --paused due   # CI: continue a paused draft when nothing is new
-  python run.py detect --repo . --base main   # CI: is there a build to check? Prints work=true|false
+  python run.py detect --repo . --base main   # a preview: is there work? Prints work=true|false
   python run.py start  --repo . --auto-gate --intent w.json   # CI: record the GitHub write instead of doing it ...
   python run.py publish --intent w.json                         # ... and do it in a later step
   python run.py prepare --repo . --paused due --out prep/   # detect, fetch, worktree: the part that needs GitHub ...
@@ -120,10 +120,10 @@ def retried(name: str, call, attempts: int = 3, wait: float = 5.0):
 
 
 def detect(inp: dict, attempts: int = 3, wait: float = 5.0) -> bool:
-    """The graph's first node alone, without Gradle, agents or a checkpoint: CI runs it before the
-    slow setup (freeing disk, installing claude), which most scheduled runs don't need. Appends
-    work and the build it found to $GITHUB_OUTPUT when set, so `start` checks that same build even
-    if a newer one ships during the setup."""
+    """The graph's first node alone, without Gradle, agents or a checkpoint: a preview of what a run
+    would pick. Appends work, the build it found and any paused PR to $GITHUB_OUTPUT when set, so a
+    later `start --target-build --paused-pr --paused-head` takes that same choice even if a newer
+    build ships in between."""
     update = retried("detect_target", lambda: detect_target(inp), attempts, wait)
     for line in update.get("history", []):
         print(f"[detect_target] {line}")
@@ -281,8 +281,8 @@ def main() -> int:
                    help="stop after verify and print the problems: no agent, no review, no push or PR")
     s.add_argument("--no-wait", action="store_true")
     s.add_argument("--thread")
-    s.add_argument("--paused-pr", type=int, help="CI: the paused PR `detect` chose (its paused_pr output)")
-    s.add_argument("--paused-head", help="CI: the head `detect` saw on it (its paused_head output)")
+    s.add_argument("--paused-pr", type=int, help="the paused PR `detect` chose (its paused_pr output)")
+    s.add_argument("--paused-head", help="the head `detect` saw on it (its paused_head output)")
     s.add_argument("--intent", metavar="FILE",
                    help="CI: record the run's GitHub write (PR, pause, hand-over, tag) here for `publish` "
                         "instead of doing it; the run ends with status publish_pending")

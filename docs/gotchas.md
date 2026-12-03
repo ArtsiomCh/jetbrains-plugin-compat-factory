@@ -2,7 +2,7 @@
 
 Each cost a CI or local run to find (from 2026-11-20, the first rollout).
 
-- **A workflow in this repo's `.github/workflows/` runs here.** The plugin template ran on schedule in plugin-compat-factory and failed (no secrets). It lives in `templates/` now.
+- **A workflow in this repo's `.github/workflows/` runs in every copy of the repo.** A plugin workflow kept there once ran on schedule in the factory repo and failed (no secrets). The hub waits for `FACTORY_HUB_ENABLED` for the same reason.
 - **`gradlew` without the executable bit.** Repos committed from Windows store it as mode `100644`, so `./gradlew` fails on Linux with EACCES (each plugin repo onboarded so far had this). `verify_command` falls back to `sh gradlew`, and the fixer may run `sh ./gradlew`.
 - **`git add` with exclude pathspecs fails once the paths are gitignored.** `git add -A -- . ':(exclude)build'` exits 1 ("paths are ignored") after Gradle creates `build/`. `commit_all` stages with plain `git add -A`, then unstages stray build output.
 - **The runner's disk is too small for the Plugin Verifier.** It unpacks every IDE it checks (several GB each) next to the compile platform; a standard runner's ~14 GB free ran out ("No space left on device"). The workflow's "Free disk space" step leaves ~37 GB.

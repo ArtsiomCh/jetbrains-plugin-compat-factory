@@ -33,7 +33,7 @@ def test_parse_also_fix():
 
 
 def test_workflow_input_lists_cleanup_kinds():
-    text = (ROOT / "templates" / "compat-factory.yml").read_text(encoding="utf-8")
+    text = (ROOT / ".github" / "workflows" / "compat-factory.yml").read_text(encoding="utf-8")
     listed = re.search(r"or all:([^.]*)\.", text)[1].split()
     assert sorted(listed) == CLEANUP_KINDS
 

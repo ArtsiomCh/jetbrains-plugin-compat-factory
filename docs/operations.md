@@ -27,6 +27,7 @@ pytest
 - **Stopping a run on Windows:** stopping the parent shell leaves `python run.py` and a running `claude -p` agent alive; find them by command line and stop them by process ID.
 - Worktrees go to `<plugin repo>/../.compat-worktrees/<repo>-<build>` (cleanup runs: `<repo>-cleanup-<build>`), recreated on every new run. `start --thread` takes only a new thread ID; continue an existing one with `resume`.
 - **A split run** ([design](design.md#agent-code-runs-without-publish-rights)): `run.py prepare --repo ../my-plugin --target-build <build> --out prep/` does the GitHub part (without `--base` it asks GitHub for the default branch) and publishes a hand-over itself. Then `run.py start --from-prep prep/ --repo <new dir>/my-plugin --auto-gate --intent w.json` continues offline in a repository rebuilt from `prep/work.bundle`, and writes `w.json.bundle` next to the intent when the write pushes a commit. `run.py publish --intent w.json --prep prep/ --bundle w.json.bundle --repo <another new dir>/my-plugin` (a new directory each attempt) does the write as the record allows it (exit 2, `status=publish_refused`, when it doesn't fit); plain `publish --intent w.json` would also work from the run's repository, unchecked. The new directory and the worktree next to it (`<new dir>/.compat-worktrees/my-plugin-<build>`) must not exist or must be empty.
+- **A preview:** `run.py detect --repo ../my-plugin --base <default branch>` (`--base` defaults to `main`) runs only the first node, which asks GitHub what a run would pick (a new build, a cleanup with `--also-fix`, a paused draft with `--paused any`) and changes nothing.
 - `langgraph dev` opens the same graph in LangGraph Studio, where you can step through nodes and resume the interrupt.
 
 ## Replay a past PR locally
@@ -47,13 +48,15 @@ A replay costs ~40 min of Opus usage. The local coder also loads your user-level
 
 ## Replay a past PR on CI
 
-The real workflow on the plugin repo, with its own secrets, Codex login and Codex review. Don't rewind the default branch instead: that's two force-pushes of published history.
+The real hub run, with its Codex login and Codex review, for a cleanup PR (`also_fix`). A cleanup leaves nothing later runs go by: its PR from `compat-cleanup/<build>` doesn't mark the build handled, and it never pushes a `compat-checked/` tag. A compat PR's replay would (a tag on the old base, or a closed `compat/<build>` PR), so replay those [locally](#replay-a-past-pr-locally). `prepare` takes the base from the plugin repo's default branch, so the replay points that branch at the PR's base for a while. Don't rewind the default branch instead: that's two force-pushes of published history.
 
-1. A branch at the PR's base with the current workflow, pushed: `git worktree add ../<repo>-replay-base <PR base> -b replay-base`, then in it `git checkout <default branch> -- .github/workflows/compat-factory.yml`, commit and push.
-2. Add `replay-base` to the `compat-factory` environment's deployment branches (Settings > Environments), then `gh repo edit <owner>/<repo> --default-branch replay-base`: detect takes the base from the default branch.
-3. `gh workflow run compat-factory.yml -R <owner>/<repo> --ref replay-base -f also_fix=deprecated -f target_build=<build>`.
-4. Once the compat job's "Anything to do?" step has finished, set the default branch back. The base is in `FACTORY_ARGS` by then and the factory passes it explicitly; the nightly schedule then stays on the real default branch.
-5. After the run: remove the environment rule, close the PR (it targets `replay-base`), delete the `compat-cleanup/<build>` and `replay-base` branches, and remove the local worktree.
+1. Pick a time when no hub run is running or queued and the schedule isn't due: a run for this plugin would use the old base too, and a newer dispatch replaces a queued one.
+2. Push the PR's base as a branch of the plugin repo, `git push origin <PR base>:refs/heads/replay-base`, then `gh repo edit <owner>/<repo> --default-branch replay-base`. The branch needs no workflow, but the plugin repo's own CI at that commit will run on the factory's pushes ([Add a plugin repo](#add-a-plugin-repo), step 1).
+3. `gh workflow run compat-factory.yml -R <owner>/<hub> -f plugin=<owner>/<repo> -f target_build=<build> -f also_fix=<the kinds the PR removed>`.
+4. Once that run's `prepare` job has finished, set the default branch back. Do it also when the run failed, was cancelled or never reached `prepare`: the later jobs use the base prepare recorded.
+5. After the run: close the PR (it targets `replay-base`), and delete its `compat-cleanup/<build>` branch and `replay-base`.
+
+To replay a pause and its resume, set `FACTORY_FAKE_LIMIT` ([Paused PRs](#paused-prs)) before step 3, and once the replay's draft is open, resume with `-f plugin=<owner>/<repo>` alone; do step 4 only after the resume's `prepare`, since a resume hands over a PR whose base isn't the default branch. Two conditions, or the resume does something else against `replay-base`: no other draft in the plugin repo is labelled `compat-factory-paused` (`gh pr list -R <owner>/<repo> -l compat-factory-paused`), or the resume may pick it and hand it over; and the latest release is already handled, since a run without inputs checks that first.
 
 A replay with 3 attempts and 3 Codex reviews took 47 min of Claude and ChatGPT usage; run it at night when you can.
 
@@ -64,62 +67,79 @@ A PR from `compat/<build>` in any state marks the build handled, and GitHub can'
 1. `gh label create compat-factory-ignore -R <owner>/<repo>` (once per repo), then `gh api -X POST repos/<owner>/<repo>/issues/<n>/labels -f "labels[]=compat-factory-ignore"` (`gh pr edit --add-label` needs a `read:project` scope; see [gotchas](gotchas.md)).
 2. Rename its branch, which keeps the old commits under another name and closes the PR (GitHub closes a PR whose head branch is renamed; the PR keeps its description, commits and diff): `gh api -X POST repos/<owner>/<repo>/branches/compat%2F<build>/rename -f new_name=reference/compat-<build>-run1`. Don't close the PR by hand instead: detect refuses to rerun while `compat/<build>` still exists, since the run would push over it.
 3. Check: `gh pr view <n> -R <owner>/<repo> --json state` says `CLOSED`, and `git ls-remote origin refs/heads/compat/<build>` prints nothing. The rename can take a moment to finish.
-4. `gh workflow run compat-factory.yml -R <owner>/<repo> -f target_build=<build>`, at night if you can. The nightly run targets the latest release, so it reruns the build only while that is still this one.
+4. `gh workflow run compat-factory.yml -R <owner>/<hub> -f plugin=<owner>/<repo> -f target_build=<build>`, at night if you can. The nightly run targets the latest release, so it reruns the build only while that is still this one.
 
 Only a closed, unmerged PR with the label stops counting: an open one still blocks its build, and a merged one keeps its build handled. Newer builds of the same IDE version don't wait for an open labelled PR. Once a run tags the build `compat-checked/<build>`, the tag decides and the label no longer helps.
 
 ## See what the coder and the reviewer did on CI
 
-The run log gives each attempt's usage and tool counts, and each Codex review's usage and command count. The full sessions (what the coder read, ran and wrote, with known secrets redacted) are the run's `coder-transcripts` artifact, kept 7 days: `gh run download <run id> -R <owner>/<repo> -n coder-transcripts`. There is one folder per attempt, holding `<session>.jsonl`, any subagents' transcripts (`<session>/subagents/`) and tool outputs too large for the transcript (`<session>/tool-results/`). A wrap-up after the turn limit continues the same file. An attempt whose edits were discarded (stopped, or no commit message) also leaves `edits.patch`; `git apply` it in a checkout of the branch to pick the work up, after fixing any `[REDACTED]` line. Each Codex review leaves `review-<attempt>/codex-events.jsonl` there (`review-<attempt>-2` for a retry): its `--json` events, whose `command_execution` items show every command it ran and its output.
+The run log gives each attempt's usage and tool counts, and each Codex review's usage and command count. The full sessions (what the coder read, ran and wrote, with known secrets redacted) are the hub run's `coder-transcripts-<owner>__<repo>-<attempt>-<random>` artifacts, one per plugin and run attempt, kept 7 days: `gh run download <run id> -R <owner>/<hub> -p "coder-transcripts-*"`. There is one folder per attempt, holding `<session>.jsonl`, any subagents' transcripts (`<session>/subagents/`) and tool outputs too large for the transcript (`<session>/tool-results/`). A wrap-up after the turn limit continues the same file. An attempt whose edits were discarded (stopped, or no commit message) also leaves `edits.patch`; `git apply` it in a checkout of the branch to pick the work up, after fixing any `[REDACTED]` line. Each Codex review leaves `review-<attempt>/codex-events.jsonl` there (`review-<attempt>-2` for a retry): its `--json` events, whose `command_execution` items show every command it ran and its output.
 
 ## Paused PRs
 
 A draft labelled `compat-factory-paused` holds work an AI's usage limit stopped (its first line says which AI and until when, UTC), or work the CI job's 6 hours didn't leave time for.
-- **It continues itself:** the first nightly run after the reset with no new build to check picks it up, merges a moved default branch in, and finishes it (marked ready), escalates it, or pauses it again. To continue it now, run the workflow by hand with no inputs.
+- **It continues itself:** the first nightly run after the reset with no new build to check picks it up, merges a moved default branch in, and finishes it (marked ready), escalates it, or pauses it again. To continue it now, run the hub by hand with only `plugin` set (or no inputs, for every plugin).
 - **To take it over:** remove the label (or close it, or mark it ready). The factory leaves it alone from then on. It also hands it over itself, with a comment and a mention, on a merge conflict, a push it didn't make, or after 7 days.
 - **Don't edit the hidden `compat-factory-state` block** at the end of the body; an unreadable one hands the PR over.
-- **To try it:** set the repository variable `FACTORY_FAKE_LIMIT` to `reviewer`, start a run that gets a model review (a cleanup with a real diff; a version-bump-only change gets none), and delete the variable before the next run, or it pauses again. `coder:2` fakes the coder's limit at attempt 2 instead, which pauses only when a review or the build asked for that attempt. The first CI pause also checks that the PAT can create the label and mark a PR ready.
+- **To try it:** set the variable `FACTORY_FAKE_LIMIT` to `reviewer` in the hub's `factory-ai` environment (`gh variable set FACTORY_FAKE_LIMIT --env factory-ai -R <owner>/<hub> --body reviewer`), start a run that gets a model review (a cleanup with a real diff; a version-bump-only change gets none), and delete the variable once compute's factory step has started (it's read when that step starts), or every later run pauses again. `coder:2` fakes the coder's limit at attempt 2 instead, which pauses only when a review or the build asked for that attempt.
 
-## Set up a plugin repo
+## Set up the hub
 
-1. Copy [templates/compat-factory.yml](../templates/compat-factory.yml) to `.github/workflows/` in the plugin repo. Copies don't update themselves: when the template changes, update each copy. If your factory isn't `ArtsiomCh/jetbrains-plugin-compat-factory`, edit the `repository:` line of the factory checkout in your copy (not a variable: see the comment there). Each new PR gets a comment from github-actions[bot] mentioning the repo owner; in an organization repo, put a person's login in the "Notify the maintainer" step.
-2. Create the environment: repo Settings > Environments > New environment `compat-factory`. Under Deployment branches and tags, pick "Selected branches and tags" and add only the default branch. The job uses `deployment: false`, so runs don't show up under Deployments.
-3. Add the secrets to that environment, not to the repo (`gh secret set NAME --env compat-factory -R <owner>/<repo>` asks for the value):
-   - `CLAUDE_CODE_OAUTH_TOKEN`: from `claude setup-token`. Each run of it makes a new, independent token.
-   - `FACTORY_GH_TOKEN`: a fine-grained PAT with Contents and Pull requests read/write on this plugin repo only. A fine-grained PAT has one set of permissions for all the repos it covers, so one that also covers the factory or another plugin lets a run push there.
-   - `FACTORY_READ_TOKEN`: a fine-grained PAT with only Contents read on plugin-compat-factory, while the factory is private; one token can serve every plugin repo. A public factory needs none.
-   - `CODEX_AUTH_JSON`: CI's own Codex login ([below](#log-codex-in-for-ci)).
-   - `CODEX_SECRET_WRITER_TOKEN`: a fine-grained PAT with only Environments read/write on the plugin repo. The workflow writes the refreshed Codex login back with it; before that, it writes a `CODEX_SAVE_PROBE` secret to check the PAT still works.
-   - Personal accounts have no account-wide Actions secrets, so each repo needs its own copies. Delete any repository secrets with these names after the move.
-4. First run in verify-only mode, then a full run:
-   ```bash
-   gh workflow run compat-factory.yml -R <owner>/<repo> -f verify_only=true
-   gh workflow run compat-factory.yml -R <owner>/<repo>
-   gh run view <id> -R <owner>/<repo> --log-failed
+Once, in your own copy of this repository. It runs the factory for every plugin repo in its `plugins.yml` ([design](design.md#ci-setup)); the plugin repos get no workflow, secrets or tokens.
+
+1. **A private copy** of this repository: a fork can't be made private, so create a private repository and push this one to it. Private, because OpenAI allows the ChatGPT login CI uses for Codex only in private repositories, and the transcripts artifact holds plugin source.
+2. **A GitHub App** (Settings > Developer settings > GitHub Apps > New). No webhook (untick Active). Repository permissions: Contents, Pull requests and Issues read/write, Environments read/write, Metadata read; no Workflows. An App has one set of permissions for all its installations, so each job narrows its token: prepare and publish to contents, pull requests and issues on one plugin repo, codex-login to environments on the hub. "Where can this GitHub App be installed": "Only on this account" when the hub and every plugin repo belong to one account; "Any account" when a plugin repo belongs to another (an organisation's), which then needs its own installation. Generate a private key, and note the App's Client ID.
+3. **Install the App** on "Only select repositories": the hub and each plugin repo, once per account.
+4. **Two environments** in the hub (Settings > Environments), `factory-github` and `factory-ai`, each with Deployment branches and tags set to "Selected branches and tags" and only the default branch, by its exact name.
+5. **Check the branch rule** before any secret goes in. Push a throwaway branch with this workflow, then the same with `factory-ai`; each run must fail with "due to environment protection rules", not with any other error. Then delete the branch. GitHub documents environments in private repositories for paid plans; on a plan where the rule doesn't hold, every branch's workflows could read the App key.
+   ```yaml
+   on: push
+   jobs:
+     canary:
+       runs-on: ubuntu-latest
+       environment:
+         name: factory-github
+         deployment: false
+       steps:
+         - run: echo "the branch rule let this run in"
    ```
-   A verify-only run exits 1 (`status=verify_problems`) on a failed build, a blocking verifier problem or no report for the target. A clean full run's factory step ends with `status=publish_pending`, and its `Publish` step with `status=already_compatible`, after pushing tag `compat-checked/<build>`.
-   Once per plugin, also run `./gradlew verifyPluginProjectConfiguration`: it warns about setup the factory doesn't check, such as a since-build below the platform the plugin compiles against.
-5. Check the plugin repo's own CI. The factory's branch pushes, `compat-checked/` tags, PRs, labels and comments start the repo's workflows, and those on the factory's branches run the agent-edited build. Such workflows (on `push`, `pull_request` or `create`) must use no secret outside an environment only the default branch may use, and get a read-only `GITHUB_TOKEN`: check the repository's default (Settings > Actions > General > Workflow permissions) and each workflow's and job's own `permissions:`, which override it. Workflows on `pull_request_target`, `workflow_run`, `issue_comment` or `issues` run on the default branch, so they pass that environment's rule: none may check out or run the factory's branch. The same goes for a CI service or GitHub App installed on the repo that builds pushed branches with credentials of its own.
+6. **The secrets** (`gh secret set NAME --env <environment> -R <owner>/<hub>` asks for a value; `< file.pem` passes a file):
+   - `factory-github`: `APP_CLIENT_ID`, `APP_PRIVATE_KEY` (the whole `.pem` file) and `CODEX_AUTH_JSON` ([below](#log-codex-in-for-ci)).
+   - `factory-ai`: `CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token` (each run of it makes a new, independent token). Its `CODEX_AUTH_JSON` is a copy that every run writes.
+7. **`plugins.yml`:** copy [plugins.example.yml](../plugins.example.yml), list the plugin repos as in [Add a plugin repo](#add-a-plugin-repo), one `repo: owner/name` each (they run in that order), and commit and push it to the default branch, where the hub reads it.
+8. **Turn it on** once the first plugin has passed its checks ([Add a plugin repo](#add-a-plugin-repo), steps 1-3): `gh variable set FACTORY_HUB_ENABLED -R <owner>/<hub> --body true`. The variable gates every run, manual ones too, and is read when a run's first job starts: until then, set it for a dispatch and delete it once that run's `plugins` job has started. The schedule is 22:17 UTC daily (the `cron` in [compat-factory.yml](../.github/workflows/compat-factory.yml)); pick a time that is night where you are, so runs don't use the coder's subscription limits during your day. GitHub has started scheduled runs up to 8 hours late, runs only the default branch's copy of the workflow, and reports a failed scheduled run to whoever last changed the `cron`.
+
+## Add a plugin repo
+
+1. Check the plugin repo's own CI first, before any run of the factory pushes to it. The factory's branch pushes, `compat-checked/` tags, PRs, labels and comments start the repo's workflows, and those on the factory's branches run the agent-edited build. Such workflows (on `push`, `pull_request` or `create`) must use no secret outside an environment only the default branch may use, and get a read-only `GITHUB_TOKEN`: check the repository's default (Settings > Actions > General > Workflow permissions) and each workflow's and job's own `permissions:`, which override it. Workflows on `pull_request_target`, `workflow_run`, `issue_comment` or `issues` run on the default branch, so they pass that environment's rule: none may check out or run the factory's branch. The same goes for a CI service or GitHub App installed on the repo that builds pushed branches with credentials of its own.
+2. Install the hub's App on it (the App's page > Install App > the account > add the repository), and add a `repo: owner/name` line to `plugins.yml` on the hub's default branch. Once the hub is on, the next scheduled run includes it.
+3. A verify-only run, then a full one:
+   ```bash
+   gh workflow run compat-factory.yml -R <owner>/<hub> -f plugin=<owner>/<repo> -f verify_only=true
+   gh workflow run compat-factory.yml -R <owner>/<hub> -f plugin=<owner>/<repo>
+   gh run view <id> -R <owner>/<hub> --log-failed
+   ```
+   Look for `status=verified` in the verify-only run's compute job: prepare skips a build that already has its tag or a PR from its branch, and then compute doesn't run. A verify-only run exits 1 (`status=verify_problems`) on a failed build, a blocking verifier problem or no report for the target; it pushes nothing. A clean full run's compute ends with `status=publish_pending`, and its publish job with `status=already_compatible`, after pushing tag `compat-checked/<build>`.
+4. Once per plugin, also run `./gradlew verifyPluginProjectConfiguration`: it warns about setup the factory doesn't check, such as a since-build below the platform the plugin compiles against.
+5. Who gets notified: each new PR, pause and hand-over gets a comment from the App that mentions the plugin repo's owner. An organisation's name pings nobody, so watch an organisation's repo instead.
 6. Optional: remove deprecated (or other) API usages with a manual cleanup run. It needs no new IDE build, opens a PR from `compat-cleanup/<build>`, and exits 1 (`goal_not_met`) if the agent removed nothing. `also_fix` takes any combination of the non-blocking kinds, separated by spaces or commas, or `all`:
    ```bash
-   gh workflow run compat-factory.yml -R <owner>/<repo> -f also_fix=deprecated
-   gh workflow run compat-factory.yml -R <owner>/<repo> -f also_fix="deprecated override-only"
+   gh workflow run compat-factory.yml -R <owner>/<hub> -f plugin=<owner>/<repo> -f also_fix=deprecated
+   gh workflow run compat-factory.yml -R <owner>/<hub> -f plugin=<owner>/<repo> -f also_fix="deprecated override-only"
    ```
-
-The template's schedule is 22:17 UTC daily; pick a time that is night where you are, so runs don't use the coder's subscription limits during your day. GitHub has started scheduled runs up to 8 hours late, and they use only the default branch's copy of the workflow.
 
 ### Log Codex in for CI
 
-Each plugin repo gets its own login. Never copy your own `~/.codex/auth.json`: every refresh spends the refresh token, so two copies log each other out. Needed at setup, and again when a run fails with "Codex didn't refresh its login" or "Couldn't save the refreshed Codex login".
+The hub gets its own login, shared by all its plugins. Never copy your own `~/.codex/auth.json`: every refresh spends the refresh token, so two copies log each other out. Needed at setup, and again when a run fails with "Codex didn't refresh its login" or "Couldn't save the refreshed Codex login".
 
 Linux or macOS (bash):
 
 ```bash
-export CODEX_HOME="$HOME/codex-ci-<repo>"
+export CODEX_HOME="$HOME/codex-ci-hub"
 mkdir -p "$CODEX_HOME" && chmod 700 "$CODEX_HOME"
 echo 'cli_auth_credentials_store = "file"' > "$CODEX_HOME/config.toml"
 codex login &&
-  python -m factory.codex_login upload "$CODEX_HOME/auth.json" <owner>/<repo> &&
+  python -m factory.codex_login upload "$CODEX_HOME/auth.json" <owner>/<hub> &&
   rm -rf "$CODEX_HOME" || echo "Failed; the login, if any, is still in $CODEX_HOME"
 unset CODEX_HOME
 ```
@@ -127,23 +147,23 @@ unset CODEX_HOME
 Windows (PowerShell):
 
 ```powershell
-$env:CODEX_HOME = "$HOME\codex-ci-<repo>"
+$env:CODEX_HOME = "$HOME\codex-ci-hub"
 New-Item -ItemType Directory -Force $env:CODEX_HOME
 Set-Content "$env:CODEX_HOME\config.toml" 'cli_auth_credentials_store = "file"'
 codex login
 if ($LASTEXITCODE -eq 0) {
-  python -m factory.codex_login upload "$env:CODEX_HOME\auth.json" <owner>/<repo>
+  python -m factory.codex_login upload "$env:CODEX_HOME\auth.json" <owner>/<hub>
   # $?, not $LASTEXITCODE: a python that isn't found leaves codex login's 0 there.
   if ($?) { Remove-Item -Recurse $env:CODEX_HOME } else { Write-Error "Upload failed; the login is still in $env:CODEX_HOME" }
 }
 Remove-Item Env:\CODEX_HOME
 ```
 
-Run them in the factory checkout, with its venv active. `upload` checks the login and writes it as one line of JSON: GitHub masks a multi-line secret line by line, so codex's indented file would turn every `{` and `}` in the job's log into `***`. Don't pipe the file to `gh secret set` from Windows PowerShell 5.1, which puts a byte order mark in front of it. If `codex login` fails, stop there. Delete the folder only after a successful upload, as the `if` line does: the login now belongs to CI, and a local `codex` run on it would spend CI's refresh token. Don't `codex logout` it either, because logout revokes the token on OpenAI's side. Repo private only (OpenAI's rule).
+Run them in the factory checkout, with its venv active. `upload` checks the login and writes it to `factory-github` (`--env` picks another environment) as one line of JSON; the next run copies it to `factory-ai`. One line, because GitHub masks a multi-line secret line by line, so codex's indented file would turn every `{` and `}` in the job's log into `***`. Don't pipe the file to `gh secret set` from Windows PowerShell 5.1, which puts a byte order mark in front of it. If `codex login` fails, stop there. Delete the folder only after a successful upload, as the `if` line does: the login now belongs to CI, and a local `codex` run on it would spend CI's refresh token. Don't `codex logout` it either, because logout revokes the token on OpenAI's side.
 
 ## Deploy options
 
-- **GitHub Actions** (in use). A `run.py detect` step decides first whether there is a build to check, and the factory run checks the build it found; freeing disk, Java and the factory run only then, so a day with nothing new takes ~30 s instead of ~2 min. The Claude login check still runs daily, so a blank secret shows up the next day. `--auto-gate`: no interactive pause, the PR is opened ready for review, and merging it is the human gate (escalations are drafts). The fixer is `claude:opus:high` and the reviewer `codex:gpt-6.2-sol:high` (`codex:gpt-6.2-astra:medium` for a coder's `deep-review:` question, `codex:gpt-6-luna:high` near a limit), on CI's own Codex login, which a separate `codex-login` job restores daily, refreshes when due and saves back before the factory job starts ([design](design.md#ci-setup)). Pushes and PRs use the PAT, because events made with `GITHUB_TOKEN` don't trigger other workflows.
+- **GitHub Actions** (in use): the hub workflow ([design](design.md#ci-setup), [setup](#set-up-the-hub)). Its `prepare` job decides first whether there is work, so a day with nothing new ends there. `--auto-gate`: no interactive pause, the PR is opened ready for review, and merging it is the human gate (escalations are drafts). The fixer is `claude:opus:high` and the reviewer `codex:gpt-6.2-sol:high` (`codex:gpt-6.2-astra:medium` for a coder's `deep-review:` question, `codex:gpt-6-luna:high` near a limit), on the hub's own Codex login, which a `codex-login` job before each plugin restores, refreshes when due and saves back. Pushes and PRs use the App's token: unlike `GITHUB_TOKEN`'s, its events start the plugin repo's workflows.
 - **LangSmith Deployment.** `langgraph deploy`; start runs with `repo_url` instead of `repo_path`, and resume the interrupt in Studio or through `langgraph-sdk`. The image needs a JDK, `gh` and the agent CLIs (`dockerfile_lines` in `langgraph.json`), logged in; Gradle builds are heavy for a shared runtime.
 - **AWS Bedrock AgentCore Runtime.** Each session gets its own isolated environment. Wrap `graph` in a `BedrockAgentCoreApp` entrypoint and pass a Postgres or DynamoDB checkpointer for the gate.
 

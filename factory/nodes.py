@@ -61,8 +61,8 @@ def _same_ide_version(head_ref: str, build: str) -> bool:
 
 def detect_target(state):
     """New work first; with none, a paused draft whose limit has reset (resume_mode, nightly and empty
-    manual CI runs). resume_pr: the paused PR the workflow's detect step chose, pinned with the head it
-    saw. Also the run's id, here so every way into the graph has one before any write (publish.done_marker)."""
+    manual CI runs). resume_pr: a paused PR an earlier `run.py detect` chose (`--paused-pr`), pinned
+    with the head it saw. Also the run's id, here so every way into the graph has one before any write (publish.done_marker)."""
     return {**_detect(state), "run_id": state.get("run_id") or publish.new_op()}
 
 
@@ -125,13 +125,13 @@ def _pick_paused(state) -> dict | None:
 
 
 def _pinned_resume(state) -> dict:
-    """The PR the detect step chose, checked again: it may have changed hands since."""
+    """The PR an earlier detect chose, checked again: it may have changed hands since."""
     repo_url = state.get("repo_url")
     pr = pr_view(state["resume_pr"], None if repo_url else _repo(state), repo_url)
     if (pr["state"] != "OPEN" or not pr.get("isDraft") or not has_label(pr, pause_mod.LABEL)
             or pr["headRefOid"] != state.get("resume_head")):
         return {"status": "already_handled", "history": [f"Paused PR {pr['url']} changed since detect; left as it is"]}
-    # any_time: the detect step decided it's due; it may have been seconds before the reset.
+    # any_time: that detect decided it's due; it may have been seconds before the reset.
     return _resume_update(pr, _base(state), pause_mod.now(), any_time=True)
 
 

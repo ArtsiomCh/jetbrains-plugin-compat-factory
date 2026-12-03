@@ -416,7 +416,7 @@ def commit_rule(msg_file: str) -> str:
 
 
 # GitHub skips push and pull_request workflows for a commit whose message holds one of these, and
-# the factory pushes with a PAT precisely so the plugin's PR checks run.
+# the factory pushes with an App token, not GITHUB_TOKEN, precisely so the plugin's PR checks run.
 _SKIP_CI = re.compile(r"\[(skip ci|ci skip|no ci|skip actions|actions skip)\]", re.I)
 _TRAILER = re.compile(r"(?i)^(co-authored-by|signed-off-by|factory-[a-z-]+):")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")  # keeps \t and \n; a NUL breaks `git commit -m`

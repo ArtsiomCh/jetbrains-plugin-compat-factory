@@ -89,7 +89,7 @@ A manual run can also remove non-blocking verifier kinds (`also_fix=deprecated`,
   count, so the run goes to review, not another attempt. If every removed usage is reverted, the count is
   back at the baseline and the run ends without a PR, dropping any other fixes on the branch: only real
   progress ships.
-- **No overwrites:** besides one run per repo at a time ([CI setup](#ci-setup)), the push checks again for
+- **No overwrites:** besides one hub run at a time ([CI setup](#ci-setup)), the push checks again for
   an open cleanup PR at another commit, so two cleanup runs can't overwrite each other's PR.
 - **No PR:** `nothing_to_fix` (exit 0) or `goal_not_met` (exit 1); neither pushes anything.
 
@@ -304,11 +304,10 @@ reviewer works in a clean checkout of HEAD.
 writes in one terminal node: a new PR (opened, escalated, or a first pause), a resumed PR finished or paused
 again, a hand-over, or the checked tag. The node describes them as one intent: what to push, which PR, title,
 body, labels and the pause block. A local run carries it out at once. CI records it (`run.py start --intent`)
-and carries it out in a later `Publish` step (`run.py publish`), with the same retries; the notify step reads
-that step's outputs. The status comes from the kind of write, not from the record. The commit pushed is the
-one recorded, not whatever the worktree holds then. A resumed PR's progress block is completed from the PR's
-own block at publish time, as before. For now the step runs in the same job, so the risks below are
-unchanged; the intent is what lets publishing move to a job that runs no plugin code. In every run, local
+and carries it out in a later job that runs no plugin code (`run.py publish`, checked as below), with the
+same retries; the notify step reads that step's outputs. The status comes from the kind of write, not from
+the record. The commit pushed is the one recorded, not whatever the worktree holds then. A resumed PR's
+progress block is completed from the PR's own block at publish time, as before. In every run, local
 or CI, loaded or built in the run, a write that pushes anything but a `compat/` or `compat-cleanup/` branch
 other than its PR's base, or a `compat-checked/` tag, is refused before any git or gh call: private repos on
 GitHub Free have no branch protection, so nothing on GitHub keeps the token off the default branch.
@@ -354,20 +353,20 @@ checked; the merge stays the maintainer's. The rebuilt repository has no credent
 that publishes needs a credential helper for its token (`gh auth setup-git`).
 
 Accepted risks (the defences are the guards, the reviewer and the human merge):
-- Code in the `compat` job, including Gradle code the coder edited, runs as the same user and can read that
-  job's secrets (the AI logins, `FACTORY_GH_TOKEN`), replace the agent programs, or leave processes and
-  `$GITHUB_PATH`/`$GITHUB_ENV` lines that outlive the factory step. The allowlist of the coder's tools
-  doesn't confine what it reads ([gotchas](gotchas.md)).
-- The Codex secret-writer PAT is kept out of that job (see [CI setup](#ci-setup)); with it, code could rewrite
-  the environment's secrets, which is also why the factory repository is written into the workflow rather
-  than read from a variable.
-- The run's artifact keeps the coder's transcripts with known secret values redacted. A public plugin repo
-  should drop that upload step.
+- Code in the `compute` job, including Gradle code the coder edited, runs as the same user and can read that
+  job's secrets (the Claude token and the copy of the Codex login), replace the agent programs, or leave
+  processes and `$GITHUB_PATH`/`$GITHUB_ENV` lines that outlive the factory step. The job has no repository
+  credentials (`permissions: {}`), but it has network access and the runner's artifact token. The allowlist
+  of the coder's tools doesn't confine what it reads ([gotchas](gotchas.md)).
+- The App key stays in `factory-github`, which compute can't use (see [CI setup](#ci-setup)); with it, code
+  could push to any plugin repo or rewrite the environments' secrets.
+- The run's artifact keeps the coder's transcripts with known secret values redacted. They hold plugin
+  source and tool output, so the hub repository stays private (or drops that upload step).
 - A refreshed Codex login lost before it is saved spends the stored one, and CI then needs a new login
   ([operations](operations.md#log-codex-in-for-ci)). In `codex-login` that takes a runner lost between the
-  refresh and the save; in `compat` a refresh after a 401 mid-run is never saved, which the 2-day refresh
+  refresh and the save; in `compute` a refresh after a 401 mid-run is never saved, which the 2-day refresh
   margin makes unlikely.
-- In the hub workflow, the plugins share one Codex login, so compute code that spends its refresh token
+- The plugins share one Codex login, so compute code that spends its refresh token
   breaks the reviewer for all of them until a new login. A compute job whose code gets hold of the runner's
   artifact token could also read the same run's artifacts of the plugins before it (their bundles and
   transcripts) and upload artifacts of its own. It can't steer a later plugin with them (artifacts are taken
@@ -380,41 +379,16 @@ History: [CI login and risks][h-1124-codex], [notify step][h-1127-notify], [tran
 
 ## CI setup
 
-CI runs from this repository's hub workflow (below) since 2026-12-02. The per-repo template described first
-is the former setup, being retired: its copies in the plugin repos are disabled. The hub keeps its detect-first
-behaviour (in `prepare`), the default-branch-only environments, the one-at-a-time rule and the Codex login
-handling, as below.
-
-- **Workflow template** in [templates/](../templates/compat-factory.yml), copied into each plugin repo's
-  `.github/workflows/`: in this repo's own `.github/workflows/` it would run here, without secrets. Copies
-  are updated by hand.
-- **Detect first:** a `run.py detect` step decides whether there is a build to check; freeing disk, Java and
-  the factory run only when there is work, so a day with nothing new takes ~30 s.
-- **Secrets** live in a `compat-factory` environment that only the default branch may use, so workflows on
-  other branches (the compat PRs) can't read them; the job uses `deployment: false`, which keeps the branch
-  rule without listing runs under Deployments. Environment secrets are read when each job starts, not once
-  per run, so a queued run doesn't start with a refresh token already spent. Both behaviours are
-  undocumented by GitHub and were tested.
-- **One run per repo at a time:** the workflow's `concurrency` group queues runs instead of overlapping
-  them. Two runs would refresh the same one-use Codex login and could force-push over each other's branch.
-- **Codex login:** one ChatGPT login per plugin repo in the `CODEX_AUTH_JSON` secret
-  ([codex_login.py](../factory/codex_login.py)). Every refresh spends the old refresh token, so a separate
-  `codex-login` job restores it daily, refreshes it when the access token has 2 days or less left, and
-  saves it back with a PAT only that job has; it first proves the PAT can write (`CODEX_SAVE_PROBE`). The
-  `compat` job then restores the saved login and never refreshes mid-run. OpenAI excludes public repos from
-  this setup, so a public plugin repo reviews with Claude instead.
-- **Notification:** PRs are opened with the maintainer's PAT, and GitHub doesn't notify anyone of their own
-  actions, so the workflow's last step comments on a new PR as github-actions[bot] and mentions the owner.
-- **Windows-only plugin tests** are guarded in the plugin repo rather than run on a Windows runner (twice the
-  minutes on private repos). CI never checks Windows path handling.
-
-**The hub workflow** ([compat-factory.yml](../.github/workflows/compat-factory.yml)): this repository runs
-every plugin repo listed in `plugins.yml` with a GitHub App, and the plugin repos need no workflow, secrets or
-tokens. It is off until the repository variable `FACTORY_HUB_ENABLED` is `true`,
-so a copy of the repository never runs it.
+CI runs from this repository's hub workflow ([compat-factory.yml](../.github/workflows/compat-factory.yml)):
+it runs every plugin repo listed in `plugins.yml` with a GitHub App, and the plugin repos need no workflow,
+secrets or tokens. It is off until the repository variable `FACTORY_HUB_ENABLED` is `true`, so a copy of the
+repository never runs it. Setup: [operations](operations.md#set-up-the-hub).
 - **One run at a time**, the plugins one after another (a matrix with `max-parallel: 1` over
   [compat-plugin.yml](../.github/workflows/compat-plugin.yml)), as they share the Codex login and the usage
-  limits.
+  limits. Two runs would refresh the same one-use login and could force-push over each other's branches, so
+  the `concurrency` group queues a run instead; a newer queued run replaces the waiting one.
+- **Detect first:** `prepare` decides whether there is a build to check, a cleanup to do or a paused PR to
+  continue; compute and publish run only when it found work, so a day with nothing new ends there.
 - **Three jobs per plugin**, split by what they hold. `prepare` and `publish` hold the App key (environment
   `factory-github`) and run no plugin code; each mints a token for that one plugin repo, narrowed to
   contents, pull requests and issues. `compute` runs the build and the agents with `permissions: {}` and only
@@ -422,32 +396,48 @@ so a copy of the repository never runs it.
   and checked against the hashes the trusted jobs output, not a checkout of this private repository.
   Everything compute leaves is untrusted, and publish rebuilds the write from prepare's record (above). A
   verify-only run gives compute no AI login either.
+- **Secrets** live in the two environments, each limited to the default branch by a custom branch policy, so
+  a workflow run from any other branch can't read them; the jobs use `deployment: false`, which keeps the
+  branch rule without listing runs under Deployments. Environment secrets are read when each job starts, not
+  once per run, so a queued run doesn't start with a refresh token already spent. Both behaviours are
+  undocumented by GitHub and were tested. GitHub documents environments in private repositories for paid
+  plans, yet the branch rule held in a Free-plan private repository; a new hub checks it with a canary
+  ([operations](operations.md#set-up-the-hub)).
 - **Re-runs:** publish takes compute's output by artifact id, so re-running a failed publish finds it (a name
   with the attempt in it wouldn't). Artifacts are kept 7 days: a run of several plugins outlasts one.
 - **No caches** in any job: one written where plugin code ran would be restored in the trusted jobs.
-- **Codex login per plugin:** a `codex-login` job before each plugin refreshes the login in `factory-github`
-  (2-day margin, as above) and copies it to `factory-ai` on every run, so a run of several 6-hour plugins never
-  outlives the margin and compute never starts with an older copy. Its App token is narrowed to the hub
-  repository's environments.
-- **Notification:** the App authors PRs and comments; a comment from it mentions the plugin repo's owner.
+- **Codex login:** one ChatGPT login for the hub, in the `CODEX_AUTH_JSON` secret of `factory-github`
+  ([codex_login.py](../factory/codex_login.py)). Every refresh spends the old refresh token, so a
+  `codex-login` job before each plugin restores it, refreshes it when the access token has 2 days or less
+  left, saves it back, and copies it to `factory-ai` on every run: a run of several 6-hour plugins never
+  outlives the margin, and compute never starts with an older copy. Before a refresh it proves it can write both
+  environments (`CODEX_SAVE_PROBE`); its App token is narrowed to the hub repository's environments. Compute
+  restores the copy and never refreshes mid-run. OpenAI allows this login only in private repositories, so
+  the hub stays private; whether that covers a public plugin repo run from it is unsettled.
+- **Notification:** the App authors PRs and comments. A comment from it mentions the plugin repo's owner,
+  which notifies even without watching the repo; an organisation's name pings nobody.
+- **Windows-only plugin tests** are guarded in the plugin repo rather than run on a Windows runner (twice the
+  minutes on private repos). CI never checks Windows path handling.
 - **The plugin repos' own CI** runs the agent-edited build on every push and PR the factory makes, so its
-  workflows must not reach secrets or write rights ([operations](operations.md#set-up-a-plugin-repo), step 5).
+  workflows must not reach secrets or write rights ([operations](operations.md#add-a-plugin-repo)).
 
 Not done: an API key or Codex access tokens (pay per use, or Business/Enterprise only).
 
 History: [template][h-1120-template], [Windows][h-1120-windows], [detect first][h-1124-detect],
-[Codex login][h-1124-codex], [notify][h-1127-notify], [hub workflow][h-1202-hub].
+[Codex login][h-1124-codex], [notify][h-1127-notify], [hub workflow][h-1202-hub],
+[template deleted][h-1203-template].
 
 ## Observability
 
 Each coder attempt logs its turns, minutes, tokens per model and a tool count; each review its tokens (and
 for Codex its command count); each verify its minutes. Usage goes on a history entry's second line, so the
 PR body's log shows only the outcome. The coder's session transcripts, discarded attempts' edits and the
-Codex reviewer's event streams go to the `coder-transcripts` artifact for 7 days, known secret values
+Codex reviewer's event streams go to a `coder-transcripts-*` artifact per plugin for 7 days, known secret values
 redacted ([operations](operations.md#see-what-the-coder-and-the-reviewer-did-on-ci)).
 
 History: [usage][h-1127-usage], [transcripts][h-1128].
 
+[h-1203-template]: history.md#2026-12-03-the-workflow-template-is-deleted-the-docs-describe-only-the-hub
 [h-1202-tiers]: history.md#2026-12-02-the-coder-picks-the-reviews-depth-sol-by-default-astra-for-an-open-question-luna-near-a-limit
 [h-1202-hub]: history.md#2026-12-02-the-hub-workflow-runs-each-plugin-as-prepare-compute-and-publish-jobs-off-until-enabled
 [h-1202-checked]: history.md#2026-12-02-a-prepared-runs-write-is-published-only-as-prepare-recorded-it-allows

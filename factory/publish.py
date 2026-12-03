@@ -276,7 +276,7 @@ def _publish_resumed(i: Intent) -> str:
     if i.ready and pr.get("isDraft"):
         rc, out, err = run(["gh", "pr", "ready", str(number)], cwd=wt, timeout=300)
         # A lost response fails too: look again. One comment per write, retries included.
-        # Unverified with a fine-grained PAT (2026-11-29); the maintainer can do it.
+        # Works with the hub App's token (2026-12-03); if it fails, the comment asks the maintainer.
         if rc != 0 and pr_view(number, wt).get("isDraft"):
             note = f"<!-- compat-factory-ready {i.op} -->"
             if note not in comments_text(number, wt):

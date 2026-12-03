@@ -166,7 +166,7 @@ def test_save_skips_an_unchanged_login(tmp_path, monkeypatch, secret):
 def test_probe_writes_only_the_probe_secret(tmp_path, monkeypatch):
     restore(auth_json(), tmp_path, NOW)
     calls = fake_gh(monkeypatch, [(1, "", "HTTP 502"), (0, "", "")])
-    probe("o/r", ["compat-factory"])
+    probe("o/r", ["factory-github"])
     assert [c[0][3] for c in calls] == ["CODEX_SAVE_PROBE"] * 2
     assert all("rt-1" not in c[1] for c in calls)
 
@@ -174,7 +174,7 @@ def test_probe_writes_only_the_probe_secret(tmp_path, monkeypatch):
 def test_probe_failure_says_the_login_is_still_good(monkeypatch):
     fake_gh(monkeypatch, [(1, "", "HTTP 401")] * 3)
     with pytest.raises(LoginError, match="still good"):
-        probe("o/r", ["compat-factory"])
+        probe("o/r", ["factory-github"])
 
 
 def test_probe_checks_every_environment_the_save_writes(monkeypatch):
@@ -233,7 +233,7 @@ def test_save_writes_a_changed_login_to_the_environment_secret_once(tmp_path, mo
     calls = fake_gh(monkeypatch, [(1, "", "HTTP 502"), (0, "", "")])
     save(tmp_path, "o/r")
     cmd, uploaded = calls[-1]
-    assert cmd == ["gh", "secret", "set", "CODEX_AUTH_JSON", "--env", "compat-factory", "-R", "o/r"]
+    assert cmd == ["gh", "secret", "set", "CODEX_AUTH_JSON", "--env", "factory-github", "-R", "o/r"]
     assert "\n" not in uploaded and json.loads(uploaded) == json.loads(new)
     assert len(calls) == 2
     save(tmp_path, "o/r")  # the second save step of the same job has nothing left to write

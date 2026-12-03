@@ -31,7 +31,7 @@ class FactoryState(TypedDict):
     verify_cmd: NotRequired[list[str]] # override the Gradle verification command
     also_fix: NotRequired[list[str]]   # manual cleanup run: verifier kinds to remove too (CLEANUP_KINDS)
     resume_mode: NotRequired[str]      # due | any: with no new build, continue a paused draft (factory/pause.py)
-    resume_pr: NotRequired[int]        # the paused PR the workflow's detect step chose ...
+    resume_pr: NotRequired[int]        # the paused PR an earlier `run.py detect` chose ...
     resume_head: NotRequired[str]      # ... and the head it saw there
     intent_file: NotRequired[str]      # CI: record the GitHub write here for `run.py publish` (factory/publish.py)
     run_id: NotRequired[str]           # random, one per run: its write's id (publish.done_marker)

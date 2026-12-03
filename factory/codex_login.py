@@ -1,4 +1,4 @@
-"""CI's own Codex ChatGPT login, kept in the CODEX_AUTH_JSON secret of an environment (compat-factory
+"""CI's own Codex ChatGPT login, kept in the CODEX_AUTH_JSON secret of an environment (factory-github
 unless --env says otherwise).
 
 Every refresh rotates the refresh token and spends the old one, so the refreshed auth.json has to go
@@ -28,7 +28,7 @@ from pathlib import Path
 
 from .repo_ops import run, tail
 
-ENVIRONMENT = "compat-factory"
+ENVIRONMENT = "factory-github"
 SECRET = "CODEX_AUTH_JSON"
 PROBE = "CODEX_SAVE_PROBE"
 # The daily run can start up to 8 h late, and a refresh gives a 10-day access token, so 2 days of
@@ -195,8 +195,8 @@ def probe(repo: str, envs: list[str], attempts: int = 3) -> None:
         rc, out = _set_secret(PROBE, env, repo, datetime.now(timezone.utc).isoformat(), attempts)
         if rc != 0:
             raise LoginError(f"Can't write the secrets of the {env} environment, so the Codex login wasn't "
-                             "refreshed and is still good. Check the token in GH_TOKEN (a plugin repo's "
-                             "CODEX_SECRET_WRITER_TOKEN, or the hub's App): expiry, Environments read/write."
+                             "refreshed and is still good. Check that the App installed on this repository "
+                             "has Environments read/write."
                              f"\n{out}")
         print(f"GH_TOKEN can write the {env} secrets")
 
