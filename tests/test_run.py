@@ -17,34 +17,29 @@ def test_a_target_build_publishing_would_refuse_fails_at_the_start(monkeypatch, 
 
 
 @pytest.mark.parametrize("status, work", [("running", "true"), ("already_handled", "false")])
-def test_detect_writes_work_and_the_target_to_the_step_output(tmp_path, monkeypatch, capsys, status, work):
+def test_detect_prints_a_preview_and_writes_nothing(tmp_path, monkeypatch, capsys, status, work):
     monkeypatch.setattr(run, "detect_target", lambda inp: {
         "status": status, "target_build": "263.1", "target_version": "2026.3",
         "history": ["build 263.1 was already checked"]})
     out = tmp_path / "github_output"
-    out.write_text("earlier=1\n")
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     monkeypatch.setattr(sys, "argv", ["run.py", "detect", *ARGS])
     assert run.main() == 0
-    assert out.read_text() == (f"earlier=1\nwork={work}\ntarget_build=263.1\ntarget_version=2026.3\n"
-                               "paused_pr=\npaused_head=\n")
-    assert f"work={work} target_build=263.1" in capsys.readouterr().out
+    assert f"work={work} target_build=263.1 target_version=2026.3 paused_pr=" in capsys.readouterr().out
+    assert not out.exists()
 
 
-def test_detect_pins_a_paused_pr_for_start(tmp_path, monkeypatch):
+def test_detect_names_the_paused_pr_it_would_pick(monkeypatch, capsys):
     monkeypatch.setattr(run, "detect_target", lambda inp: {
         "status": "running", "target_build": "263.1", "target_version": "2026.3",
         "resume": {"number": 7, "url": "u", "head": "a" * 40}, "history": []})
-    out = tmp_path / "github_output"
-    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     monkeypatch.setattr(sys, "argv", ["run.py", "detect", "--repo", ".", "--paused", "due"])
     run.main()
-    assert out.read_text().endswith(f"paused_pr=7\npaused_head={'a' * 40}\n")
+    assert "paused_pr=7" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("extra", [["--paused", "due"], ["--auto-gate", "--verify-only", "--paused", "due"],
-                                   ["--auto-gate", "--paused-pr", "7"]])
-def test_resuming_needs_the_auto_gate_and_both_pins(monkeypatch, extra):
+@pytest.mark.parametrize("extra", [["--paused", "due"], ["--auto-gate", "--verify-only", "--paused", "due"]])
+def test_resuming_needs_the_auto_gate(monkeypatch, extra):
     monkeypatch.setattr(sys, "argv", ["run.py", "start", "--repo", ".", *extra])
     with pytest.raises(SystemExit) as e:
         run.main()
@@ -55,7 +50,6 @@ def test_detect_and_start_decide_on_the_same_input(monkeypatch, tmp_path):
     seen = {}
     monkeypatch.setattr(run, "detect_target", lambda inp: seen.setdefault("detect", inp) and {"history": []})
     monkeypatch.setattr(run, "drive", lambda graph, inp, config, interactive: seen.setdefault("start", inp) and "done")
-    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     monkeypatch.setattr(sys, "argv", ["run.py", "detect", *ARGS])
     run.main()
     monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", *ARGS, "--auto-gate"])
@@ -75,7 +69,6 @@ def test_detect_retries_a_transient_failure(monkeypatch):
         return {"status": "running", "history": []}
 
     monkeypatch.setattr(run, "detect_target", flaky)
-    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     assert run.detect({}, wait=0) is True and len(calls) == 2
 
 

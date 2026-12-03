@@ -441,9 +441,8 @@ def labelled_prs(label: str, cwd: str | Path | None, repo: str | None = None) ->
     return sorted(prs, key=lambda p: p["number"])
 
 
-def pr_view(number: int, cwd: str | Path | None, repo: str | None = None) -> dict:
-    out = sh_stdout(["gh", "pr", "view", str(number), "--json", _PR_FIELDS, *(["--repo", repo] if repo else [])],
-                    cwd=cwd, timeout=300)
+def pr_view(number: int, cwd: str | Path | None) -> dict:
+    out = sh_stdout(["gh", "pr", "view", str(number), "--json", _PR_FIELDS], cwd=cwd, timeout=300)
     return json.loads(out)
 
 

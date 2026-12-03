@@ -45,6 +45,12 @@ def main(monkeypatch, *argv) -> int:
 TARGET = ["--target-build", "263.1", "--target-version", "2026.3"]
 
 
+def paused_only(monkeypatch, pr):
+    """`--paused any` finds `pr` as the only paused draft, and no build to check before it."""
+    monkeypatch.setattr(nodes, "_detect_build", lambda s: {"status": "already_handled", "history": []})
+    monkeypatch.setattr(nodes, "labelled_prs", lambda label, cwd, repo=None: [pr])
+
+
 def test_a_prepared_run_continues_offline_and_publishes_from_the_rebuilt_repo(plugin, monkeypatch, tmp_path):
     checkout, remote = plugin
     monkeypatch.chdir(tmp_path)  # a relative --out is the caller's, not the plugin checkout's
@@ -130,12 +136,11 @@ def test_a_resumed_pr_reaches_compute_with_its_merge_and_progress(plugin, monkey
     block = pause.render(pause.Paused(
         build="263.1", version="2026.3", channel="release", also_fix=["deprecated"], attempts=2, role="time", cli="",
         reason="r", resets_at=None, paused_at=pause.now() - 3600, head=head, goal_baseline=3, goal_count=2))
-    monkeypatch.setattr(nodes, "pr_view", lambda n, cwd, repo=None: {
+    paused_only(monkeypatch, {
         "number": 7, "url": "https://x/pull/7", "state": "OPEN", "isDraft": True, "labels": [{"name": pause.LABEL}],
         "headRefName": "compat-cleanup/263.1", "headRefOid": head, "baseRefName": "main", "body": f"x\n\n{block}"})
     out = tmp_path / "prep"
-    main(monkeypatch, "prepare", "--repo", checkout, "--base", "main", "--paused-pr", 7, "--paused-head", head,
-         "--out", out)
+    main(monkeypatch, "prepare", "--repo", checkout, "--base", "main", "--paused", "any", "--out", out)
     record = prep.read(out)
     state = record["state"]
     assert record["head"] != head and record["branch_sha"] == head
@@ -167,7 +172,7 @@ def test_a_hand_over_is_published_by_prepare_and_leaves_no_record(plugin, monkey
                                       head="a" * 40))
     view = {"number": 7, "url": "https://x/pull/7", "state": "OPEN", "isDraft": True, "labels": [{"name": pause.LABEL}],
             "headRefName": "compat/263.1", "headRefOid": head, "baseRefName": "main", "body": f"x\n\n{block}"}
-    monkeypatch.setattr(nodes, "pr_view", lambda n, cwd, repo=None: view)
+    paused_only(monkeypatch, view)
     monkeypatch.setattr(publish, "pr_view", lambda n, cwd: view)
     monkeypatch.setattr(publish, "comments_text", lambda n, cwd: "")
     calls = []
@@ -178,8 +183,7 @@ def test_a_hand_over_is_published_by_prepare_and_leaves_no_record(plugin, monkey
     (out / prep.RECORD).write_text("{}")  # an earlier run's
     github_output = tmp_path / "github_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(github_output))
-    main(monkeypatch, "prepare", "--repo", checkout, "--base", "main", "--paused-pr", 7, "--paused-head", head,
-         "--out", out)
+    main(monkeypatch, "prepare", "--repo", checkout, "--base", "main", "--paused", "any", "--out", out)
     assert calls == [("comment", 7), ("label-", 7)] and not (out / prep.RECORD).exists()
     assert "work=false\nstatus=handed_over\npr_url=https://x/pull/7\n" in github_output.read_text()
 
@@ -318,7 +322,7 @@ def test_a_checked_pr_pushes_the_bundled_commit_with_its_own_text(plugin, monkey
 @pytest.mark.parametrize("case, why", [
     ("sha", "not the recorded"), ("orphan", "doesn't build on"), ("tag", "only on the prepared base"),
     ("kind", "doesn't fit a new run"), ("guards", "since-build changed"), ("ci", "CI config touched"),
-    ("title", "title is over"), ("verify_only", "verify-only"),
+    ("title", "title is over"), ("verify_only", "verify-only"), ("no_bundle", "needs the run's bundle"),
 ])
 def test_a_write_that_doesnt_fit_the_prepared_run_is_refused(plugin, monkeypatch, tmp_path, gh, case, why):
     checkout, remote = plugin
@@ -330,6 +334,8 @@ def test_a_write_that_doesnt_fit_the_prepared_run_is_refused(plugin, monkeypatch
     edit = {"guards": {"gradle.properties": "pluginSinceBuild = 263\npluginUntilBuild =\n"},
             "ci": {".github/workflows/ci.yml": "on: push\n"}}.get(case)
     intent, bundle, sha = forge(tmp_path, out, record, edit=edit, orphan=case == "orphan", **fields)
+    if case == "no_bundle":  # `publish --bundle` names a file the run didn't write
+        bundle.unlink()
     assert why in checked_publish(monkeypatch, tmp_path, out, intent, bundle)
     assert not git(remote, "branch", "--list", "compat/263.1") and not gh
     assert sh(["git", "rev-parse", "-q", "--verify", "refs/tags/compat-checked/263.1"], cwd=remote)[0] != 0
@@ -399,8 +405,8 @@ def resumed_prepared(plugin, monkeypatch, tmp_path, attempts=1):
     pr = {"number": 7, "url": "https://github.com/o/r/pull/7", "state": "OPEN", "isDraft": True,
           "labels": [{"name": pause.LABEL}], "headRefName": "compat/263.1", "headRefOid": head, "baseRefName": "main",
           "body": f"x\n\n{block}"}
-    monkeypatch.setattr(nodes, "pr_view", lambda n, cwd, repo=None: pr)
-    record, out = prepared(plugin, monkeypatch, tmp_path, "--paused-pr", 7, "--paused-head", head)
+    paused_only(monkeypatch, pr)
+    record, out = prepared(plugin, monkeypatch, tmp_path, "--paused", "any")
     return record, out, pr
 
 
@@ -475,7 +481,9 @@ def test_a_checked_resumed_write_takes_the_pr_and_lease_from_the_record(plugin, 
     assert bodies[-1].endswith(publish.done_marker(run_id))
 
 
-def test_checked_publishing_takes_all_its_arguments(monkeypatch):
+@pytest.mark.parametrize("given", [[], ["--prep", "p"]])
+def test_checked_publishing_takes_all_its_arguments(monkeypatch, capsys, given):
+    """No unchecked publish: a write recorded beside agent-edited code is rebuilt from prepare's record."""
     with pytest.raises(SystemExit) as e:
-        main(monkeypatch, "publish", "--intent", "i.json", "--prep", "p")
-    assert e.value.code == 2
+        main(monkeypatch, "publish", "--intent", "i.json", *given)
+    assert e.value.code == 2 and "are required" in capsys.readouterr().err

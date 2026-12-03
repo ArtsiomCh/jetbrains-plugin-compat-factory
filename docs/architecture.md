@@ -47,8 +47,8 @@ codes (0 done, 1 `goal_not_met` / `agent_unavailable` / `out_of_time` / `verify_
 **Detect.** `detect_target` picks the target: the latest build on the channel (or `--target-build`), skipped
 when its tag or a PR from its branch exists or a same-version compat PR is open ([Targets](design.md#targets-every-new-build-recorded-per-build)).
 A cleanup run (`also_fix`) uses its own branch prefix and skips only an open cleanup PR. With nothing new and
-`resume_mode` set, it picks a paused draft instead (`_pick_paused`), or the one pinned with `--paused-pr`
-(`resume_pr`). `run.py detect` runs the same node alone: a preview of what a run would pick.
+`resume_mode` set, it picks a paused draft instead (`_pick_paused`).
+`run.py detect` runs the same node alone: a preview of what a run would pick.
 
 **Prepare and bump.** `prepare_worktree` makes a fresh git worktree next to the plugin repo
 (`.compat-worktrees/<repo>-[cleanup-]<build>`) from `origin/<base>`, or, when resuming, from the paused PR's
@@ -69,7 +69,7 @@ answers it. On CI (`auto_gate`) an approval goes straight to `open_pr`. `open_pr
 branch with a lease and open a PR (escalations as drafts); the body comes from `_pr_body` (review, usages
 removed and left, the factory log). `no_changes` pushes the `compat-checked/<build>` tag on CI. Each of
 these nodes, `pause` and `hand_over` describe their GitHub write as a `publish.Intent`, which `_publish`
-carries out ([publish.py](../factory/publish.py)) or, given `--intent`, records for `run.py publish`.
+carries out ([publish.py](../factory/publish.py)) or, in a run continued from `prepare` with `--intent`, records for `run.py publish`.
 A run can also be split at the other end: `run.py prepare` runs the graph up to `bump_versions` and leaves
 a record and a bundle, and `start --from-prep` seeds a new thread with that state
 (`update_state(..., as_node="prepare_worktree")`), so the graph's own route continues it

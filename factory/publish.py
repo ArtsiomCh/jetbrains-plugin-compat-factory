@@ -1,8 +1,8 @@
 """The run's one GitHub write, as data (docs/design.md, "Publishing"). Every write is a terminal node's: a
 new PR (open_pr, escalate, a first pause), a resumed PR finished or paused again, a hand-over, or the
-checked tag. The node describes it as an Intent; execute() does it, in the node for local runs, or later
-from the recorded file (`run.py publish`), which lets publishing move to a job that runs no agent-edited
-code. Today that step runs in the same job."""
+checked tag. The node describes it as an Intent; execute() does it, in the node for local runs, or, for a
+run continued from `prepare`, from the recorded file in a job that runs no agent-edited code
+(`run.py publish`, rebuilt by checked())."""
 from __future__ import annotations
 
 import json

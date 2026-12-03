@@ -140,15 +140,6 @@ def test_a_paused_pr_the_factory_gives_up_is_handed_over(picking, entry, why):
     assert update["status"] == "running" and why in update["hand_over"]
 
 
-def test_start_rechecks_the_pinned_pr(monkeypatch, tmp_path):
-    monkeypatch.setattr(pause, "now", lambda: NOW)
-    entry = pr(p=block(resets_at=NOW + 30))  # detect chose it a moment before the reset: still taken
-    monkeypatch.setattr(nodes, "pr_view", lambda n, cwd, repo=None: entry)
-    state = {"repo_path": str(tmp_path), "resume_pr": 7, "resume_head": SHA_A, "base_branch": "main"}
-    assert nodes.detect_target(state)["resume"]["number"] == 7
-    assert nodes.detect_target({**state, "resume_head": SHA_C})["status"] == "already_handled"  # pushed since
-
-
 # ---------------------------------------------------------------- the resumed worktree
 
 def git(cwd, *args):

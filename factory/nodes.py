@@ -25,8 +25,8 @@ from .publish import LABEL_TEXT, checked_tag
 from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError,
                        build_scripts_changed, branch_prs, bump_gradle_properties, branch_of, build_tuple,
                        commit_all, commits_ahead, discard_changes, get_prop, goal_texts, guard_checks, handles_build,
-                       has_blocking, has_label, head_sha, ignored, labelled_prs, open_prs, reason_for,
-                       parse_verifier_reports, pr_view, remote_ref_exists, sh, sh_stdout,
+                       has_blocking, head_sha, ignored, labelled_prs, open_prs, reason_for,
+                       parse_verifier_reports, remote_ref_exists, sh, sh_stdout,
                        stage_all, tail, target_verified, untrusted_env, verified_builds, verified_ides)
 
 WORK_ROOT = Path(os.environ.get("FACTORY_WORK_ROOT", "/tmp/compat-factory"))
@@ -61,14 +61,12 @@ def _same_ide_version(head_ref: str, build: str) -> bool:
 
 def detect_target(state):
     """New work first; with none, a paused draft whose limit has reset (resume_mode, nightly and empty
-    manual CI runs). resume_pr: a paused PR an earlier `run.py detect` chose (`--paused-pr`), pinned
-    with the head it saw. Also the run's id, here so every way into the graph has one before any write (publish.done_marker)."""
+    manual CI runs). Also the run's id, here so every way into the graph has one before any write
+    (publish.done_marker)."""
     return {**_detect(state), "run_id": state.get("run_id") or publish.new_op()}
 
 
 def _detect(state):
-    if state.get("resume_pr"):
-        return _pinned_resume(state)
     found = _detect_build(state)
     if found["status"] == "running" or not state.get("resume_mode"):
         return found
@@ -122,17 +120,6 @@ def _pick_paused(state) -> dict | None:
             if update := _resume_update(pr, _base(state), pause_mod.now(), any_time):
                 return update
     return None
-
-
-def _pinned_resume(state) -> dict:
-    """The PR an earlier detect chose, checked again: it may have changed hands since."""
-    repo_url = state.get("repo_url")
-    pr = pr_view(state["resume_pr"], None if repo_url else _repo(state), repo_url)
-    if (pr["state"] != "OPEN" or not pr.get("isDraft") or not has_label(pr, pause_mod.LABEL)
-            or pr["headRefOid"] != state.get("resume_head")):
-        return {"status": "already_handled", "history": [f"Paused PR {pr['url']} changed since detect; left as it is"]}
-    # any_time: that detect decided it's due; it may have been seconds before the reset.
-    return _resume_update(pr, _base(state), pause_mod.now(), any_time=True)
 
 
 def _detect_build(state):

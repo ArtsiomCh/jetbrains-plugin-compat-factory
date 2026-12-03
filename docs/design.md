@@ -303,7 +303,7 @@ reviewer works in a clean checkout of HEAD.
 **Publishing is the run's last step, as data** ([publish.py](../factory/publish.py)). A run makes its GitHub
 writes in one terminal node: a new PR (opened, escalated, or a first pause), a resumed PR finished or paused
 again, a hand-over, or the checked tag. The node describes them as one intent: what to push, which PR, title,
-body, labels and the pause block. A local run carries it out at once. CI records it (`run.py start --intent`)
+body, labels and the pause block. A local run carries it out at once. CI records it (`run.py start --from-prep --intent`)
 and carries it out in a later job that runs no plugin code (`run.py publish`, checked as below), with the
 same retries; the notify step reads that step's outputs. The status comes from the kind of write, not from
 the record. The commit pushed is the one recorded, not whatever the worktree holds then. A resumed PR's

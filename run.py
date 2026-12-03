@@ -3,16 +3,15 @@
 
   python run.py start  --repo ../my-plugin --base main   # detect latest IDE, run, ask at the gate
   python run.py start  --repo ../my-plugin --base main --target-build 253.28294.334 --target-version 2025.3
-  python run.py start  --repo . --auto-gate   # CI: no prompt; merging the PR is the gate
+  python run.py start  --repo . --auto-gate   # unattended: no prompt; merging the PR is the gate
   python run.py start  --repo ../my-plugin --base main --no-wait   # pause at the gate and exit
   python run.py start  --repo ../my-plugin --base main --also-fix deprecated   # manual cleanup run
   python run.py resume --thread <id> --action approve|revise|reject|retry_review [--note "..."]
-  python run.py start  --repo . --auto-gate --paused due   # CI: continue a paused draft when nothing is new
+  python run.py start  --repo . --auto-gate --paused due   # continue a paused draft when nothing is new
   python run.py detect --repo . --base main   # a preview: is there work? Prints work=true|false
-  python run.py start  --repo . --auto-gate --intent w.json   # CI: record the GitHub write instead of doing it ...
-  python run.py publish --intent w.json                         # ... and do it in a later step
   python run.py prepare --repo . --paused due --out prep/   # detect, fetch, worktree: the part that needs GitHub ...
-  python run.py start --from-prep prep/ --repo work/plugin --auto-gate --intent w.json   # ... the rest, offline
+  python run.py start --from-prep prep/ --repo work/plugin --auto-gate --intent w.json   # ... the rest, offline ...
+  python run.py publish --intent w.json --prep prep/ --bundle w.json.bundle --repo pub/plugin   # ... its write, checked
 
 Exit codes: 0 done (including a PR, a draft escalation, a pause, a hand-over or a recorded write), 1 goal_not_met (--also-fix removed
 nothing), agent_unavailable or out_of_time (the coder's usage limit or the CI job's time ran out
@@ -93,7 +92,7 @@ def drive(graph, inp, config, interactive: bool) -> str | None:
                 print(f"\nstatus={status} build_ok={final.get('build_ok')} thread={thread}")
                 return status
             print(f"\nstatus={final.get('status')} pr={final.get('pr_url', '-')} thread={thread}")
-            # For the workflow's "Notify the maintainer" step.
+            # For the hub's compute job: publish_pending decides whether its publish job runs.
             step_output({"status": final.get("status", ""), "pr_url": final.get("pr_url", "")})
             return final.get("status")
 
@@ -121,42 +120,33 @@ def retried(name: str, call, attempts: int = 3, wait: float = 5.0):
 
 def detect(inp: dict, attempts: int = 3, wait: float = 5.0) -> bool:
     """The graph's first node alone, without Gradle, agents or a checkpoint: a preview of what a run
-    would pick. Appends work, the build it found and any paused PR to $GITHUB_OUTPUT when set, so a
-    later `start --target-build --paused-pr --paused-head` takes that same choice even if a newer
-    build ships in between."""
+    would pick (a build, a cleanup, a paused PR). Reads GitHub and the releases feed; writes nothing."""
     update = retried("detect_target", lambda: detect_target(inp), attempts, wait)
     for line in update.get("history", []):
         print(f"[detect_target] {line}")
     work = update.get("status") == "running"
-    resume = update.get("resume") or {}
     outputs = {"work": str(work).lower(), "target_build": update.get("target_build", ""),
                "target_version": update.get("target_version", ""),
-               # The paused PR to continue (or hand over), pinned with the head seen here.
-               "paused_pr": str(resume.get("number", "")), "paused_head": resume.get("head", "")}
+               "paused_pr": str((update.get("resume") or {}).get("number", ""))}
     print(" ".join(f"{k}={v}" for k, v in outputs.items()))
-    step_output(outputs)
     return work
 
 
-def publish_recorded(path: str, checked: tuple[Path, Path, Path] | None = None, attempts: int = 3,
+def publish_recorded(path: str, prep_dir: Path, bundle: Path, repo: Path, attempts: int = 3,
                      wait: float = 5.0) -> str:
-    """Does the GitHub write `start --intent` recorded. Writes status and pr_url to $GITHUB_OUTPUT, as
-    drive does for a run that published itself. checked (prep dir, the run's bundle, a new repo dir):
-    the write of a run continued from `prepare`, rebuilt from prepare's record (publish.checked)."""
-    lease = None
-    if checked:
-        prep_dir, bundle, repo = checked
-        record = prep.read(prep_dir)
-        try:
-            intent = publish.load(path)
-        except (OSError, ValueError) as e:
-            raise publish.Refused(f"the recorded write is unusable: {e}") from e
-        prep.materialize(record, prep_dir, repo.resolve(), None)
-        if name := prep.github_repo(record["origin"]):
-            os.environ["GH_REPO"] = name  # gh's repository, whatever the checkout's remotes say
-        intent, lease = publish.checked(intent, record, repo.resolve(), bundle if bundle.exists() else None)
-    else:
+    """Does the GitHub write a run continued from `prepare` recorded (`start --from-prep --intent`),
+    rebuilt from prepare's record in a new repository (publish.checked). Writes status and pr_url to
+    $GITHUB_OUTPUT, as drive does for a run that published itself."""
+    record = prep.read(prep_dir)
+    try:
         intent = publish.load(path)
+    except (OSError, ValueError) as e:
+        raise publish.Refused(f"the recorded write is unusable: {e}") from e
+    prep.materialize(record, prep_dir, repo.resolve(), None)
+    if name := prep.github_repo(record["origin"]):
+        os.environ["GH_REPO"] = name  # gh's repository, whatever the checkout's remotes say
+    # No bundle for a write that pushes no commit (a tag, a hand-over).
+    intent, lease = publish.checked(intent, record, repo.resolve(), bundle if bundle.exists() else None)
     update = retried("publish", lambda: publish.execute(intent, lease), attempts, wait)
     for line in update["history"]:
         print(f"[publish] {line}")
@@ -281,28 +271,25 @@ def main() -> int:
                    help="stop after verify and print the problems: no agent, no review, no push or PR")
     s.add_argument("--no-wait", action="store_true")
     s.add_argument("--thread")
-    s.add_argument("--paused-pr", type=int, help="the paused PR `detect` chose (its paused_pr output)")
-    s.add_argument("--paused-head", help="the head `detect` saw on it (its paused_head output)")
     s.add_argument("--intent", metavar="FILE",
-                   help="CI: record the run's GitHub write (PR, pause, hand-over, tag) here for `publish` "
-                        "instead of doing it; the run ends with status publish_pending")
+                   help="with --from-prep: record the run's GitHub write (PR, pause, hand-over, tag) here for "
+                        "`publish` instead of doing it; the run ends with status publish_pending")
     s.add_argument("--from-prep", metavar="DIR",
                    help="continue what `prepare` left in DIR, in a new repository at --repo; the target "
                         "comes from DIR. Needs --auto-gate and --intent: nothing here reaches GitHub")
 
     p = sub.add_parser("prepare")
     add_target_args(p, base=None)
-    p.add_argument("--paused-pr", type=int, help="the paused PR `detect` chose (its paused_pr output)")
-    p.add_argument("--paused-head", help="the head `detect` saw on it (its paused_head output)")
     p.add_argument("--verify-only", action="store_true", help="the continuing run stops after verify")
     p.add_argument("--out", required=True, metavar="DIR", help="where the record and the bundle go")
 
     pb = sub.add_parser("publish")
-    pb.add_argument("--intent", required=True, metavar="FILE", help="what `start --intent` recorded")
-    pb.add_argument("--prep", metavar="DIR", help="a run continued from `prepare`: its record, which decides "
-                                                  "what may be published (with --bundle and --repo)")
-    pb.add_argument("--bundle", metavar="FILE", help="the bundle `start --from-prep` wrote next to the intent")
-    pb.add_argument("--repo", metavar="DIR", help="a new directory to rebuild the repository in")
+    pb.add_argument("--intent", required=True, metavar="FILE", help="what `start --from-prep --intent` recorded")
+    pb.add_argument("--prep", required=True, metavar="DIR",
+                    help="the prepared run's directory: its record decides what may be published")
+    pb.add_argument("--bundle", required=True, metavar="FILE",
+                    help="the bundle `start --from-prep` wrote next to the intent (absent when nothing is pushed)")
+    pb.add_argument("--repo", required=True, metavar="DIR", help="a new directory to rebuild the repository in")
 
     r = sub.add_parser("resume")
     r.add_argument("--thread", required=True)
@@ -319,19 +306,20 @@ def main() -> int:
             parse_spec(os.environ.get(var) or "claude")
         except ValueError as e:
             ap.error(f"{var}: {e}")
-    if args.cmd in ("start", "prepare") and (args.paused or args.paused_pr):
+    if args.cmd in ("start", "prepare") and args.paused:
         # A paused PR is continued without a gate: merging it is the maintainer's.
-        if (args.cmd == "start" and not args.auto_gate) or args.verify_only:
-            ap.error("--paused and --paused-pr need --auto-gate and no --verify-only")
-        if bool(args.paused_pr) != bool(args.paused_head):
-            ap.error("--paused-pr and --paused-head go together")
-    if args.cmd == "start" and args.intent and not args.auto_gate:
-        ap.error("--intent needs --auto-gate")  # an interactive run publishes at its gate's answer
+        if args.verify_only:
+            ap.error("--paused can't go with --verify-only")
+        if args.cmd == "start" and not args.auto_gate:
+            ap.error("--paused needs --auto-gate")
+    if args.cmd == "start" and args.intent and not args.from_prep:
+        # Only a prepared run's write can be checked when it's published (publish.checked).
+        ap.error("--intent needs --from-prep")
     record = None
     if args.cmd == "start" and args.from_prep:
         if not (args.auto_gate and args.intent):
             ap.error("--from-prep needs --auto-gate and --intent: the continuing run has no GitHub access")
-        if (args.target_build or args.target_version or args.also_fix or args.paused or args.paused_pr
+        if (args.target_build or args.target_version or args.also_fix or args.paused
                 or args.verify_only or (args.base, args.product, args.channel) != ("main", "IIU", "release")):
             ap.error("with --from-prep, the base, the target, the paused PR and --verify-only come from the "
                      "prepared run")
@@ -343,15 +331,10 @@ def main() -> int:
         # detect_target's run_id travels in the record: the continuing run's write is this run's.
         inp = {**target_input(args),
                "base_branch": args.base or retried("default_branch", lambda: default_branch(args.repo))}
-        if args.paused_pr:
-            inp.update(resume_pr=args.paused_pr, resume_head=args.paused_head)
         prepare_run(inp, Path(args.out), args.verify_only)
         return 0
     if args.cmd == "publish":
-        given = [args.prep, args.bundle, args.repo]
-        if any(given) and not all(given):
-            ap.error("--prep, --bundle and --repo go together")
-        publish_recorded(args.intent, tuple(map(Path, given)) if all(given) else None)
+        publish_recorded(args.intent, Path(args.prep), Path(args.bundle), Path(args.repo))
         return 0
     with SqliteSaver.from_conn_string(args.db) as saver:
         verify_only = args.cmd == "start" and (args.verify_only or bool(record and record["verify_only"]))
@@ -371,16 +354,13 @@ def main() -> int:
                 # An earlier run's write must not be published for this one, which may end without any.
                 # After the thread check: a refused start keeps a write still waiting for `publish`.
                 Path(args.intent).unlink(missing_ok=True)
-                if record:
-                    result_bundle(args.intent).unlink(missing_ok=True)
+                result_bundle(args.intent).unlink(missing_ok=True)
                 options["intent_file"] = str(Path(args.intent).resolve())
             if record:
                 seed(graph, config, record, Path(args.from_prep), Path(args.repo).resolve(), options)
                 inp = None
             else:
                 inp = {**target_input(args), **options, "history": []}
-                if args.paused_pr:
-                    inp.update(resume_pr=args.paused_pr, resume_head=args.paused_head)
             status = drive(graph, inp, config, interactive=not (args.no_wait or args.auto_gate))
             if record and status == publish.PENDING:
                 bundle_result(Path(args.intent), Path(args.repo).resolve())

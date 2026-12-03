@@ -87,35 +87,43 @@ def test_execute_refuses_a_write_outside_the_factorys_refs_before_any_git_call(m
     assert calls == []
 
 
-def test_start_with_an_intent_needs_the_auto_gate(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["run.py", "start", "--repo", ".", "--intent", "i.json"])
+@pytest.mark.parametrize("extra", [["--auto-gate"], []])
+def test_only_a_prepared_run_records_its_write(monkeypatch, capsys, extra):
+    """An intent recorded beside a run that also reached GitHub couldn't be checked against prepare's record."""
+    monkeypatch.setattr(sys, "argv", ["run.py", "start", "--repo", ".", *extra, "--intent", "i.json"])
     with pytest.raises(SystemExit) as e:
         run.main()
-    assert e.value.code == 2
+    assert e.value.code == 2 and "--intent needs --from-prep" in capsys.readouterr().err
 
 
-def test_start_drops_an_earlier_runs_intent(monkeypatch, tmp_path):
+def from_prep(monkeypatch, tmp_path, intent, *extra):
+    monkeypatch.setattr(run.prep, "read", lambda d: {"verify_only": False})
+    monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", "--from-prep", "p",
+                                      "--repo", str(tmp_path / "w"), "--auto-gate", "--intent", str(intent), *extra])
+
+
+def test_start_drops_an_earlier_runs_intent_and_bundle(monkeypatch, tmp_path):
     stale = tmp_path / "intent.json"
     stale.write_text("{}")
+    run.result_bundle(stale).write_text("")
     seen = {}
 
-    def drive(graph, inp, config, interactive):
-        seen["exists"], seen["inp"] = stale.exists(), inp
-        return "already_handled"
+    def seed(graph, config, record, prep_dir, repo, options):
+        seen["left"] = [p.exists() for p in (stale, run.result_bundle(stale))]
+        seen["options"] = options
 
-    monkeypatch.setattr(run, "drive", drive)
-    monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", "--repo", ".",
-                                      "--auto-gate", "--intent", str(stale)])
+    monkeypatch.setattr(run, "seed", seed)
+    monkeypatch.setattr(run, "drive", lambda graph, inp, config, interactive: "already_handled")
+    from_prep(monkeypatch, tmp_path, stale)
     assert run.main() == 0
-    assert seen["exists"] is False and seen["inp"]["intent_file"] == str(stale.resolve())
+    assert seen["left"] == [False, False] and seen["options"]["intent_file"] == str(stale.resolve())
 
 
 def test_a_refused_start_keeps_a_waiting_intent(monkeypatch, tmp_path):
     pending = tmp_path / "intent.json"
     pending.write_text("{}")
     monkeypatch.setattr(run, "thread_exists", lambda saver, config: True)
-    monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", "--repo", ".",
-                                      "--auto-gate", "--intent", str(pending), "--thread", "t1"])
+    from_prep(monkeypatch, tmp_path, pending, "--thread", "t1")
     with pytest.raises(SystemExit):
         run.main()
     assert pending.exists()
@@ -124,6 +132,10 @@ def test_a_refused_start_keeps_a_waiting_intent(monkeypatch, tmp_path):
 def test_publish_does_the_recorded_write_and_reports_it(monkeypatch, tmp_path, capsys):
     path = tmp_path / "intent.json"
     publish.record(publish.Intent(kind="tag", worktree=".", done="pushed tag", sha=SHA, tag="compat-checked/263.1"), path)
+    monkeypatch.setattr(run.prep, "read", lambda d: {"origin": "/local/remote.git"})
+    monkeypatch.setattr(run.prep, "materialize", lambda record, prep_dir, repo, wt: None)
+    monkeypatch.setattr(publish, "checked", lambda intent, record, repo, bundle: (intent, None) if bundle is None
+                        else pytest.fail("an absent bundle file must reach checked() as None"))
     tries = []
 
     def execute(intent, lease=None):
@@ -136,7 +148,8 @@ def test_publish_does_the_recorded_write_and_reports_it(monkeypatch, tmp_path, c
     monkeypatch.setattr(run.time, "sleep", lambda s: None)
     out = tmp_path / "github_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
-    monkeypatch.setattr(sys, "argv", ["run.py", "publish", "--intent", str(path)])
+    monkeypatch.setattr(sys, "argv", ["run.py", "publish", "--intent", str(path), "--prep", "p",
+                                      "--bundle", str(tmp_path / "none.bundle"), "--repo", str(tmp_path / "r")])
     assert run.main() == 0
     assert len(tries) == 2 and tries[1].tag == "compat-checked/263.1"
     assert out.read_text() == "status=already_compatible\npr_url=\n"
