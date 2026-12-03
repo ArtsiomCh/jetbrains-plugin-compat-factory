@@ -30,10 +30,10 @@ def state(**over):
 ])
 def test_each_write_round_trips_and_names_its_status(head, tmp_path, node, extra, status):
     path = tmp_path / "intent.json"
-    update = getattr(nodes, node)(state(intent_file=str(path), **extra))
+    update = getattr(nodes, node)(state(intent_file=str(path), run_id="a" * 32, **extra))
     assert update["status"] == publish.PENDING
     intent = publish.load(path)
-    assert publish.status(intent) == status
+    assert publish.status(intent) == status and intent.op == "a" * 32  # every kind names its run
     publish.record(intent, path)
     assert publish.load(path) == intent  # recorded again (a NET_RETRY): replaced, not appended
 

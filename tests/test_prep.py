@@ -274,7 +274,8 @@ def forge(tmp_path, out, record, edit=None, orphan=False, **fields):
     sha = git(wt, "rev-parse", "HEAD")
     bundle = tmp_path / "forge" / "result.bundle"
     git(work, "bundle", "create", str(bundle), f"refs/heads/{record['branch']}")
-    values = {"kind": "pr", "worktree": "/elsewhere", "done": "::error::injected", "sha": sha, "op": "f" * 32,
+    values = {"kind": "pr", "worktree": "/elsewhere", "done": "::error::injected", "sha": sha,
+              "op": record["state"]["run_id"],
               "branch": record["branch"], "base": "main", "title": "Compatibility", "body": "b", **fields}
     intent = tmp_path / "forge" / "intent.json"
     publish.record(publish.Intent(**values), intent)
@@ -323,6 +324,7 @@ def test_a_checked_pr_pushes_the_bundled_commit_with_its_own_text(plugin, monkey
     ("sha", "not the recorded"), ("orphan", "doesn't build on"), ("tag", "only on the prepared base"),
     ("kind", "doesn't fit a new run"), ("guards", "since-build changed"), ("ci", "CI config touched"),
     ("title", "title is over"), ("verify_only", "verify-only"), ("no_bundle", "needs the run's bundle"),
+    ("other_run", "another run's"), ("no_run_id", "has no run id"), ("tag_build", "isn't the prepared target's tag"),
 ])
 def test_a_write_that_doesnt_fit_the_prepared_run_is_refused(plugin, monkeypatch, tmp_path, gh, case, why):
     checkout, remote = plugin
@@ -330,7 +332,11 @@ def test_a_write_that_doesnt_fit_the_prepared_run_is_refused(plugin, monkeypatch
     fields = {"sha": {"sha": record["base_sha"]},  # not what the bundle holds
               "tag": {"kind": "tag", "tag": "compat-checked/263.1"},  # at the run's commit, not the base
               "kind": {"kind": "resumed", "number": 7, "lease": record["base_sha"]},
-              "title": {"title": "t" * 300}}.get(case, {})
+              "title": {"title": "t" * 300},
+              "other_run": {"op": "f" * 32},  # an earlier run's file next to this record
+              "no_run_id": {"op": ""},
+              # Another build's tag on the same base: two builds' runs can share one.
+              "tag_build": {"kind": "tag", "sha": record["base_sha"], "tag": "compat-checked/263.2"}}.get(case, {})
     edit = {"guards": {"gradle.properties": "pluginSinceBuild = 263\npluginUntilBuild =\n"},
             "ci": {".github/workflows/ci.yml": "on: push\n"}}.get(case)
     intent, bundle, sha = forge(tmp_path, out, record, edit=edit, orphan=case == "orphan", **fields)
@@ -475,9 +481,7 @@ def test_a_checked_resumed_write_takes_the_pr_and_lease_from_the_record(plugin, 
     assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
     assert viewed == [7] and {n for _, n in calls} == {7, "7"}
     assert git(remote, "rev-parse", "compat/263.1") == sha
-    # The done marker carries prepare's run id, not the one the run wrote ("f" * 32).
-    run_id = record["state"]["run_id"]
-    assert len(run_id) == 32 and run_id != "f" * 32
+    run_id = record["state"]["run_id"]  # the done marker's: prepare's run id
     assert bodies[-1].endswith(publish.done_marker(run_id))
 
 

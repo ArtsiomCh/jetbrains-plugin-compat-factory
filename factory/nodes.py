@@ -1,6 +1,7 @@
 """Graph nodes. Each takes the state and returns a partial update."""
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import os
 import re
@@ -854,7 +855,8 @@ def _publish(state, intent: publish.Intent, **update) -> dict:
     """The run's one GitHub write, done here, or recorded for `run.py publish` when the run has an
     intent_file (CI). `update`: the node's own fields, kept unless the write found the PR not ours."""
     if path := state.get("intent_file"):
-        publish.record(intent, path)
+        # Every kind carries the run's id, so the publisher can tell this run's write from another's.
+        publish.record(dataclasses.replace(intent, op=intent.op or _op(state)), path)
         return {**update, "status": publish.PENDING, "history": [f"Recorded the {intent.kind} write for run.py publish"]}
     done = publish.execute(intent)
     return done if done["status"] == "already_handled" else {**update, **done}

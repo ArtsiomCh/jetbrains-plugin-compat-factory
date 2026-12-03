@@ -45,7 +45,8 @@ class Intent:
     number: int = 0         # resumed, hand_over
     url: str = ""
     lease: str = ""         # resumed, hand_over: the PR head the run started from
-    op: str = ""            # resumed, hand_over: this write's id, in its done marker (done_marker)
+    op: str = ""            # the run's id: in a resumed or hand-over write's done marker (done_marker); every
+                            # recorded write has it, and checked() takes only the prepared run's
     block: str | None = None  # resumed: the state block to leave; None ends the pause (the label goes)
     progress: dict = field(default_factory=dict)  # resumed: see progress()
     ready: bool = False
@@ -310,6 +311,12 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
     state, resume = record["state"], record["state"].get("resume")
     if record["verify_only"]:
         raise Refused("a verify-only run publishes nothing")
+    # A write recorded by another run (an earlier one's file next to this record) could otherwise pass:
+    # a tag only needs the prepared base, which runs for two builds can share.
+    if not i.op:  # recorded before every write carried its run's id
+        raise Refused("the recorded write has no run id; rerun from prepare")
+    if i.op != _run_id(record):
+        raise Refused("the recorded write is another run's: its id isn't the prepared run's")
     if i.kind not in (("resumed", "hand_over") if resume else ("pr", "tag")):
         raise Refused(f"a {i.kind} write doesn't fit a {'resumed' if resume else 'new'} run")
     for name, limit in (("title", MAX_TITLE), ("body", MAX_TEXT), ("comment", MAX_TEXT)):
@@ -327,6 +334,8 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
         if state.get("also_fix") or i.sha != base_sha:
             raise Refused("a checked tag goes only on the prepared base, and never from a cleanup run")
         tag = checked_tag(build)
+        if i.tag != tag:
+            raise Refused(f"{i.tag} isn't the prepared target's tag {tag}")
         return Intent(kind="tag", worktree=str(repo), sha=base_sha, tag=tag, done=f"Pushed tag {tag}"), None
     if i.kind == "hand_over":
         return Intent(kind="hand_over", worktree=str(repo), number=resume["number"], url=resume["url"],

@@ -333,9 +333,10 @@ git.
 - **Where it comes from:** the repository is rebuilt from prepare's bundle. The commit is taken from the
   run's bundle (`<intent>.bundle`) and must match the intent. Repository, branch, base, PR number, URL and
   leases come from the record: a new branch must still be where prepare saw it, or absent.
-- **What must fit:** the kind of write (a resumed run may only update its PR or hand it over, a new one may
-  only open a PR or tag), the commit building on the prepared one, a tag only on the prepared base and
-  never from a cleanup run.
+- **What must fit:** the run's id (every recorded write carries it, and it must be prepare's, so another
+  run's file is refused), the kind of write (a resumed run may only update its PR or hand it over, a new one
+  may only open a PR or tag), the commit building on the prepared one, a tag only for the prepared target, on
+  the prepared base, never from a cleanup run.
 - **Guards:** no push touching `.github/` or agent configuration, drafts included. All guards for a PR marked
   ready.
 - **Pause blocks** are rewritten with prepare's target, the pushed commit, and the first pause's time
