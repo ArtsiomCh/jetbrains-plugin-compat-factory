@@ -7,8 +7,8 @@ each decision. How the factory works now is in [design.md](design.md); open item
 ## Status (2026-12-03)
 
 Live from this repo's hub workflow since the cutover (2026-12-02, about 19:44 UTC), daily at 22:17 UTC for
-terminalinker and ga_helper, one after the other, with a GitHub App; their own workflows are disabled and wait
-for deletion (open item AE). A day with no new build ends after prepare's detect. Claude codes; Codex reviews
+terminalinker and ga_helper, one after the other, with a GitHub App; their own workflows, environments and
+tokens were deleted on 2026-12-03. A day with no new build ends after prepare's detect. Claude codes; Codex reviews
 on the hub's own ChatGPT login, Sol by default, Astra for a coder's `deep-review:` question, Luna near a limit.
 Publishing, the App's notify comments, a pause and a manual resume worked from the hub on 2026-12-03 (a replay
 of TerminaLinker PR 1, closed); not yet exercised: a scheduled run (the cron didn't fire on its first night),
@@ -24,6 +24,11 @@ Live repos: terminalinker (since 2026-11-20) and ga_helper (since 2026-11-26), f
 the 2026-12-02 cutover.
 
 ## Log
+
+### 2026-12-03: The per-repo setup is deleted; the hub is the only way to run the factory.
+Why: the hub has now published, paused and resumed (the entry below), which was the maintainer's condition for giving up the way back.
+What: terminalinker 6e46e53 and ga_helper c5f91a0 delete `.github/workflows/compat-factory.yml`; both `compat-factory` environments are deleted with their secrets (CLAUDE_CODE_OAUTH_TOKEN, CODEX_AUTH_JSON, CODEX_SECRET_WRITER_TOKEN, FACTORY_GH_TOKEN, FACTORY_READ_TOKEN, and terminalinker's CODEX_SAVE_PROBE). The maintainer deleted the per-repo fine-grained PATs and revoked the two older Claude setup-tokens, keeping the hub's (2026-12-02). The per-repo Codex logins were left alone: "log out of all devices" would also end the hub's.
+Rollback: none left. Running a plugin from its own repo again means restoring the workflow from `templates/`, new PATs and secrets, and a fresh Codex login for that repo (a copy of the hub's would break both).
 
 ### 2026-12-03: The hub's pause, publish and resume work end to end, shown on a replay of TerminaLinker PR 1.
 Why: the hub hadn't published yet (open item AD, closed by this entry), and the ga_helper pause test (hub run 46956755589, `also_fix=deprecated`, FACTORY_FAKE_LIMIT=reviewer) ended `goal_not_met` without a PR: the coder left both usages with reasons (no replacement exists on both 233 and 263). ga_helper's one override-only usage (`AnAction.actionPerformed`, new on 263) ends the same way: a local rehearsal on the factory's rendered first-attempt prompt, with the 233 and 263 sources, left it with a reason (`ActionUtil.performAction` is missing on 233, 233's siblings are deprecated on 263, `ActionManager.tryToExecute` drops the calling dialog's data context), as an independent check had concluded. Neither plugin had a cleanup that reaches a review.
