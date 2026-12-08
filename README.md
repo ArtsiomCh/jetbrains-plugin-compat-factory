@@ -1,17 +1,33 @@
-# plugin-compat-factory
+# jetbrains-plugin-compat-factory
 
-A LangGraph "software factory" that keeps a JetBrains plugin compatible with each new IDE build.
-When a new build ships, it widens `pluginUntilBuild`, builds, runs tests and the Plugin Verifier,
-has a coding agent fix whatever broke, reviews the change independently, and opens a PR that you merge.
-It runs nightly from this repository's GitHub Actions for every plugin repo listed in `plugins.yml`, with a
-GitHub App installed on them, or locally with a checkpointed human gate.
+[![tests](https://github.com/ArtsiomCh/jetbrains-plugin-compat-factory/actions/workflows/tests.yml/badge.svg)](https://github.com/ArtsiomCh/jetbrains-plugin-compat-factory/actions/workflows/tests.yml)
+
+A LangGraph "software factory" that keeps a JetBrains plugin compatible with new IDE builds. For the newest
+build on a channel, it widens `pluginUntilBuild` if needed, builds, runs the tests and the Plugin Verifier, and
+when something breaks, has a coding agent fix it and a second agent review the fix. The result is a PR that a
+human merges, or, when nothing needed changing, a tag that records the build as checked.
+
+## Who is trusted with what
+
+The design question is not "can an agent fix this" but "what is each party allowed to decide". On CI:
+
+| Party | Decides | Limited by |
+|---|---|---|
+| **Claude Code**, the coder | the fix, in its own git worktree, with the IntelliJ Platform sources of the target and the oldest supported build | a job with no repository token (`permissions: {}`): it can't push or call GitHub's API. It still has network access, and the code it edits runs in that job |
+| **Codex**, the reviewer | approve or request changes, in a fresh read-only session of another vendor's model | read-only tools in a clean checkout of the branch. The coder's commit messages reach it marked as data, not instructions; they can still argue, which is why a human merges |
+| **Hard guards**, plain Python | reject the diff outright: since-build or `failureLevel` changes, CI or agent-config edits, removed or disabled tests | nothing a model says: when they fail, no model review runs, and publishing checks them again outside the agents' job. They are line checks, so they catch the obvious cases and the reviewer covers the rest |
+| **Publish**, a separate job | push the recorded commit to a `compat/` or `compat-cleanup/` branch, open or update its PR, or push a `compat-checked/` tag | runs no plugin code, and refuses any other ref before any remote write. Its token could write more: that rule is the factory's, since private repos on GitHub Free have no branch protection |
+| **The maintainer** | the merge; in a local run, also approve or send the fix back with a note | nothing: the factory never merges or pushes to the default branch |
+
+Both agents run on their own subscription logins, not API keys, and are judged on the platform's intent, not
+only on a clean verifier run. [What that took](docs/case-study.md), on a real PR.
 
 ```mermaid
 flowchart LR
     S([new IDE build]) --> D[detect_target]
     D -->|build checked, PR exists or pending| X([done])
     D --> W[prepare_worktree] --> B[bump_versions] --> V[verify<br/>build · test · verifyPlugin]
-    V -->|clean| R[review<br/>guards + reviewer model]
+    V -->|clean, with changes| R[review<br/>guards + reviewer model]
     V -->|clean, nothing committed| N[no_changes<br/>CI: push compat-checked tag]
     V -->|problems, attempts left| F[fix<br/>coding agent]
     V -->|out of attempts, or target not verified| E[escalate<br/>draft PR]
@@ -27,19 +43,28 @@ flowchart LR
 Simplified: cleanup runs, pausing at a usage limit or the CI job's clock, and handing a paused PR over are in
 the [full graph](docs/architecture.md#the-graph).
 
-Claude Code codes and Codex reviews (both on their own subscription logins), with hard guards the coder
-can't argue with. Both agents read the IntelliJ Platform sources of the target and the oldest supported build,
-so fixes follow the platform's intent, not just a clean verifier run.
+On CI, one hub repository runs the factory on a nightly schedule for every plugin repo in its `plugins.yml`,
+through a GitHub App, as three jobs per plugin: **prepare** (GitHub access, no plugin code), **compute**
+(plugin code and agents, no repository token) and **publish** (checked writes only). The maintainer's own hub
+is a private copy of this repository: its run artifacts hold the coder's transcripts of private plugin code,
+and Codex's ChatGPT login is allowed only in private repositories. In this repository the hub workflow is
+disabled, and it runs nowhere unless the `FACTORY_HUB_ENABLED` variable is `true`.
 
 ## Docs
 
 Read in this order; each page links to the next level of detail.
 
+- [docs/case-study.md](docs/case-study.md): one real PR, what the first version of the factory got wrong, and the rules that came of it.
 - [docs/architecture.md](docs/architecture.md): the graph, how a run flows through it, what each module does, where the tests are.
 - [docs/design.md](docs/design.md): how the factory behaves and why, by topic: scope, fixes, review, loops, pausing, CI security.
 - [docs/prompts.md](docs/prompts.md): what the agents are told, where each prompt section lives, and how to change one safely.
 - [docs/operations.md](docs/operations.md): local runs, setting up the hub, adding a plugin repo, replays, paused PRs, setup checks.
 - [docs/gotchas.md](docs/gotchas.md): problems found the hard way, with the fixes.
+- [docs/history.md](docs/history.md): the dated decision log, with the incidents behind each decision; [docs/open-items.md](docs/open-items.md): what's open.
+
+The factory was built in a private hub repository, and this repository is its history, rewritten once when
+it was published. Docs written before then speak from the hub's side ("this repository's hub workflow") and
+quote the old commit IDs; [docs/commit-map.txt](docs/commit-map.txt) maps them to the ones here.
 
 ## Getting started
 
@@ -47,3 +72,7 @@ Read in this order; each page links to the next level of detail.
 pip install -e ".[dev]" && pytest
 python run.py start --repo ../my-plugin --base main --verify-only   # needs JAVA_HOME
 ```
+
+## License
+
+[MIT](LICENSE)
