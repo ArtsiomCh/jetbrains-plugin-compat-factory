@@ -176,6 +176,7 @@ def test_a_resume_starts_from_the_paused_head(paused_branch):
     update = nodes.prepare_worktree(state)
     assert "hand_over" not in update and "base_merged" not in update
     assert git(update["worktree"], "rev-parse", "HEAD").strip() == head
+    assert update["history"] == [f"Worktree {Path(update['worktree']).name} at compat/263.1"]
 
 
 def test_a_moved_base_is_merged_in(paused_branch):

@@ -96,6 +96,16 @@ diff --git a/src/test/kotlin/BarTest.kt b/src/test/kotlin/BarTest.kt
     assert guard_checks("diff --git a/src/main/A.kt b/src/main/A.kt\n+val x = 1\n") == []
 
 
+def test_protected_paths_in_any_case():
+    from factory.repo_ops import protected_paths
+    for path in (".Claude/settings.json", ".MCP.json", "claude.md", "CLAUDE.local.md", "sub/Agents.md",
+                 ".Codex/config.toml", ".GitHub/workflows/x.yml",
+                 ".claude", "sub/.Agents", ".github"):  # a symlink's path has no trailing slash
+        assert protected_paths([path]), path
+    assert protected_paths(["src/main/Claude.kt", "docs/claude-notes.md", "github/x.yml",
+                            "src/testData/claude.md.expected", ".claude-notes/x", ".githubx"]) == []
+
+
 def test_routes():
     ok = {"build_ok": True, "problems": [{"kind": "deprecated", "text": "", "source": ""}]}
     assert routes.after_verify(ok) == "review"

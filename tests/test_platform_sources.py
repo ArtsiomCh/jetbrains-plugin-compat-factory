@@ -203,7 +203,7 @@ def test_unavailable_sources_are_noted_and_not_retried(tmp_path, fetch):
     update = nodes.platform_sources(state)
     assert update["platform_sources"] == {}
     assert update["history"] == ["Platform sources: none", "Platform sources for the target build (999.1) "
-                                                           "unavailable: RuntimeError: anything"]
+                                                           "unavailable (RuntimeError)\nanything"]
     assert nodes.platform_sources({**state, **update}) == {} and len(fetch) == 1
 
 

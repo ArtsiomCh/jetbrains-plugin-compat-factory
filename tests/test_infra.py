@@ -402,7 +402,9 @@ def _state(checkout):
 def test_prepare_worktree_starts_fresh(repo):
     checkout, _ = repo
     state = _state(checkout)
-    wt = Path(nodes.prepare_worktree(state)["worktree"])
+    update = nodes.prepare_worktree(state)
+    wt = Path(update["worktree"])
+    assert update["history"] == [f"Worktree {wt.name}"]  # history reaches the PR body: no local path
     (wt / "stale.txt").write_text("old run\n")
     git(wt, "add", "-A")
     git(wt, "commit", "-q", "-m", "old agent commit")

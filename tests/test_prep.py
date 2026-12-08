@@ -157,7 +157,7 @@ def test_a_resumed_pr_reaches_compute_with_its_merge_and_progress(plugin, monkey
     assert git(snap.values["worktree"], "rev-parse", "HEAD") == record["head"]
     assert git(snap.values["worktree"], "rev-parse", "origin/compat-cleanup/263.1") == head
     assert (snap.values["goal_count"], snap.values["also_fix"]) == (2, ["deprecated"])
-    assert snap.values["history"][-1].startswith("Continued from the prepared run")
+    assert snap.values["history"][-1] == "Continued from the prepared run in plugin-cleanup-263.1"
 
 
 def test_a_hand_over_is_published_by_prepare_and_leaves_no_record(plugin, monkeypatch, tmp_path):

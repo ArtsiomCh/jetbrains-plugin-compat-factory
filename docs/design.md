@@ -162,8 +162,10 @@ History: [commit messages][h-1122-messages], [unfinished attempts][h-1127-scope]
 ## Review
 
 - **Guards** run on the whole diff and can't be argued with: no since-build change, no `failureLevel`
-  change, no `.github/` or agent-configuration edits (`CLAUDE.md`, `AGENTS.md`, `AGENTS.override.md`,
-  `.claude/`, `.codex/`, `.agents/`, `.mcp.json`), no deleted, moved-out, disabled or removed tests. They are
+  change, no `.github/` or agent-configuration edits (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
+  `AGENTS.override.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`), matched in any case and as whole
+  path components: a case-insensitive file system reads `.Claude/` as `.claude/`, and a `.claude` symlink
+  can point at a directory of settings. No deleted, moved-out, disabled or removed tests. They are
   line heuristics (`guard_checks`): they catch the obvious cases and the reviewer covers the rest. When they
   fail, no model review runs, since a flagged instruction file could steer it.
 - **Model review:** a fresh read-only session with a JSON output schema: `codex exec` in a clean checkout of
@@ -362,7 +364,12 @@ Accepted risks (the defences are the guards, the reviewer and the human merge):
 - The App key stays in `factory-github`, which compute can't use (see [CI setup](#ci-setup)); with it, code
   could push to any plugin repo or rewrite the environments' secrets.
 - The run's artifact keeps the coder's transcripts with known secret values redacted. They hold plugin
-  source and tool output, so the hub repository stays private (or drops that upload step).
+  source and tool output, and prepare's bundle holds the plugin's history, so the hub repository must stay
+  private: anyone signed in can download a public repository's artifacts. Dropping the transcripts upload
+  isn't enough. The hub refuses to run in a public repository ([CI setup](#ci-setup)), but that guards
+  new runs only: making the hub public publishes the logs and artifacts of the runs before it, and a
+  rerun of a failed compute or publish job doesn't repeat the check. Delete the hub's workflow runs before
+  any change of its visibility.
 - A refreshed Codex login lost before it is saved spends the stored one, and CI then needs a new login
   ([operations](operations.md#log-codex-in-for-ci)). In `codex-login` that takes a runner lost between the
   refresh and the save; in `compute` a refresh after a 401 mid-run is never saved, which the 2-day refresh
@@ -383,7 +390,10 @@ History: [CI login and risks][h-1124-codex], [notify step][h-1127-notify], [tran
 CI runs from this repository's hub workflow ([compat-factory.yml](../.github/workflows/compat-factory.yml)):
 it runs every plugin repo listed in `plugins.yml` with a GitHub App, and the plugin repos need no workflow,
 secrets or tokens. It is off until the repository variable `FACTORY_HUB_ENABLED` is `true`, so a copy of the
-repository never runs it. Setup: [operations](operations.md#set-up-the-hub).
+repository never runs it. It runs only in a private repository: the first step of every job that starts a
+plugin's run asks GitHub whether the repository running it (the caller's, for the reusable workflow) is
+private (not public, nor an enterprise's internal one), and fails otherwise or when it can't tell, since
+a public repository's artifacts and the Codex login policy (below) rule it out. Setup: [operations](operations.md#set-up-the-hub).
 - **One run at a time**, the plugins one after another (a matrix with `max-parallel: 1` over
   [compat-plugin.yml](../.github/workflows/compat-plugin.yml)), as they share the Codex login and the usage
   limits. Two runs would refresh the same one-use login and could force-push over each other's branches, so

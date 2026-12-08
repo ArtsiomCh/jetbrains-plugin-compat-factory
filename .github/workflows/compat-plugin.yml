@@ -61,6 +61,19 @@ jobs:
       name: factory-github
       deployment: false
     steps:
+      # First in every job that starts a plugin's run, before anything reaches a secret: anyone signed in
+      # can download a public repository's artifacts, and these hold plugin source (prepare's bundle) and
+      # the coder's transcripts; Codex's ChatGPT login is for private repositories only. A failed lookup
+      # refuses too. github.repository is the caller's, so this holds for any repository calling this one.
+      # .visibility, not .private: an enterprise's internal repository reports private: true. It guards
+      # new runs only; a visibility change publishes the runs before it (docs/design.md#ci-setup).
+      - name: Refuse a public hub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = private ] || {
+            echo "::error::The hub must run from a private repository (docs/design.md#ci-setup)"; exit 1; }
+
       - name: Hub repository name
         id: hub
         run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
@@ -131,6 +144,14 @@ jobs:
       prep_artifact: ${{ steps.upload.outputs.artifact-id }}
       prep_sha: ${{ steps.sha.outputs.sha }}
     steps:
+      # As in codex-login; compute and publish run only after this job succeeded.
+      - name: Refuse a public hub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = private ] || {
+            echo "::error::The hub must run from a private repository (docs/design.md#ci-setup)"; exit 1; }
+
       # metadata: read comes with any token.
       - uses: actions/create-github-app-token@v3
         id: app

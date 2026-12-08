@@ -54,6 +54,14 @@ jobs:
       factory_artifact: ${{ steps.upload.outputs.artifact-id }}
       factory_sha: ${{ steps.archive.outputs.sha }}
     steps:
+      # Why: compat-plugin.yml's codex-login.
+      - name: Refuse a public hub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = private ] || {
+            echo "::error::The hub must run from a private repository (docs/design.md#ci-setup)"; exit 1; }
+
       - uses: actions/checkout@v7
         with:
           persist-credentials: false

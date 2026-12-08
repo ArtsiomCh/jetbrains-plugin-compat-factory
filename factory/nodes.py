@@ -203,7 +203,9 @@ def prepare_worktree(state):
         return _prepare_resume(state, repo, wt)
     sh(["git", "worktree", "add", "-B", state["branch"], str(wt), f"origin/{_base(state)}"],
        cwd=repo, check=True)
-    return {"worktree": str(wt), "history": [f"Worktree {wt}"]}
+    # The name, not the path: history reaches the PR body, and the path holds the runner's or the
+    # maintainer's home directory.
+    return {"worktree": str(wt), "history": [f"Worktree {wt.name}"]}
 
 
 def _prepare_resume(state, repo: Path, wt: Path) -> dict:
@@ -213,7 +215,7 @@ def _prepare_resume(state, repo: Path, wt: Path) -> dict:
     branch, base = state["branch"], f"origin/{_base(state)}"
     sh(["git", "worktree", "add", "-B", branch, str(wt), f"origin/{branch}"], cwd=repo, check=True)
     head = head_sha(wt)
-    update = {"worktree": str(wt), "resume": {**state["resume"], "head": head}, "history": [f"Worktree {wt} at {branch}"],
+    update = {"worktree": str(wt), "resume": {**state["resume"], "head": head}, "history": [f"Worktree {wt.name} at {branch}"],
               # The PR head before any base merge: no attempt ran since its counts (goal_progress).
               "keep_goal_prev": bool(state.get("goal_sha")) and head == state.get("goal_sha")}
     if head not in (state.get("resume_heads") or []):
@@ -431,8 +433,10 @@ def platform_sources(state) -> dict:
             resolved[role] = {"branch": branch, "label": f"{used}, {ROLE_TEXT[role]}", "path": str(path)}
         except Exception as e:  # optional: never fail the fix or the review over it
             resolved[role] = {"branch": branch, "label": "", "path": None}
-            notes.append(f"Platform sources for the {ROLE_TEXT[role]} build ({coords[0]}) unavailable: "
-                         f"{type(e).__name__}: {e}")
+            # The detail on a second line: the PR body takes first lines only, and an OSError names a
+            # local path.
+            notes.append(f"Platform sources for the {ROLE_TEXT[role]} build ({coords[0]}) unavailable "
+                         f"({type(e).__name__})\n{e}")
     if resolved == known and "platform_sources" in state:
         return {}
     sources = {r["label"]: r["path"] for r in resolved.values() if r["path"]}

@@ -191,7 +191,7 @@ def seed(graph, config, record: dict, prep_dir: Path, repo: Path, options: dict)
     wt = worktree_path(state, repo)
     prep.materialize(record, prep_dir, repo, wt)
     graph.update_state(config, {**state, **options, "repo_path": str(repo), "worktree": str(wt),
-                                "history": [*state.get("history", []), f"Continued from the prepared run in {wt}"]},
+                                "history": [*state.get("history", []), f"Continued from the prepared run in {wt.name}"]},
                        as_node="prepare_worktree")
 
 

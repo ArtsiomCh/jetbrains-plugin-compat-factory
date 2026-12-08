@@ -781,6 +781,8 @@ def _codex_review(diff: str, state, model: str, effort: str, commits: str = "",
                 raise RuntimeError(f"codex reviewer failed ({rc}):\n{_codex_failure(events, err)}")
         finally:
             sh(git + ["worktree", "remove", "--force", str(tree)], cwd=state["worktree"], env=untrusted_env())
+        if not out.exists():  # FileNotFoundError's text names the temp path, and it reaches the PR
+            raise RuntimeError("codex reviewer exited 0 but wrote no verdict")
         review = Review.model_validate_json(out.read_text(encoding="utf-8"))
         review.stats = ", ".join(s for s in (_codex_stats(events), commands) if s)
         return review

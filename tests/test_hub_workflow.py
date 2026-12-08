@@ -91,6 +91,32 @@ def test_plugins_run_one_at_a_time_and_only_when_enabled():
     assert HUB["jobs"]["run"]["strategy"]["max-parallel"] == 1
 
 
+GATE = "Refuse a public hub"
+
+
+@pytest.mark.parametrize("job", ("plugins", "codex-login", "prepare"))
+def test_a_public_hub_is_refused_before_anything_else(job):
+    first = steps(job)[0]
+    assert first == steps("prepare")[0]  # one check, copied
+    assert first["name"] == GATE and first["env"] == {"GH_TOKEN": "${{ github.token }}"}
+    assert first["run"].startswith('[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = private ] || {')
+    assert "exit 1" in first["run"]
+
+
+def test_every_job_with_secrets_or_uploads_runs_only_behind_the_check():
+    gated = set()
+    for name, job in PLUGIN["jobs"].items():  # in file order, so a job's needs come first
+        cond = job.get("if", "")
+        needs = job.get("needs", [])
+        if (steps(name) and steps(name)[0].get("name") == GATE) or "needs.prepare.result == 'success'" in cond \
+                or (set([needs] if isinstance(needs, str) else needs) & gated
+                    and not re.search(r"always\(\)|cancelled\(\)|failure\(\)", cond)):
+            gated.add(name)
+        elif re.search(r"secrets\.|upload-artifact", yaml.safe_dump(job)):
+            pytest.fail(f"{name} reaches secrets or uploads without the public-hub check")
+    assert {"codex-login", "prepare", "compute", "publish"} <= gated
+
+
 def test_the_job_clock_stays_5_minutes_under_the_compute_timeout():
     compute = PLUGIN["jobs"]["compute"]
     clock = steps("compute")[0]["run"]

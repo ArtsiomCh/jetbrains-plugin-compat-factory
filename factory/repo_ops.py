@@ -254,7 +254,12 @@ _TEST_PATH = re.compile(r"(^|/)(test|tests|testData|test-data)/")
 # Files the agents and the reviewer load as instructions or hooks: an agent editing them could
 # steer the reviewer or widen its own permissions. Codex also reads AGENTS.override.md (before
 # AGENTS.md) and repo skills in .agents/ (codex-rs core/src/agents_md.rs, ext/skills, 0.166).
-_AGENT_CONFIG = re.compile(r"(^|/)(CLAUDE\.md|AGENTS(\.override)?\.md|\.claude/|\.codex/|\.agents/|\.mcp\.json)")
+# Any case: a case-insensitive file system (Windows, macOS) reads a pushed `.Claude/settings.json` as
+# `.claude/settings.json`. A whole component, not a prefix: `.claude` alone may be a symlink to a
+# directory of settings, and `claude.md.expected` is test data.
+_AGENT_CONFIG = re.compile(
+    r"(^|/)(CLAUDE(\.local)?\.md|AGENTS(\.override)?\.md|\.mcp\.json|\.claude|\.codex|\.agents)(/|$)", re.I)
+_CI_CONFIG = re.compile(r"\.github(/|$)", re.I)
 
 
 def protected_paths(paths) -> list[str]:
@@ -262,7 +267,7 @@ def protected_paths(paths) -> list[str]:
     pushed, and agent configuration steers the next run's agents."""
     issues = []
     for p in paths:
-        if p.startswith(".github/"):
+        if _CI_CONFIG.match(p):
             issues.append(f"CI config touched: {p}")
         if _AGENT_CONFIG.search(p):
             issues.append(f"Agent configuration touched: {p}")
