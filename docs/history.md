@@ -1,7 +1,6 @@
 # History
 
-Private: not part of the public export. The dated decision log, newest first, with the incidents behind
-each decision. How the factory works now is in [design.md](design.md); open items are in
+The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
 ## Status (2026-12-03)
@@ -24,6 +23,10 @@ Live repos: terminalinker (since 2026-11-20) and ga_helper (since 2026-11-26), f
 the 2026-12-02 cutover.
 
 ## Log
+
+### 2026-12-07: The repository's history is published, rewritten; this repo stays the private hub.
+Why: a fresh-history public copy (the earlier export plan) would lose how the factory got here, and this repo can't simply go public: its Actions logs and artifacts hold coder transcripts of private plugin code, and Codex's ChatGPT login is for private repos only. Plugin names and their PR numbers turned out fine to show; a plugin's private internals, the maintainer's time zone and a login's exact expiry are not. Grilled twice by Codex (Sol) and Gemini; taken: clean whole passages rather than keywords, scan every commit's paths, file versions, messages and headers and fail on what can't be read, prune no commits, rewrite a main-only clone with no tags or tool refs and push only the checked commit, publish an old-to-new commit map, and add public-only files as public commits rather than here. Not taken: Gemini's fresh snapshot (it loses the history) and dropping open-items.md.
+What: ArtsiomCh/jetbrains-plugin-compat-factory (MIT) gets all of main, rewritten once by `export/rewrite.py` (git filter-repo): `plugins.yml` and `export/` dropped from every commit, private passages cleaned, dates moved to UTC at the same instants. `export/check.py --history` checks the result; the manifest now marks CLAUDE.md, history.md and open-items.md public, so `--worktree` holds them to the same rules. Until development moves to the public repository (a private caller of its reusable workflow, pinned by commit), public changes go there by cherry-pick.
 
 ### 2026-12-03: Checked publishing takes only the prepared run's write, and only its target's tag.
 Why: Codex's review of the template-path removal: a tag intent was accepted when its commit was the prepared base, and the tag was derived from the record, so an earlier run's intent left next to a newer build's record (two builds can share a base commit) would tag the newer build as checked without a run. PR and tag intents carried no run id, so nothing tied a file to its record. On CI both come from one run's artifacts, so this guards hand-made and rerun publishes.
@@ -70,7 +73,7 @@ Codex's second opinion (Sol): agreed; asked to check webhooks, deployments, Page
 ### 2026-12-02: The hub workflow runs each plugin as prepare, compute and publish jobs, off until enabled.
 Why: steps 5 and 6 of the hub plan (open item AE), in one change, since the workflow can't be written without the secret layout. Nothing runs until the repository variable `FACTORY_HUB_ENABLED` is `true` (step 8); the plugin repos' own workflows are unchanged.
 What changed:
-- [compat-factory.yml](../.github/workflows/compat-factory.yml): a run-level concurrency group; a `plugins` job reads [plugins.yml](../plugins.yml) (`hub matrix`, [hub.py](../factory/hub.py): only `repo: owner/name` entries, no duplicates) and archives the factory's code (`factory/`, `run.py`, `pyproject.toml`) as an artifact; a matrix over the plugins, one at a time, calls [compat-plugin.yml](../.github/workflows/compat-plugin.yml).
+- [compat-factory.yml](../.github/workflows/compat-factory.yml): a run-level concurrency group; a `plugins` job reads `plugins.yml` (`hub matrix`, [hub.py](../factory/hub.py): only `repo: owner/name` entries, no duplicates) and archives the factory's code (`factory/`, `run.py`, `pyproject.toml`) as an artifact; a matrix over the plugins, one at a time, calls [compat-plugin.yml](../.github/workflows/compat-plugin.yml).
 - Per plugin: **codex-login** (factory-github, an App token for the hub repo narrowed to environments write) refreshes when due, saves the login there when it changed and copies it to factory-ai on every run; **prepare** (factory-github, an App token for that one plugin repo narrowed to contents, pull requests and issues) runs `run.py prepare` and notifies a hand-over; **compute** (factory-ai, `permissions: {}`, no checkout) gets the factory and the prepared run by artifact id, checks them against the hashes the trusted jobs output, and runs `start --from-prep --intent`; **publish** (factory-github, a fresh App token) runs `publish --prep --bundle --repo` on compute's untrusted output and notifies.
 - [codex_login.py](../factory/codex_login.py): `--env` names the environment holding the login and `--copy` the ones that get a copy (probed before a refresh, written on every save). Without them nothing changes for the template.
 - PyYAML is a direct dependency.

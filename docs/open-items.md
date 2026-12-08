@@ -1,6 +1,6 @@
 # Open items and ideas
 
-Private: not part of the public export. Dates are when an item was found; the decisions they refer to are in
+Dates are when an item was found; the decisions they refer to are in
 [history.md](history.md), the current design in [design.md](design.md).
 
 ## Open items
