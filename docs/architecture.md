@@ -107,6 +107,7 @@ draft the factory can't continue goes to `hand_over`.
 | [.github/workflows/compat-factory.yml](../.github/workflows/compat-factory.yml) | The hub (off until `FACTORY_HUB_ENABLED`): reads `plugins.yml`, archives the factory, runs each plugin through `compat-plugin.yml` | |
 | [.github/workflows/compat-plugin.yml](../.github/workflows/compat-plugin.yml) | One plugin in the hub: `codex-login`, `prepare` (App token), `compute` (no GitHub access), `publish` (App token) | |
 | [langgraph.json](../langgraph.json) | The graph for `langgraph dev` and LangSmith Deployment | |
+| [requirements.lock](../requirements.lock) | CI's Python packages: exact versions with hashes ([operations](operations.md#bump-pinned-versions)) | |
 
 ## Files the coder writes
 

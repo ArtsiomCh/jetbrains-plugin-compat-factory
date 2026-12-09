@@ -420,6 +420,10 @@ a public repository's artifacts and the Codex login policy (below) rule it out. 
 - **Pinned code:** the jobs run only code a reviewed commit chose. Actions are pinned by commit SHA (a tag
   can be moved; Dependabot proposes the bumps), the agent CLIs by exact version (`@anthropic-ai/claude-code`,
   `@openai/codex`, also in `langgraph.json`'s image), bumped by hand after checking their flags still hold.
+  Python packages come from `requirements.lock`: exact versions with hashes, wheels only, setuptools
+  included so the factory itself installs with `--no-deps --no-build-isolation` and nothing is resolved
+  at run time. It is in the factory archive, so compute installs the same set. Linux and Python 3.12
+  only, as the jobs; local installs still resolve from `pyproject.toml`.
 - **Codex login:** one ChatGPT login for the hub, in the `CODEX_AUTH_JSON` secret of `factory-github`
   ([codex_login.py](../factory/codex_login.py)). Every refresh spends the old refresh token, so a
   `codex-login` job before each plugin restores it, refreshes it when the access token has 2 days or less

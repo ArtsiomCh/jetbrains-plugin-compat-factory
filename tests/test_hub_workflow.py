@@ -37,6 +37,23 @@ def test_every_cli_install_is_pinned():
     assert installs and all(re.fullmatch(r"@[\w-]+/[\w-]+@\d+\.\d+\.\d+", p) for p in installs), installs
 
 
+def test_python_packages_come_only_from_the_hashed_lock():
+    root = WORKFLOWS.parents[1]
+    installs = [line.strip() for name in ("compat-factory.yml", "compat-plugin.yml")
+                for line in (WORKFLOWS / name).read_text(encoding="utf-8").splitlines() if "pip install" in line]
+    assert len(installs) == 10, installs  # the plugins job, codex-login, prepare, compute and publish
+    for line in installs:
+        assert ("--require-hashes --only-binary :all: -r " in line and line.endswith("requirements.lock")) \
+            or "--no-deps --no-build-isolation " in line, line
+    lock = (root / "requirements.lock").read_text(encoding="utf-8")
+    pinned = {m.lower().replace("_", "-") for m in re.findall(r"^([A-Za-z0-9_.-]+)==", lock, re.M)}
+    deps = re.search(r"dependencies = \[(.*?)\]", (root / "pyproject.toml").read_text(encoding="utf-8"), re.S)[1]
+    wanted = {re.match(r"[A-Za-z0-9_.-]+", d)[0].lower() for d in re.findall(r'"([^"]+)"', deps)}
+    assert wanted | {"setuptools"} <= pinned, (wanted | {"setuptools"}) - pinned
+    archive = next(s["run"] for s in steps("plugins") if s.get("name") == "Archive the factory")
+    assert "requirements.lock" in archive
+
+
 def test_compute_has_no_github_access_and_only_the_ai_logins():
     compute = PLUGIN["jobs"]["compute"]
     assert compute["permissions"] == {}

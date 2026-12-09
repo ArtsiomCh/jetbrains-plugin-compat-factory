@@ -70,7 +70,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: pip install .
+      # Hashed wheels only, then the factory without resolving anything (docs/design.md, "Pinned code").
+      - run: |
+          pip install --require-hashes --only-binary :all: -r requirements.lock
+          pip install --no-deps --no-build-isolation .
 
       - name: Plugins to run
         id: matrix
@@ -83,7 +86,7 @@ jobs:
       - name: Archive the factory
         id: archive
         run: |
-          git archive --format=tar.gz -o "$RUNNER_TEMP/factory.tar.gz" HEAD factory run.py pyproject.toml
+          git archive --format=tar.gz -o "$RUNNER_TEMP/factory.tar.gz" HEAD factory run.py pyproject.toml requirements.lock
           echo "sha=$(sha256sum "$RUNNER_TEMP/factory.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       # The attempt in the name: a re-run's upload would otherwise collide with the first attempt's.

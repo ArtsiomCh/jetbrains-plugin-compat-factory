@@ -24,6 +24,10 @@ the 2026-12-02 cutover.
 
 ## Log
 
+### 2026-12-09: CI installs Python packages only from a hashed lock.
+Why: the same review. Every job ran `pip install` of the factory, resolving its dependencies from PyPI at run time, including the three that hold the App key; a compromised or yanked release went straight in. Grill: Codex caught that the factory archive left out a new lock, so compute couldn't find it, and asked for wheels only; Gemini preferred `uv.lock` with `uv sync`, not taken: it would add `setup-uv`, one more third-party action in the trusted jobs.
+What: `requirements.lock` (`uv pip compile`, Linux, Python 3.12, hashes, setuptools for `--no-build-isolation`) is installed with `--require-hashes --only-binary :all:`, then the factory with `--no-deps`, in every job, compute from the archive. The tests passed against the locked versions (langgraph 1.3.0), and every locked wheel downloaded for Linux with its hash. Refresh: [operations](operations.md#bump-pinned-versions).
+
 ### 2026-12-09: Actions are pinned by commit, the agent CLIs by version.
 Why: the 2026-12-08 security review (all three families). A moved tag or a new npm release ran in the jobs holding the App key or the AI logins with no commit here choosing it; `@anthropic-ai/claude-code` was unpinned in CI and both CLIs in `langgraph.json`. Grilled by Codex (Sol) and Gemini (Neon) as part of one hardening plan; split into three commits (pins, Python lock, code) so one can be reverted alone.
 What: every `uses:` is a commit SHA with its version in a comment, and `.github/dependabot.yml` proposes bumps; claude-code is pinned at 2.1.337, codex stays at 0.166.0. Tests fail on an unpinned action or `npm install -g`.

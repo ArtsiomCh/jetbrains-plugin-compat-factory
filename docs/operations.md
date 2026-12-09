@@ -161,6 +161,18 @@ Remove-Item Env:\CODEX_HOME
 
 Run them in the factory checkout, with its venv active. `upload` checks the login and writes it to `factory-github` (`--env` picks another environment) as one line of JSON; the next run copies it to `factory-ai`. One line, because GitHub masks a multi-line secret line by line, so codex's indented file would turn every `{` and `}` in the job's log into `***`. Don't pipe the file to `gh secret set` from Windows PowerShell 5.1, which puts a byte order mark in front of it. If `codex login` fails, stop there. Delete the folder only after a successful upload, as the `if` line does: the login now belongs to CI, and a local `codex` run on it would spend CI's refresh token. Don't `codex logout` it either, because logout revokes the token on OpenAI's side.
 
+## Bump pinned versions
+
+CI runs only pinned code ([design](design.md#ci-setup)).
+- **Actions:** merge Dependabot's PRs; each keeps the SHA and its version comment together.
+- **Agent CLIs:** change the version in `compat-plugin.yml` and `langgraph.json` together, after checking the flags `agent_command`, `reviewer_command` and `claude_reviewer_command` pass still exist.
+- **Python packages:** after changing `pyproject.toml`'s dependencies, or to take updates, regenerate the lock and run the tests against it:
+
+```bash
+echo setuptools | uv pip compile pyproject.toml - --generate-hashes --no-header --python-version 3.12 \
+  --python-platform x86_64-unknown-linux-gnu --only-binary :all: --upgrade -o requirements.lock
+```
+
 ## Deploy options
 
 - **GitHub Actions** (in use): the hub workflow ([design](design.md#ci-setup), [setup](#set-up-the-hub)). Its `prepare` job decides first whether there is work, so a day with nothing new ends there. `--auto-gate`: no interactive pause, the PR is opened ready for review, and merging it is the human gate (escalations are drafts). The fixer is `claude:opus:high` and the reviewer `codex:gpt-6.2-sol:high` (`codex:gpt-6.2-astra:medium` for a coder's `deep-review:` question, `codex:gpt-6-luna:high` near a limit), on the hub's own Codex login, which a `codex-login` job before each plugin restores, refreshes when due and saves back. Pushes and PRs use the App's token: unlike `GITHUB_TOKEN`'s, its events start the plugin repo's workflows.
