@@ -88,25 +88,46 @@ A draft labelled `compat-factory-paused` holds work an AI's usage limit stopped 
 
 Once, in your own copy of this repository. It runs the factory for every plugin repo in its `plugins.yml` ([design](design.md#ci-setup)); the plugin repos get no workflow, secrets or tokens.
 
-1. **A private copy** of this repository: a fork can't be made private, so create a private repository and push this one to it. Private, because OpenAI allows the ChatGPT login CI uses for Codex only in private repositories, and the run's artifacts (prepare's bundle, the transcripts) hold plugin source that anyone signed in could download from a public one. The workflow refuses to run in a public repository. It can't hide runs made before a change of visibility: delete the hub's workflow runs before making it anything but private.
-2. **A GitHub App** (Settings > Developer settings > GitHub Apps > New). No webhook (untick Active). Repository permissions: Contents, Pull requests and Issues read/write, Environments read/write, Metadata read; no Workflows. An App has one set of permissions for all its installations, so each job narrows its token: prepare and publish to contents, pull requests and issues on one plugin repo, codex-login to environments on the hub. "Where can this GitHub App be installed": "Only on this account" when the hub and every plugin repo belong to one account; "Any account" when a plugin repo belongs to another (an organisation's), which then needs its own installation. Generate a private key, and note the App's Client ID.
+What you need first:
+- **GitHub:** the plugin repos, on an account or organisation where you can install a GitHub App, and a plan on which environments with branch rules work in a private repository (step 5 checks it). Actions minutes: the hub is private, so its runs count against the account's included minutes. Most nights end after `prepare`, within minutes; a plugin with work can take up to 6 hours of `compute`.
+- **Claude:** a subscription that can run `claude setup-token`. The coder on CI is `claude:opus:high`, and each run spends that subscription's usage limits.
+- **Codex:** a ChatGPT plan that includes Codex, for the reviewer (`codex:gpt-6.2-sol:high`). OpenAI allows this login in CI only in private repositories; the hub is one, but whether that also covers reviewing a public plugin repo from it is unsettled ([design](design.md#ci-setup)).
+- **The plugins:** built with Gradle and the IntelliJ Platform Gradle Plugin 2.x on JDK 21 (the `compute` job's), with `verifyPlugin` set up to check the target build ([Verify against your setup](#verify-against-your-setup)).
+- **On your machine, once:** `gh`, logged in with admin rights on the hub; Python 3.11 or later with this repository installed (`pip install -e .`); the `claude` and `codex` CLIs, for the two logins; a browser, for creating and installing the App.
+
+An AI coding agent in your copy can do most steps with you: the repository, the environments, the App's two secrets, `plugins.yml`, the checks and the runs. You do steps 2 and 3 in GitHub's web pages, and the two logins in step 6 yourself, since only you can sign in. Do the steps in this order, then [Add a plugin repo](#add-a-plugin-repo), and only then step 8.
+
+1. **A private copy** of this repository: a fork can't be made private, so create a private repository and push this one to it (`gh repo create <owner>/<hub> --private`, then in your clone `git remote rename origin upstream`, `git remote add origin https://github.com/<owner>/<hub>.git` and `git push -u origin main`). Private, because OpenAI allows the ChatGPT login CI uses for Codex only in private repositories, and the run's artifacts (prepare's bundle, the transcripts) hold plugin source that anyone signed in could download from a public one. The workflow refuses to run in a public repository. It can't hide runs made before a change of visibility: delete the hub's workflow runs before making it anything but private.
+2. **A GitHub App** (Settings > Developer settings > GitHub Apps > New). Any unique name; the Homepage URL is required but unused, so the hub's URL will do. No webhook (untick Active). Repository permissions: Contents, Pull requests and Issues read/write, Environments read/write, Metadata read; no Workflows. An App has one set of permissions for all its installations, so each job narrows its token: prepare and publish to contents, pull requests and issues on one plugin repo, codex-login to environments on the hub. "Where can this GitHub App be installed": "Only on this account" when the hub and every plugin repo belong to one account; "Any account" when a plugin repo belongs to another (an organisation's), which then needs its own installation. Generate a private key, and note the App's Client ID (it starts with `Iv`; the numeric App ID next to it isn't used).
 3. **Install the App** on "Only select repositories": the hub and each plugin repo, once per account.
 4. **Two environments** in the hub (Settings > Environments), `factory-github` and `factory-ai`, each with Deployment branches and tags set to "Selected branches and tags" and only the default branch, by its exact name.
-5. **Check the branch rule** before any secret goes in. Push a throwaway branch with this workflow, then the same with `factory-ai`; each run must fail with "due to environment protection rules", not with any other error. Then delete the branch. GitHub documents environments in private repositories for paid plans; on a plan where the rule doesn't hold, every branch's workflows could read the App key.
+5. **Check the branch rule** before any secret goes in. Push a throwaway branch that adds this as `.github/workflows/canary.yml`. Both jobs must fail with "due to environment protection rules" (in the run's annotations; the jobs have no log), not with any other error. Then delete the branch. GitHub documents environments in private repositories for paid plans; on a plan where the rule doesn't hold, every branch's workflows could read the App key. If either job runs and prints its line, stop: don't add the secrets on this plan.
    ```yaml
    on: push
    jobs:
-     canary:
+     github:
        runs-on: ubuntu-latest
        environment:
          name: factory-github
          deployment: false
        steps:
          - run: echo "the branch rule let this run in"
+     ai:
+       runs-on: ubuntu-latest
+       environment:
+         name: factory-ai
+         deployment: false
+       steps:
+         - run: echo "the branch rule let this run in"
    ```
-6. **The secrets** (`gh secret set NAME --env <environment> -R <owner>/<hub>` asks for a value; `< file.pem` passes a file):
-   - `factory-github`: `APP_CLIENT_ID`, `APP_PRIVATE_KEY` (the whole `.pem` file) and `CODEX_AUTH_JSON` ([below](#log-codex-in-for-ci)).
-   - `factory-ai`: `CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token` (each run of it makes a new, independent token). Its `CODEX_AUTH_JSON` is a copy that every run writes.
+6. **The secrets**, each from a file, never pasted into a chat or onto a command line (`--body` puts the value in the process list and shell history):
+   ```bash
+   gh secret set NAME --env <environment> -R <owner>/<hub> < file        # bash
+   cmd /c "gh secret set NAME --env <environment> -R <owner>/<hub> < file"   # PowerShell: it has no <
+   ```
+   Don't pipe a value from Windows PowerShell 5.1, which can put a byte order mark in front of it, and don't paste into `gh secret set`'s hidden prompt, which has stored a blank value ([gotchas](gotchas.md)).
+   - `factory-github`: `APP_CLIENT_ID` (the Client ID), `APP_PRIVATE_KEY` (the whole `.pem` file; delete your copy once it's set) and `CODEX_AUTH_JSON` (you run [Log Codex in for CI](#log-codex-in-for-ci), which uploads it).
+   - `factory-ai`: `CLAUDE_CODE_OAUTH_TOKEN`. You run `claude setup-token` (each run of it makes a new, independent token), save only the token to a file, set the secret from it, and delete the file. Its `CODEX_AUTH_JSON` is a copy that every run writes.
 7. **`plugins.yml`:** copy [plugins.example.yml](../plugins.example.yml), list the plugin repos as in [Add a plugin repo](#add-a-plugin-repo), one `repo: owner/name` each (they run in that order), and commit and push it to the default branch, where the hub reads it.
 8. **Turn it on** once the first plugin has passed its checks ([Add a plugin repo](#add-a-plugin-repo), steps 1-3): `gh variable set FACTORY_HUB_ENABLED -R <owner>/<hub> --body true`. The variable gates every run, manual ones too, and is read when a run's first job starts: until then, set it for a dispatch and delete it once that run's `plugins` job has started. The schedule is 22:17 UTC daily (the `cron` in [compat-factory.yml](../.github/workflows/compat-factory.yml)); pick a time that is night where you are, so runs don't use the coder's subscription limits during your day. GitHub has started scheduled runs up to 8 hours late, runs only the default branch's copy of the workflow, and reports a failed scheduled run to whoever last changed the `cron`.
 
@@ -114,11 +135,12 @@ Once, in your own copy of this repository. It runs the factory for every plugin 
 
 1. Check the plugin repo's own CI first, before any run of the factory pushes to it. The factory's branch pushes, `compat-checked/` tags, PRs, labels and comments start the repo's workflows, and those on the factory's branches run the agent-edited build. Such workflows (on `push`, `pull_request` or `create`) must use no secret outside an environment only the default branch may use, and get a read-only `GITHUB_TOKEN`: check the repository's default (Settings > Actions > General > Workflow permissions) and each workflow's and job's own `permissions:`, which override it. Workflows on `pull_request_target`, `workflow_run`, `issue_comment` or `issues` run on the default branch, so they pass that environment's rule: none may check out or run the factory's branch. The same goes for a CI service or GitHub App installed on the repo that builds pushed branches with credentials of its own.
 2. Install the hub's App on it (the App's page > Install App > the account > add the repository), and add a `repo: owner/name` line to `plugins.yml` on the hub's default branch. Once the hub is on, the next scheduled run includes it.
-3. A verify-only run, then a full one:
+3. Check the plugin's Gradle setup against [Verify against your setup](#verify-against-your-setup), then a verify-only run, and a full one only after it passed. Until the hub is on (Set up the hub, step 8), each dispatch needs `FACTORY_HUB_ENABLED` set first, and deleted once its `plugins` job has started (`gh variable delete FACTORY_HUB_ENABLED -R <owner>/<hub>`); without it, the run skips everything.
    ```bash
    gh workflow run compat-factory.yml -R <owner>/<hub> -f plugin=<owner>/<repo> -f verify_only=true
-   gh workflow run compat-factory.yml -R <owner>/<hub> -f plugin=<owner>/<repo>
    gh run view <id> -R <owner>/<hub> --log-failed
+   # Only after the verify-only run passed:
+   gh workflow run compat-factory.yml -R <owner>/<hub> -f plugin=<owner>/<repo>
    ```
    Look for `status=verified` in the verify-only run's compute job: prepare skips a build that already has its tag or a PR from its branch, and then compute doesn't run. A verify-only run exits 1 (`status=verify_problems`) on a failed build, a blocking verifier problem or no report for the target; it pushes nothing. A clean full run's compute ends with `status=publish_pending`, and its publish job with `status=already_compatible`, after pushing tag `compat-checked/<build>`.
 4. Once per plugin, also run `./gradlew verifyPluginProjectConfiguration`: it warns about setup the factory doesn't check, such as a since-build below the platform the plugin compiles against.
@@ -187,6 +209,6 @@ These parts are deliberately thin:
 1. **Verifier report layout:** `build/reports/pluginVerifier/<ide>/plugins/<id>/<version>/<category>.txt`, checked against verifier-cli 1.411. A new category goes into `REPORT_KINDS`.
 2. **Which IDEs `verifyPlugin` checks:** the target build (or a newer one of its version) must be in `pluginVerification { ides { ... } }`, or the run escalates as unverified; when it resolves no IDE at all, the run stops with `status=setup_error`. Include the since-build's branch too, so problems on the oldest supported IDE show up. IntelliJ Platform Gradle Plugin 2.4.0, which has no unified IDEA type, verifies 2026.3 as `IntellijIdeaUltimate`.
    The factory sets the Gradle property `compatFactoryTargetIde` (environment variable `ORG_GRADLE_PROJECT_compatFactoryTargetIde`, so the agent's own Gradle runs and `--verify-cmd` get it too) to the target: a release's version (`2026.3.0.1`, looked up in the releases feed when a run gets only `--target-build`), an EAP's build number. Verify `providers.gradleProperty("compatFactoryTargetIde")`, with a fallback for builds outside the factory. Plugin 2.4.0 has no `ide` overload taking a plain type with a Provider version, so wrap the type too: `ide(provider { IntelliJPlatformType.IntellijIdeaUltimate }, providers.gradleProperty("compatFactoryTargetIde").orElse(fallback))`. A fixed pin falls behind new builds, and a newest-release lookup in Gradle (`ProductReleasesValueSource`) drops a version's fourth part: 2026.3.0.1 becomes 2026.3, which resolves 263.7307.200.
-3. **Product code:** default `IIU`; e.g. `CL` for CLion.
+3. **Product code:** default `IIU`; e.g. `CL` for CLion, locally with `--product CL`. The hub always uses `IIU`: it has no setting for another product.
 4. **gradle.properties keys:** IntelliJ Platform Plugin Template names (`pluginSinceBuild`, `pluginUntilBuild`, `platformVersion`). An empty `pluginUntilBuild` is open-ended and left alone.
 5. **Agent CLI flags:** override the coder with `FACTORY_AGENT_CMD`; the reviewers' flags are in `reviewer_command` (codex-cli 0.166) and `claude_reviewer_command` (claude 2.1.329).
