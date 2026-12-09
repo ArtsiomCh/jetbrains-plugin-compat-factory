@@ -417,6 +417,9 @@ a public repository's artifacts and the Codex login policy (below) rule it out. 
 - **Re-runs:** publish takes compute's output by artifact id, so re-running a failed publish finds it (a name
   with the attempt in it wouldn't). Artifacts are kept 7 days: a run of several plugins outlasts one.
 - **No caches** in any job: one written where plugin code ran would be restored in the trusted jobs.
+- **Pinned code:** the jobs run only code a reviewed commit chose. Actions are pinned by commit SHA (a tag
+  can be moved; Dependabot proposes the bumps), the agent CLIs by exact version (`@anthropic-ai/claude-code`,
+  `@openai/codex`, also in `langgraph.json`'s image), bumped by hand after checking their flags still hold.
 - **Codex login:** one ChatGPT login for the hub, in the `CODEX_AUTH_JSON` secret of `factory-github`
   ([codex_login.py](../factory/codex_login.py)). Every refresh spends the old refresh token, so a
   `codex-login` job before each plugin restores it, refreshes it when the access token has 2 days or less

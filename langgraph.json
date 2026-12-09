@@ -6,6 +6,6 @@
   "dockerfile_lines": [
     "RUN apt-get update && apt-get install -y --no-install-recommends openjdk-21-jdk-headless git curl ca-certificates nodejs npm && rm -rf /var/lib/apt/lists/*",
     "RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/githubcli-archive-keyring.gpg && echo \"deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" > /etc/apt/sources.list.d/github-cli.list && apt-get update && apt-get install -y gh",
-    "RUN npm install -g @anthropic-ai/claude-code @openai/codex"
+    "RUN npm install -g @anthropic-ai/claude-code@2.1.337 @openai/codex@0.166.0"
   ]
 }

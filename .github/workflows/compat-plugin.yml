@@ -79,7 +79,7 @@ jobs:
         run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
 
       # The App is installed on this repository too; this token can only write its environments' secrets.
-      - uses: actions/create-github-app-token@v3
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
@@ -87,12 +87,12 @@ jobs:
           repositories: ${{ steps.hub.outputs.name }}
           permission-environments: write
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           path: .factory
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -153,7 +153,7 @@ jobs:
             echo "::error::The hub must run from a private repository (docs/design.md#ci-setup)"; exit 1; }
 
       # metadata: read comes with any token.
-      - uses: actions/create-github-app-token@v3
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
@@ -164,13 +164,13 @@ jobs:
           permission-pull-requests: write
           permission-issues: write
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           path: .factory
 
       # Full history: prepare bundles the branch and the base (factory/prep.py check_full_history).
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.repo }}
           token: ${{ steps.app.outputs.token }}
@@ -178,7 +178,7 @@ jobs:
           persist-credentials: false
           path: plugin
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -238,7 +238,7 @@ jobs:
           echo "nonce=$(openssl rand -hex 8)" >> "$GITHUB_OUTPUT"
 
       # 7 days: a hub run of several plugins outlasts a day, and a failed publish may be re-run later.
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         if: steps.prepare.outputs.work == 'true'
         with:
@@ -282,12 +282,12 @@ jobs:
 
       # By id, and checked against the hashes the trusted jobs reported: an artifact re-uploaded under the
       # same name gets a new id.
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ inputs.factory_artifact }}
           path: ${{ runner.temp }}/factory-dl
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.prepare.outputs.prep_artifact }}
           path: ${{ runner.temp }}/prep-dl
@@ -308,7 +308,7 @@ jobs:
           tar -xzf "$archive" -C .factory
           echo "PREP_DIR=$(dirname "$record")" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -322,13 +322,15 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
+      # Pinned: a new release reaches the job holding the AI logins only by a reviewed bump, and
+      # agent_command and transcripts.session_files depend on its flags and file layout.
       - if: ${{ !inputs.verify_only }}
-        run: npm install -g @anthropic-ai/claude-code
+        run: npm install -g @anthropic-ai/claude-code@2.1.337
 
       # Fails in seconds, not after the Gradle build. `auth status` exits 1 when claude sees no token
       # but doesn't validate one: a rejected token fails in the run.
@@ -397,7 +399,7 @@ jobs:
           python .factory/run.py --db "$RUNNER_TEMP/factory.sqlite" start --from-prep "$PREP_DIR" \
             --repo "$RUNNER_TEMP/work/plugin" --auto-gate --intent "$RUNNER_TEMP/out/publish-intent.json"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: out
         if: steps.factory.outputs.status == 'publish_pending'
         with:
@@ -410,7 +412,7 @@ jobs:
       # Download: gh run download <run id> -p 'coder-transcripts-<key>-*'
       - name: Keep the coder's transcripts
         if: ${{ always() && !inputs.verify_only }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coder-transcripts-${{ inputs.key }}-${{ github.run_attempt }}-${{ steps.clock.outputs.nonce }}
           path: ${{ runner.temp }}/coder-transcripts
@@ -433,7 +435,7 @@ jobs:
       deployment: false
     steps:
       # A fresh token: an installation token lasts an hour, and compute takes up to six.
-      - uses: actions/create-github-app-token@v3
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
@@ -444,25 +446,25 @@ jobs:
           permission-pull-requests: write
           permission-issues: write
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           path: .factory
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - run: pip install ./.factory
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.prepare.outputs.prep_artifact }}
           path: ${{ runner.temp }}/prep-dl
 
       # Untrusted, kept apart from the factory's code. compute's id only picks which artifact of the run
       # publish checks.
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.compute.outputs.out_artifact }}
           path: ${{ runner.temp }}/untrusted

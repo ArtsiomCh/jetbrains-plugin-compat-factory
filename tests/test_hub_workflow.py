@@ -22,6 +22,21 @@ def steps(job):
     return JOBS[job].get("steps", [])
 
 
+@pytest.mark.parametrize("workflow", sorted(p.name for p in WORKFLOWS.glob("*.yml")))
+def test_every_action_is_pinned_by_commit(workflow):
+    """A tag can be moved to other code; a commit can't. Local workflows (./) are this repo's own."""
+    for ref in re.findall(r"^\s*(?:-\s*)?uses:\s*(\S+)", (WORKFLOWS / workflow).read_text(encoding="utf-8"), re.M):
+        assert ref.startswith("./") or re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref), ref
+
+
+def test_every_cli_install_is_pinned():
+    root = WORKFLOWS.parents[1]
+    texts = [p.read_text(encoding="utf-8") for p in (*WORKFLOWS.glob("*.yml"), root / "langgraph.json")]
+    installs = [pkg for text in texts for line in re.findall(r"npm install -g ([^\n\"]+)", text)
+                for pkg in line.split()]
+    assert installs and all(re.fullmatch(r"@[\w-]+/[\w-]+@\d+\.\d+\.\d+", p) for p in installs), installs
+
+
 def test_compute_has_no_github_access_and_only_the_ai_logins():
     compute = PLUGIN["jobs"]["compute"]
     assert compute["permissions"] == {}

@@ -1,0 +1,7 @@
+version: 2
+updates:
+  # The workflows pin every action by commit SHA (tests/test_hub_workflow.py); this proposes the bumps.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
