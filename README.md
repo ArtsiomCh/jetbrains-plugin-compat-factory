@@ -45,10 +45,12 @@ the [full graph](docs/architecture.md#the-graph).
 
 On CI, one hub repository runs the factory on a nightly schedule for every plugin repo in its `plugins.yml`,
 through a GitHub App, as three jobs per plugin: **prepare** (GitHub access, no plugin code), **compute**
-(plugin code and agents, no repository token) and **publish** (checked writes only). The maintainer's own hub
-is a private copy of this repository: its run artifacts hold the coder's transcripts of private plugin code,
-and Codex's ChatGPT login is allowed only in private repositories. In this repository the hub workflow is
-disabled, and it runs nowhere unless the `FACTORY_HUB_ENABLED` variable is `true`.
+(plugin code and agents, no repository token) and **publish** (checked writes only). A hub is a private
+repository holding only the hub workflow and its `plugins.yml`; it calls this repository's workflow pinned by
+commit, so every run uses code from this repository's main. Private, because its run artifacts hold the
+coder's transcripts of private plugin code, and Codex's ChatGPT login is allowed only in private
+repositories. In this repository the hub workflow is disabled, and it runs nowhere unless the
+`FACTORY_HUB_ENABLED` variable is `true`.
 
 ## Docs
 
@@ -73,9 +75,10 @@ pip install -e ".[dev]" && pytest
 python run.py start --repo ../my-plugin --base main --verify-only   # needs JAVA_HOME
 ```
 
-To run it every night on your own plugins, set up a hub: a private copy of this repository with a GitHub
-App. [Set up the hub](docs/operations.md#set-up-the-hub) lists what you need first and the steps; a coding
-agent opened in your copy can do most of them with you.
+To run it every night on your own plugins, set up a hub: a private repository with a copy of the hub
+workflow, your `plugins.yml` and a GitHub App. [Set up the hub](docs/operations.md#set-up-the-hub) lists what
+you need first and the steps; a coding agent opened in your clone of this repository can do most of them
+with you.
 
 ## License
 
