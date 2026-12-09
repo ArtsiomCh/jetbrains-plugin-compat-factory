@@ -51,8 +51,6 @@ jobs:
       contents: read
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
-      factory_artifact: ${{ steps.upload.outputs.artifact-id }}
-      factory_sha: ${{ steps.archive.outputs.sha }}
     steps:
       # Why: compat-plugin.yml's codex-login.
       - name: Refuse a public hub
@@ -81,24 +79,6 @@ jobs:
           PLUGIN: ${{ inputs.plugin }}
         run: python -I -m factory.hub matrix plugins.yml "$PLUGIN"
 
-      # The factory's code for the compute jobs, which get no repository access: a checkout there would
-      # let plugin build code read this private repository. Only what runs, not plugins.yml or the docs.
-      - name: Archive the factory
-        id: archive
-        run: |
-          git archive --format=tar.gz -o "$RUNNER_TEMP/factory.tar.gz" HEAD factory run.py pyproject.toml requirements.lock
-          echo "sha=$(sha256sum "$RUNNER_TEMP/factory.tar.gz" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-
-      # The attempt in the name: a re-run's upload would otherwise collide with the first attempt's.
-      # 7 days: the plugins run one after another, each up to 7 hours, and a failed job may be re-run later.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        id: upload
-        with:
-          name: factory-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/factory.tar.gz
-          if-no-files-found: error
-          retention-days: 7
-
   run:
     needs: plugins
     strategy:
@@ -119,7 +99,10 @@ jobs:
       verify_only: ${{ inputs.verify_only || false }}
       # Manual runs only: scheduled runs keep compatibility-only blocking.
       also_fix: ${{ github.event_name == 'workflow_dispatch' && inputs.also_fix || '' }}
-      factory_artifact: ${{ needs.plugins.outputs.factory_artifact }}
-      factory_sha: ${{ needs.plugins.outputs.factory_sha }}
     # Every secret lives in an environment that the called jobs name; the hub has no repository secrets.
-    secrets: inherit
+    # Passed by name (compat-plugin.yml says why).
+    secrets:
+      APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

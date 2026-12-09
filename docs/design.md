@@ -421,15 +421,17 @@ a public repository's artifacts and the Codex login policy (below) rule it out. 
 - **Three jobs per plugin**, split by what they hold. `prepare` and `publish` hold the App key (environment
   `factory-github`) and run no plugin code; each mints a token for that one plugin repo, narrowed to
   contents, pull requests and issues. `compute` runs the build and the agents with `permissions: {}` and only
-  the AI logins (environment `factory-ai`); it gets the factory's code and prepare's record as artifacts, by id
-  and checked against the hashes the trusted jobs output, not a checkout of this private repository.
+  the AI logins (environment `factory-ai`); it gets prepare's record as an artifact, by id and checked
+  against the hash prepare outputs.
   Everything compute leaves is untrusted, and publish rebuilds the write from prepare's record (above). A
   verify-only run gives compute no AI login either.
 - **Secrets** live in the two environments, each limited to the default branch by a custom branch policy, so
   a workflow run from any other branch can't read them; the jobs use `deployment: false`, which keeps the
   branch rule without listing runs under Deployments. Environment secrets are read when each job starts, not
   once per run, so a queued run doesn't start with a refresh token already spent. Both behaviours are
-  undocumented by GitHub and were tested. GitHub documents environments in private repositories for paid
+  undocumented by GitHub and were tested. The hub passes the secrets to compat-plugin.yml by name: GitHub
+  documents `secrets: inherit` only for callers in the same organisation or enterprise, and an environment
+  secret passed by name reaches the called job that names its environment. GitHub documents environments in private repositories for paid
   plans, yet the branch rule held in a Free-plan private repository; a new hub checks it with a canary
   ([operations](operations.md#set-up-the-hub)).
 - **Re-runs:** publish takes compute's output by artifact id, so re-running a failed publish finds it (a name
@@ -440,8 +442,11 @@ a public repository's artifacts and the Codex login policy (below) rule it out. 
   `@openai/codex`, also in `langgraph.json`'s image), bumped by hand after checking their flags still hold.
   Python packages come from `requirements.lock`: exact versions with hashes, wheels only, setuptools
   included so the factory itself installs with `--no-deps --no-build-isolation` and nothing is resolved
-  at run time. It is in the factory archive, so compute installs the same set. Linux and Python 3.12
-  only, as the jobs; local installs still resolve from `pyproject.toml`.
+  at run time. Linux and Python 3.12 only, as the jobs; local installs still resolve from `pyproject.toml`.
+  Each job of compat-plugin.yml fetches the factory, without credentials, from the repository and commit
+  its own workflow file came from (`job.workflow_repository`, `job.workflow_sha`; `github.*` names the
+  caller), and fails if either is empty: the workflow and the code it runs can't differ, so a hub that
+  pins the workflow by commit pins the code too.
 - **Codex login:** one ChatGPT login for the hub, in the `CODEX_AUTH_JSON` secret of `factory-github`
   ([codex_login.py](../factory/codex_login.py)). Every refresh spends the old refresh token, so a
   `codex-login` job before each plugin restores it, refreshes it when the access token has 2 days or less

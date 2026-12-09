@@ -104,7 +104,7 @@ draft the factory can't continue goes to `hand_over`.
 | [hub.py](../factory/hub.py) | The hub workflow's plugin list (`plugins.yml` to a matrix) and its notify comment | gh |
 | [jetbrains.py](../factory/jetbrains.py) | Latest build and release version from JetBrains' releases feed | network |
 | [run.py](../run.py) | CLI: `start` (also `--from-prep`), `resume`, `detect`, `prepare`, `publish`; SQLite checkpoints; exit codes; step outputs for CI | |
-| [.github/workflows/compat-factory.yml](../.github/workflows/compat-factory.yml) | The hub (off until `FACTORY_HUB_ENABLED`): reads `plugins.yml`, archives the factory, runs each plugin through `compat-plugin.yml` | |
+| [.github/workflows/compat-factory.yml](../.github/workflows/compat-factory.yml) | The hub (off until `FACTORY_HUB_ENABLED`): reads `plugins.yml`, runs each plugin through `compat-plugin.yml`, whose jobs fetch the factory at that file's commit | |
 | [.github/workflows/compat-plugin.yml](../.github/workflows/compat-plugin.yml) | One plugin in the hub: `codex-login`, `prepare` (App token), `compute` (no GitHub access), `publish` (App token) | |
 | [langgraph.json](../langgraph.json) | The graph for `langgraph dev` and LangSmith Deployment | |
 | [requirements.lock](../requirements.lock) | CI's Python packages: exact versions with hashes ([operations](operations.md#bump-pinned-versions)) | |

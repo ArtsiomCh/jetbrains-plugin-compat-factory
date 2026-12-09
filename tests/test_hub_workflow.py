@@ -50,8 +50,40 @@ def test_python_packages_come_only_from_the_hashed_lock():
     deps = re.search(r"dependencies = \[(.*?)\]", (root / "pyproject.toml").read_text(encoding="utf-8"), re.S)[1]
     wanted = {re.match(r"[A-Za-z0-9_.-]+", d)[0].lower() for d in re.findall(r'"([^"]+)"', deps)}
     assert wanted | {"setuptools"} <= pinned, (wanted | {"setuptools"}) - pinned
-    archive = next(s["run"] for s in steps("plugins") if s.get("name") == "Archive the factory")
-    assert "requirements.lock" in archive
+
+
+FETCH = "Fetch the factory"
+
+
+@pytest.mark.parametrize("job", ("codex-login", "prepare", "compute", "publish"))
+def test_each_called_job_runs_the_factory_from_the_workflows_own_commit(job):
+    """github.* names the caller; job.workflow_* names this file's repository and commit, which the hub pins."""
+    names = [s.get("name") for s in steps(job)]
+    assert names.count(FETCH) == 1
+    at = names.index(FETCH)
+    fetch = steps(job)[at]
+    assert fetch == steps("codex-login")[[s.get("name") for s in steps("codex-login")].index(FETCH)]
+    assert fetch["env"]["REPO"] == "${{ job.workflow_repository }}" and fetch["env"]["SHA"] == "${{ job.workflow_sha }}"
+    assert "exit 1" in fetch["run"]  # an empty context must not fall back to anything
+    assert all(".factory" not in yaml.safe_dump(s) for s in steps(job)[:at])
+    for step in steps(job)[at + 1:]:  # nothing else writes the factory's code
+        assert not re.search(r"git init|tar |mkdir \.factory", step.get("run", ""))
+        if step.get("uses", "").startswith("actions/checkout"):  # only prepare's, of the plugin repo
+            assert job == "prepare" and step["with"]["repository"] == "${{ inputs.repo }}"
+
+
+def test_the_factory_comes_only_from_the_called_workflows_commit():
+    for name in ("compat-factory.yml", "compat-plugin.yml"):
+        text = (WORKFLOWS / name).read_text(encoding="utf-8")
+        assert not re.search(r"factory\.tar|factory_sha|FACTORY_SHA|factory_artifact|factory-dl", text), name
+    assert not [s for s in steps("plugins") if s.get("uses", "").startswith("actions/upload-artifact")]
+
+
+def test_secrets_are_passed_by_name_and_each_one_used_is_declared():
+    declared = set(PLUGIN[True]["workflow_call"]["secrets"])
+    used = set(re.findall(r"secrets\.(\w+)", yaml.safe_dump(PLUGIN["jobs"])))
+    assert used == declared
+    assert HUB["jobs"]["run"]["secrets"] == {name: f"${{{{ secrets.{name} }}}}" for name in declared}
 
 
 def test_compute_has_no_github_access_and_only_the_ai_logins():
@@ -93,7 +125,6 @@ def test_every_artifact_is_downloaded_by_id_and_trusted_ones_checked_by_hash():
         downloads = [s["with"] for s in steps(job) if s.get("uses", "").startswith("actions/download-artifact")]
         assert downloads and all("artifact-ids" in d and "name" not in d for d in downloads)
         assert "PREP_SHA" in yaml.safe_dump(steps(job))
-    assert "FACTORY_SHA" in yaml.safe_dump(steps("compute"))
 
 
 def test_artifact_names_are_unique_per_plugin_and_attempt_and_unguessable_where_plugin_code_ran_before():
@@ -102,8 +133,7 @@ def test_artifact_names_are_unique_per_plugin_and_attempt_and_unguessable_where_
             if step.get("uses", "").startswith("actions/upload-artifact"):
                 name = step["with"]["name"]
                 assert "github.run_attempt" in name
-                # The plugins job uploads before any plugin code runs in the run.
-                assert job == "plugins" or ("inputs.key" in name and "nonce" in name)
+                assert "inputs.key" in name and "nonce" in name
 
 
 def test_compute_needs_a_successful_prepare_and_publish_a_nonempty_id():
