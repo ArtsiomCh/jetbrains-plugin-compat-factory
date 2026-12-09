@@ -1,8 +1,9 @@
-# The hub: runs the factory for every plugin repo in plugins.yml from this repository, with a GitHub App
-# instead of per-repo tokens (docs/design.md, "CI setup"). One plugin at a time, each in three jobs of
-# compat-plugin.yml: prepare (GitHub access, no plugin code), compute (plugin code and the agents, no
-# GitHub access) and publish (the App again, checking what compute recorded).
-# Off until the repository variable FACTORY_HUB_ENABLED is true, so a copy of this repository never runs it.
+# The hub: a private repository holding this file and plugins.yml runs the factory for every plugin repo
+# listed there, with a GitHub App instead of per-repo tokens (docs/design.md, "CI setup"). One plugin at a
+# time, each in three jobs of the public repository's compat-plugin.yml, pinned by commit below: prepare
+# (GitHub access, no plugin code), compute (plugin code and the agents, no GitHub access) and publish (the
+# App again, checking what compute recorded).
+# Off until the repository variable FACTORY_HUB_ENABLED is true, so a copy of this file never runs by itself.
 name: IDE compatibility factory
 
 on:
@@ -51,6 +52,11 @@ jobs:
       contents: read
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
+    # The factory this hub runs. Change both together with the run job's `uses:` below, to a commit of
+    # FACTORY_REPO's default branch (docs/operations.md, "Bump pinned versions").
+    env:
+      FACTORY_REPO: ArtsiomCh/jetbrains-plugin-compat-factory
+      FACTORY_SHA: ba993585a90edc46ac5b1ca0c7cd1ff875292d19
     steps:
       # Why: compat-plugin.yml's codex-login.
       - name: Refuse a public hub
@@ -60,9 +66,32 @@ jobs:
           [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = private ] || {
             echo "::error::The hub must run from a private repository (docs/design.md#ci-setup)"; exit 1; }
 
+      # For plugins.yml.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Only a commit on the default branch: GitHub also resolves a commit pushed to any fork through the
+      # parent repository's name, in a fetch and in `uses:`. The run job's `uses:` must name the same
+      # commit; a hub has no tests, so this reads the running workflow file. Retried as in compat-plugin.yml.
+      - name: Fetch the factory
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          [[ "$FACTORY_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$FACTORY_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::FACTORY_REPO must be owner/name and FACTORY_SHA a full commit id"; exit 1; }
+          wf=${GITHUB_WORKFLOW_REF#*/*/}
+          grep -qF "uses: $FACTORY_REPO/.github/workflows/compat-plugin.yml@$FACTORY_SHA" "${wf%@*}" || {
+            echo "::error::the run job's uses: must name $FACTORY_REPO at $FACTORY_SHA"; exit 1; }
+          for try in 1 2 3; do
+            rm -rf .factory
+            git clone -q --single-branch --no-tags "https://github.com/$FACTORY_REPO" .factory && break
+            [ "$try" = 3 ] && { echo "::error::couldn't clone $FACTORY_REPO"; exit 1; }
+            sleep $((try * 10))
+          done
+          git -C .factory merge-base --is-ancestor "$FACTORY_SHA" HEAD || {
+            echo "::error::$FACTORY_SHA isn't on $FACTORY_REPO's default branch"; exit 1; }
+          git -C .factory -c advice.detachedHead=false checkout -q "$FACTORY_SHA"
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -70,9 +99,10 @@ jobs:
 
       # Hashed wheels only, then the factory without resolving anything (docs/design.md, "Pinned code").
       - run: |
-          pip install --require-hashes --only-binary :all: -r requirements.lock
-          pip install --no-deps --no-build-isolation .
+          pip install --require-hashes --only-binary :all: -r .factory/requirements.lock
+          pip install --no-deps --no-build-isolation ./.factory
 
+      # -I: the installed factory, not a factory/ directory in the hub's checkout.
       - name: Plugins to run
         id: matrix
         env:
@@ -88,7 +118,8 @@ jobs:
       fail-fast: false
     permissions:
       contents: read
-    uses: ./.github/workflows/compat-plugin.yml
+    # The plugins job's FACTORY_REPO at its FACTORY_SHA (an expression can't go here).
+    uses: ArtsiomCh/jetbrains-plugin-compat-factory/.github/workflows/compat-plugin.yml@ba993585a90edc46ac5b1ca0c7cd1ff875292d19
     with:
       repo: ${{ matrix.repo }}
       owner: ${{ matrix.owner }}

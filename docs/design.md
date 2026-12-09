@@ -405,10 +405,12 @@ History: [CI login and risks][h-1124-codex], [notify step][h-1127-notify], [tran
 
 ## CI setup
 
-CI runs from this repository's hub workflow ([compat-factory.yml](../.github/workflows/compat-factory.yml)):
-it runs every plugin repo listed in `plugins.yml` with a GitHub App, and the plugin repos need no workflow,
-secrets or tokens. It is off until the repository variable `FACTORY_HUB_ENABLED` is `true`, so a copy of the
-repository never runs it. It runs only in a private repository: the first step of every job that starts a
+CI runs from a hub: a private repository holding [compat-factory.yml](../.github/workflows/compat-factory.yml)
+and a `plugins.yml`. It runs every plugin repo listed there with a GitHub App, and the plugin repos need no
+workflow, secrets or tokens. The hub needs no factory code of its own: it calls the public repository's
+[compat-plugin.yml](../.github/workflows/compat-plugin.yml) pinned by commit. It is off until the repository
+variable `FACTORY_HUB_ENABLED` is `true`, so a copy of the file never runs by itself. It runs only in a
+private repository: the first step of every job that starts a
 plugin's run asks GitHub whether the repository running it (the caller's, for the reusable workflow) is
 private (not public, nor an enterprise's internal one), and fails otherwise or when it can't tell, since
 a public repository's artifacts and the Codex login policy (below) rule it out. Setup: [operations](operations.md#set-up-the-hub).
@@ -446,7 +448,11 @@ a public repository's artifacts and the Codex login policy (below) rule it out. 
   Each job of compat-plugin.yml fetches the factory, without credentials, from the repository and commit
   its own workflow file came from (`job.workflow_repository`, `job.workflow_sha`; `github.*` names the
   caller), and fails if either is empty: the workflow and the code it runs can't differ, so a hub that
-  pins the workflow by commit pins the code too.
+  pins the workflow by commit pins the code too. The hub's own `plugins` job builds the matrix with the
+  factory at that same commit (`FACTORY_SHA`; the job refuses a `uses:` pin that differs), after checking
+  it is on the public repository's default branch: GitHub also resolves a commit pushed to a fork through
+  the parent's name. A hub's copy of compat-factory.yml must fit both its pinned compat-plugin.yml and the
+  current one, so the workflow's inputs and secrets change additively (the tests check both).
 - **Codex login:** one ChatGPT login for the hub, in the `CODEX_AUTH_JSON` secret of `factory-github`
   ([codex_login.py](../factory/codex_login.py)). Every refresh spends the old refresh token, so a
   `codex-login` job before each plugin restores it, refreshes it when the access token has 2 days or less

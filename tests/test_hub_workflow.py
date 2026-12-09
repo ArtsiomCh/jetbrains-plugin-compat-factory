@@ -1,6 +1,7 @@
 """The hub workflows' trust rules (docs/design.md, "Agent code runs without publish rights"), checked on the
 YAML: a later edit that breaks one fails here, not on a nightly run."""
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,21 @@ def load(name):
 HUB, PLUGIN = load("compat-factory.yml"), load("compat-plugin.yml")
 JOBS = {**HUB["jobs"], **PLUGIN["jobs"]}
 TRUSTED = ("codex-login", "prepare", "publish")
+
+
+def pinned_plugin():
+    """compat-plugin.yml at the hub's pin, which is what a hub run calls: a commit before this one, so only
+    when the clone has it (the public repository's test run fetches the whole history)."""
+    sha = HUB["jobs"]["plugins"]["env"]["FACTORY_SHA"]
+    out = subprocess.run(["git", "show", f"{sha}:.github/workflows/compat-plugin.yml"], cwd=WORKFLOWS,
+                         capture_output=True, text=True, encoding="utf-8")
+    if out.returncode:
+        pytest.skip(f"this clone hasn't the pinned commit {sha[:12]}")
+    return yaml.safe_load(out.stdout)
+
+
+# The hub must fit both: the pinned file runs now, the local one after the next bump.
+CALLED = pytest.mark.parametrize("called", [lambda: PLUGIN, pinned_plugin], ids=["local", "pinned"])
 
 
 def steps(job):
@@ -75,13 +91,29 @@ def test_each_called_job_runs_the_factory_from_the_workflows_own_commit(job):
 def test_the_factory_comes_only_from_the_called_workflows_commit():
     for name in ("compat-factory.yml", "compat-plugin.yml"):
         text = (WORKFLOWS / name).read_text(encoding="utf-8")
-        assert not re.search(r"factory\.tar|factory_sha|FACTORY_SHA|factory_artifact|factory-dl", text), name
+        assert not re.search(r"factory\.tar|factory_sha|factory_artifact|factory-dl", text), name
     assert not [s for s in steps("plugins") if s.get("uses", "").startswith("actions/upload-artifact")]
 
 
-def test_secrets_are_passed_by_name_and_each_one_used_is_declared():
-    declared = set(PLUGIN[True]["workflow_call"]["secrets"])
-    used = set(re.findall(r"secrets\.(\w+)", yaml.safe_dump(PLUGIN["jobs"])))
+def test_the_hub_matrix_and_the_called_workflow_come_from_one_pinned_commit():
+    env = HUB["jobs"]["plugins"]["env"]
+    assert re.fullmatch(r"[0-9a-f]{40}", env["FACTORY_SHA"])
+    assert HUB["jobs"]["run"]["uses"] == \
+        f"{env['FACTORY_REPO']}/.github/workflows/compat-plugin.yml@{env['FACTORY_SHA']}"
+    fetch = next(s for s in steps("plugins") if s.get("name") == FETCH)
+    assert "merge-base --is-ancestor" in fetch["run"] and "exit 1" in fetch["run"]
+    assert '"uses: $FACTORY_REPO/.github/workflows/compat-plugin.yml@$FACTORY_SHA"' in fetch["run"]
+    names = [s.get("name") for s in steps("plugins")]
+    assert all(".factory" not in yaml.safe_dump(s) for s in steps("plugins")[:names.index(FETCH)])
+    # Not the hub checkout's own factory/, which the private hub still has.
+    assert next(s for s in steps("plugins") if s.get("id") == "matrix")["run"].startswith("python -I -m factory.hub ")
+
+
+@CALLED
+def test_secrets_are_passed_by_name_and_each_one_used_is_declared(called):
+    plugin = called()
+    declared = set(plugin[True]["workflow_call"]["secrets"])  # YAML 1.1 reads the key `on` as True
+    used = set(re.findall(r"secrets\.(\w+)", yaml.safe_dump(plugin["jobs"])))
     assert used == declared
     assert HUB["jobs"]["run"]["secrets"] == {name: f"${{{{ secrets.{name} }}}}" for name in declared}
 
@@ -185,8 +217,9 @@ def test_the_job_clock_stays_5_minutes_under_the_compute_timeout():
     assert int(re.search(r"\+ (\d+) \* 60", clock)[1]) == compute["timeout-minutes"] - 5
 
 
-def test_the_called_workflow_gets_every_input_it_requires():
+@CALLED
+def test_the_called_workflow_gets_every_input_it_requires(called):
     given = set(HUB["jobs"]["run"]["with"])
-    declared = PLUGIN[True]["workflow_call"]["inputs"]  # YAML 1.1 reads the key `on` as True
+    declared = called()[True]["workflow_call"]["inputs"]
     assert given <= set(declared)
     assert {k for k, v in declared.items() if v.get("required")} <= given
