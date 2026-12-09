@@ -73,6 +73,10 @@ pip install -e ".[dev]" && pytest
 python run.py start --repo ../my-plugin --base main --verify-only   # needs JAVA_HOME
 ```
 
+To run it every night on your own plugins, set up a hub: a private copy of this repository with a GitHub
+App. [Set up the hub](docs/operations.md#set-up-the-hub) lists what you need first and the steps; a coding
+agent opened in your copy can do most of them with you.
+
 ## License
 
 [MIT](LICENSE)
