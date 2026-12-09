@@ -103,7 +103,9 @@ def _mask(data: bytes) -> None:
         except Exception as e:  # the message must not echo the content
             raise LoginError(f"unreadable auth.json ({type(e).__name__})") from None
         for value in _secret_strings(parsed):
-            print(f"::add-mask::{value}")
+            # Flushed: stdout to a pipe is block-buffered, so an error printed to stderr meanwhile
+            # would reach the log before the runner had the mask.
+            print(f"::add-mask::{value}", flush=True)
 
 
 def check(data: bytes) -> datetime:
@@ -158,6 +160,12 @@ def refresh(home: Path, env: str = ENVIRONMENT) -> None:
                             "-c", "model_reasoning_effort=low", "Reply with the single word OK."],
                            cwd=tmp, timeout=600, env={**os.environ, "CODEX_HOME": str(home)})
     after = auth.read_bytes() if auth.exists() else b""
+    # Before any error below prints codex's output, which could hold the new tokens.
+    if after:
+        try:
+            _mask(after)
+        except LoginError:  # unreadable: nothing to mask, and _tokens reports it
+            pass
     new_refresh = _tokens(after).get("refresh_token") if after else None
     if new_refresh == old_refresh:
         # Unrotated here, but not proven unspent: the server may have rotated it and the response got
@@ -168,9 +176,9 @@ def refresh(home: Path, env: str = ENVIRONMENT) -> None:
                          f"the next run retries. If that run fails the same way, the stored login is spent: "
                          f"{reseed(env)}\n{tail(out + err, 30)}")
     if not new_refresh:
+        # Without codex's output: the new tokens it may hold aren't on disk to be masked.
         raise LoginError(f"Codex lost its login while refreshing (exit {rc}); the stored one may be spent. "
-                         f"{reseed(env)}\n{tail(out + err, 30)}")
-    _mask(after)
+                         f"{reseed(env)}")
     # A rotated token is what counts: a failed prompt after the refresh still leaves a login to save.
     if rc != 0:
         print(f"::warning::codex exec exited {rc} after refreshing the login:\n{tail(out + err, 20)}")

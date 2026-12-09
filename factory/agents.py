@@ -848,8 +848,8 @@ def review_diff(diff: str, state, commits: str = "", bump_only: bool = False,
 
 def summarize_agent_output(out: str) -> str:
     # Stripped: the PR body's factory log shows each entry's first line, which was blank when the
-    # agent's output started with one.
-    return tail(out.strip(), 15).strip()
+    # agent's output started with one. Redacted before the cut, which could leave half a secret.
+    return tail(transcripts.redact(out.strip()), 15).strip()
 
 
 def review_history(review: dict, attempt: int) -> str:

@@ -7,6 +7,7 @@ import pytest
 
 import run
 from factory import nodes, publish
+from factory import pause as pause_mod
 
 SHA = "c" * 40
 
@@ -36,6 +37,56 @@ def test_each_write_round_trips_and_names_its_status(head, tmp_path, node, extra
     assert publish.status(intent) == status and intent.op == "a" * 32  # every kind names its run
     publish.record(intent, path)
     assert publish.load(path) == intent  # recorded again (a NET_RETRY): replaced, not appended
+
+
+def test_a_recorded_write_carries_no_credential(head, monkeypatch, tmp_path):
+    """Agent output, review concerns and a CLI's message all reach the PR body; one redaction covers them."""
+    token = "sk-ant-oat01-" + "z" * 40
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", token)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    path = tmp_path / "intent.json"
+    nodes.escalate(state(intent_file=str(path), run_id="a" * 32, history=[f"Agent said {token}"],
+                         review={"verdict": "request_changes", "summary": token, "concerns": [token]}))
+    text = path.read_text(encoding="utf-8")
+    assert token not in text and "[REDACTED]" in text
+
+
+def test_a_resumed_write_carries_no_credential_and_its_block_still_parses(head, monkeypatch, tmp_path):
+    """The progress block is rendered from intent.progress at publish time, in a job without the logins."""
+    token = "sk-ant-oat01-" + "z" * 40
+    key = "-----BEGIN KEY-----\n" + "k" * 30 + "\n-----END KEY-----"
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", token)
+    monkeypatch.setenv("SIGNING_PRIVATE_KEY", key)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    path = tmp_path / "intent.json"
+    nodes.escalate(state(intent_file=str(path), run_id="a" * 32, resume={"number": 9, "url": "u", "head": SHA},
+                         also_fix=["deprecated"], earlier_concerns=[f"see <{token}>"],
+                         leftover_reasons={"use A": "x" * 190 + token}, history=[f"said {key}"]))
+    text = path.read_text(encoding="utf-8")
+    assert token not in text and "k" * 30 not in text
+    intent = publish.load(path)
+    for env in ("CLAUDE_CODE_OAUTH_TOKEN", "SIGNING_PRIVATE_KEY"):  # the publish job has neither
+        monkeypatch.delenv(env)
+    prior = pause_mod.Paused(build="263.1", version="2026.3", channel="release", also_fix=["deprecated"],
+                             attempts=1, role="time", cli="", reason="", resets_at=None, paused_at=1.0, head=SHA)
+    block = publish._progress_block(intent, prior, SHA)
+    assert token[:20] not in block and pause_mod.parse(block).leftover_reasons
+
+
+def test_a_first_pause_block_survives_redaction(head, monkeypatch, tmp_path):
+    """A credential that also appears in the block's typed fields mustn't break it (only texts are redacted)."""
+    monkeypatch.setenv("PUBLISH_TOKEN", "compat-factory-state")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    path = tmp_path / "intent.json"
+    nodes.pause(state(intent_file=str(path), run_id="a" * 32, out_of_time=True, work_to_ship=True))
+    assert pause_mod.parse(publish.load(path).body).attempts == 1
+
+
+def test_the_run_log_carries_no_credential(monkeypatch, capsys):
+    token = "ghs_" + "q" * 36
+    monkeypatch.setenv("GH_TOKEN", token)
+    run.log("detect_target", [f"oops {token}"])
+    assert capsys.readouterr().out == "[detect_target] oops [REDACTED]\n"
 
 
 def test_a_pause_keeps_paused_at_only_when_published(head, monkeypatch, tmp_path):

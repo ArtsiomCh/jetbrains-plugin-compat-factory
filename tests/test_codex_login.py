@@ -124,10 +124,21 @@ def test_unrotated_refresh_fails_and_leaves_the_stored_login_for_the_save_step(t
 def test_refresh_that_loses_the_login_says_it_may_be_spent(tmp_path, monkeypatch):
     restore(auth_json(), tmp_path, NOW)
     fake_codex(monkeypatch, rotate=False, rc=1, delete=True)
-    with pytest.raises(LoginError, match="may be spent"):
+    with pytest.raises(LoginError, match="may be spent") as e:
         refresh(tmp_path)
+    assert "OK" not in str(e.value)  # codex's output, which may hold tokens no file shows to mask
     with pytest.raises(LoginError, match="No readable auth.json"):
         save(tmp_path, "o/r")
+
+
+def test_a_failed_refresh_masks_the_login_before_its_error_shows_codex_output(tmp_path, monkeypatch, capsys):
+    restore(auth_json(), tmp_path, NOW)
+    capsys.readouterr()
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    fake_codex(monkeypatch, rotate=False, rc=1)
+    with pytest.raises(LoginError):
+        refresh(tmp_path)
+    assert "::add-mask::rt-1" in capsys.readouterr().out.splitlines()
 
 
 def test_refresh_masks_the_new_tokens_in_ci(tmp_path, monkeypatch, capsys):

@@ -41,18 +41,50 @@ def _strings(value) -> list[str]:
     return [s for v in value for s in _strings(v)] if isinstance(value, list) else []
 
 
+# Beyond the known names: any variable named as a credential (a whole word), such as an adopter's
+# signing key for Gradle, but not one that only points at one (ACTIONS_ID_TOKEN_REQUEST_URL).
+_SECRET_NAME = re.compile(r"(^|_)(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|(API|PRIVATE|ACCESS)_KEY)(_|$)", re.I)
+_POINTER_NAME = re.compile(r"_(URL|URI|FILE|PATH|DIR|HOME|ID|NAME|HOST|TYPE)$", re.I)
+
+
 def secret_values() -> list[str]:
     """Credentials the coder's tools could have printed: it keeps the AI login, Gradle runs build code it
     edited, and CI's Codex login sits on the same runner. Longest first, so a secret containing
-    another is replaced whole. Tokens hold no characters JSON escapes, so they appear verbatim."""
+    another is replaced whole."""
     values = [os.environ.get(k, "") for k in (*GITHUB_SECRETS, *AI_SECRETS)]
+    values += [v for k, v in os.environ.items() if _SECRET_NAME.search(k) and not _POINTER_NAME.search(k)]
     codex_auth = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json"
     try:
         values += _strings(json.loads(codex_auth.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         pass
-    # Stripped: a value pasted with a line break appears JSON-escaped (\n) in the transcript.
-    return sorted({v.strip() for v in values if len(v.strip()) >= MIN_SECRET_LEN}, key=len, reverse=True)
+    # Stripped: a value pasted with a line break appears JSON-escaped (\n) in the transcript. A value
+    # with a quote, backslash or line break inside (a private key) appears escaped too.
+    found = {v.strip() for v in values if len(v.strip()) >= MIN_SECRET_LEN}
+    found |= {json.dumps(v)[1:-1] for v in found}
+    # Each line of a multi-line one (a private key) too: a log or PR line can hold just one of them.
+    found |= {ln.strip() for v in found for ln in v.splitlines() if len(ln.strip()) >= MIN_SECRET_LEN}
+    return sorted(found, key=len, reverse=True)
+
+
+def redact(text: str, secrets: list[str] | None = None) -> str:
+    """Text that leaves the run (the log, a PR) with every known credential replaced. Before any cut
+    or encoding: half a secret, or one with its < escaped, no longer matches."""
+    for s in secret_values() if secrets is None else secrets:
+        text = text.replace(s, REDACTED)
+    return text
+
+
+def redact_data(value, secrets: list[str] | None = None):
+    """redact() over every string in a JSON-like value, keys included."""
+    secrets = secret_values() if secrets is None else secrets
+    if isinstance(value, str):
+        return redact(value, secrets)
+    if isinstance(value, dict):
+        return {redact_data(k, secrets): redact_data(v, secrets) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_data(v, secrets) for v in value]
+    return value
 
 
 def _copy_redacted(src: Path, dest: Path, secrets: list[str]) -> None:

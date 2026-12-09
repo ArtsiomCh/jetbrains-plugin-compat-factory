@@ -229,6 +229,23 @@ def test_untrusted_env_drops_actions_command_files(monkeypatch):
     assert "FACTORY_TRANSCRIPTS" not in env
 
 
+def test_untrusted_env_cuts_stored_gh_and_git_logins(monkeypatch):
+    # A helper from every config layer a parent can set: files, GIT_CONFIG_COUNT pairs, `git -c`.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "credential.helper")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "fromcount")
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.autocrlf'='false' 'credential.helper'='fromparent'")
+    env = untrusted_env()
+    assert Path(env["GH_CONFIG_DIR"]).is_dir() and not any(Path(env["GH_CONFIG_DIR"]).iterdir())
+    assert untrusted_env()["GH_CONFIG_DIR"] == env["GH_CONFIG_DIR"]  # one directory, not one per call
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    # The empty value comes last, so it resets the list git built from everything before it.
+    _, out, _ = run(["git", "config", "--show-origin", "--get-all", "credential.helper"], env=env)
+    assert out.splitlines()[-1] == "command line:\t" and "fromparent" in out and "fromcount" in out
+    _, autocrlf, _ = run(["git", "config", "core.autocrlf"], env=env)
+    assert autocrlf.strip() == "false"  # the parent's other settings are kept
+
+
 # ---------------------------------------------------------------- refs and reports
 
 def test_remote_ref_exists_distinguishes_missing_from_error(repo, tmp_path):
@@ -350,6 +367,20 @@ def test_branch_prs_asks_for_state_and_labels_of_every_pr(monkeypatch):
     args = seen["args"]
     assert {"state", "labels"} <= set(args[args.index("--json") + 1].split(","))
     assert args[args.index("--state") + 1] == "all" and int(args[args.index("--limit") + 1]) >= 500
+
+
+@pytest.mark.parametrize("call", [lambda r: r.branch_prs("compat/263.1", "."), lambda r: r.open_prs("."),
+                                  lambda r: r.labelled_prs("compat-factory-paused", ".")])
+def test_pr_lists_leave_out_fork_prs(monkeypatch, call):
+    """A fork's PR from a branch named compat/<build> mustn't mark the build handled or be resumed."""
+    from factory import repo_ops
+    prs = [{"number": 1, "isCrossRepository": True}, {"number": 2, "isCrossRepository": False}]
+
+    def gh(args, cwd, repo):
+        assert "isCrossRepository" in args[args.index("--json") + 1].split(",")
+        return prs
+    monkeypatch.setattr(repo_ops, "_gh_pr_list", gh)
+    assert [p["number"] for p in call(repo_ops)] == [2]
 
 
 def test_newer_builds_dont_wait_for_an_ignored_open_pr(monkeypatch):

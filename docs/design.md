@@ -302,6 +302,24 @@ The agents and Gradle get an environment without the GitHub token or the Actions
 Claude reviewer runs with `--safe-mode`, so hooks or a `CLAUDE.md` the coder wrote don't load; the Codex
 reviewer works in a clean checkout of HEAD.
 
+Locally that environment also points gh at an empty config directory and clears git's credential
+helpers, so gh and git over HTTPS in build code don't use the maintainer's stored logins (SSH keys and
+an ssh-agent still work). It is not a sandbox:
+the code runs as the maintainer and can read their files and keyring, so a local run is only for plugins
+whose code the maintainer trusts ([operations](operations.md#run-locally)). The same holds for a LangGraph
+server: whoever can start a run chooses the repository, the verify command and the agents.
+
+The texts a run writes are redacted before they leave it: the run log (`run.log`, error messages,
+tracebacks), the PR's title, body and comments (`nodes._publish`), the pause block's texts
+(`pause.render`), and commit messages. Always before a text is cut or encoded, which would leave half a
+secret, or one with its `<` escaped, that no longer matches. Redacted are the known credentials, any
+variable named as one (`*_TOKEN`, `*_PASSWORD`, `*_PRIVATE_KEY` and the like, not `*_URL` or `*_FILE`) and
+the Codex login's strings, verbatim, JSON-escaped and line by line. Not covered: values under 16
+characters, credentials the run doesn't know, and the code the coder commits.
+
+PRs from forks don't count: a fork's PR from a `compat/<build>` branch would otherwise mark the build
+handled, or be taken for a paused draft (`repo_ops._own_prs`).
+
 **Publishing is the run's last step, as data** ([publish.py](../factory/publish.py)). A run makes its GitHub
 writes in one terminal node: a new PR (opened, escalated, or a first pause), a resumed PR finished or paused
 again, a hand-over, or the checked tag. The node describes them as one intent: what to push, which PR, title,

@@ -19,6 +19,7 @@ python run.py resume --thread compat-1a2b3c4d --action retry_review   # the revi
 pytest
 ```
 
+- **Trust:** a local run builds agent-edited code as you. The factory keeps the GitHub token out of its environment and stops gh and git over HTTPS there from using your stored logins (a build's HTTPS git fetch that needs them fails; SSH still works), but that code can still read your files: gh's keyring entry, `~/.codex/auth.json`, the Claude login, SSH keys. Run plugins whose code you don't trust only in a throwaway VM or container ([design](design.md#agent-code-runs-without-publish-rights)).
 - **JDK:** Gradle needs one. If `java` isn't on `PATH`, set `JAVA_HOME` first; otherwise the run stops with `status=setup_error` (exit 2).
 - **Don't set `ANTHROPIC_API_KEY`:** `claude -p` then bills the API instead of the subscription.
 - **Side effects of a full run:** approving at the gate opens a PR, and running out of fix attempts pushes a draft "[needs human]" PR without asking; local escalation doesn't go through the gate yet. Locally a clean build pushes nothing.
@@ -28,7 +29,7 @@ pytest
 - Worktrees go to `<plugin repo>/../.compat-worktrees/<repo>-<build>` (cleanup runs: `<repo>-cleanup-<build>`), recreated on every new run. `start --thread` takes only a new thread ID; continue an existing one with `resume`.
 - **A split run** ([design](design.md#agent-code-runs-without-publish-rights)): `run.py prepare --repo ../my-plugin --target-build <build> --out prep/` does the GitHub part (without `--base` it asks GitHub for the default branch) and publishes a hand-over itself. Then `run.py start --from-prep prep/ --repo <new dir>/my-plugin --auto-gate --intent w.json` continues offline in a repository rebuilt from `prep/work.bundle`, and writes `w.json.bundle` next to the intent when the write pushes a commit. `run.py publish --intent w.json --prep prep/ --bundle w.json.bundle --repo <another new dir>/my-plugin` (a new directory each attempt) does the write as the record allows it (exit 2, `status=publish_refused`, when it doesn't fit). Only a prepared run records its write: `--intent` needs `--from-prep`, and `publish` needs `--prep`, `--bundle` and `--repo` (the bundle is absent when nothing is pushed). The new directory and the worktree next to it (`<new dir>/.compat-worktrees/my-plugin-<build>`) must not exist or must be empty.
 - **A preview:** `run.py detect --repo ../my-plugin --base <default branch>` (`--base` defaults to `main`) runs only the first node, which asks GitHub what a run would pick (a new build, a cleanup with `--also-fix`, a paused draft with `--paused any`) and changes nothing.
-- `langgraph dev` opens the same graph in LangGraph Studio, where you can step through nodes and resume the interrupt.
+- `langgraph dev` opens the same graph in LangGraph Studio, where you can step through nodes and resume the interrupt. Its API runs whatever repository, verify command and agents a caller passes, with your logins: keep it on localhost (its default), and don't share the address.
 
 ## Replay a past PR locally
 
@@ -176,7 +177,7 @@ echo setuptools | uv pip compile pyproject.toml - --generate-hashes --no-header 
 ## Deploy options
 
 - **GitHub Actions** (in use): the hub workflow ([design](design.md#ci-setup), [setup](#set-up-the-hub)). Its `prepare` job decides first whether there is work, so a day with nothing new ends there. `--auto-gate`: no interactive pause, the PR is opened ready for review, and merging it is the human gate (escalations are drafts). The fixer is `claude:opus:high` and the reviewer `codex:gpt-6.2-sol:high` (`codex:gpt-6.2-astra:medium` for a coder's `deep-review:` question, `codex:gpt-6-luna:high` near a limit), on the hub's own Codex login, which a `codex-login` job before each plugin restores, refreshes when due and saves back. Pushes and PRs use the App's token: unlike `GITHUB_TOKEN`'s, its events start the plugin repo's workflows.
-- **LangSmith Deployment.** `langgraph deploy`; start runs with `repo_url` instead of `repo_path`, and resume the interrupt in Studio or through `langgraph-sdk`. The image needs a JDK, `gh` and the agent CLIs (`dockerfile_lines` in `langgraph.json`), logged in; Gradle builds are heavy for a shared runtime.
+- **LangSmith Deployment.** `langgraph deploy`; start runs with `repo_url` instead of `repo_path`, and resume the interrupt in Studio or through `langgraph-sdk`. The image needs a JDK, `gh` and the agent CLIs (`dockerfile_lines` in `langgraph.json`), logged in; Gradle builds are heavy for a shared runtime. Anyone who can start a run there runs code with those logins, so give access only to operators you'd hand the logins to.
 - **AWS Bedrock AgentCore Runtime.** Each session gets its own isolated environment. Wrap `graph` in a `BedrockAgentCoreApp` entrypoint and pass a Postgres or DynamoDB checkpointer for the gate.
 
 ## Verify against your setup

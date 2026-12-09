@@ -104,3 +104,18 @@ def test_the_reviewers_events_are_kept_redacted_and_summarised(monkeypatch, tmp_
     assert TOKEN[:20] not in (tmp_path / "review-4" / "codex-events.jsonl").read_text(encoding="utf-8")
     assert (tmp_path / "review-2-2" / "codex-events.jsonl").is_file()
     assert transcripts.keep_review(3, "") == "" and not (tmp_path / "review-3").exists()
+
+
+def test_credentials_named_as_such_are_redacted_too(monkeypatch, tmp_path):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))  # no auth.json
+    key = "-----BEGIN KEY-----\nabcdefghijklmnop\n-----END KEY-----"
+    monkeypatch.setenv("SIGNING_PRIVATE_KEY", key)
+    monkeypatch.setenv("PUBLISH_TOKEN", "p" * 20)
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://example.com/" + "u" * 20)  # points at one
+    monkeypatch.setenv("TOKENIZER_MODEL", "t" * 20)  # not the whole word
+    secrets = transcripts.secret_values()
+    assert "p" * 20 in secrets and key in secrets
+    assert json.dumps(key)[1:-1] in secrets  # as it appears inside a JSON transcript
+    assert not any(s.startswith(("https://", "ttt")) for s in secrets)
+    text = f"token {'p' * 20}, key {json.dumps(key)}"
+    assert transcripts.redact(text) == f"token {transcripts.REDACTED}, key \"{transcripts.REDACTED}\""

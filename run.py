@@ -35,7 +35,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
-from factory import prep, publish
+from factory import prep, publish, transcripts
 from factory.agents import parse_spec
 from factory.graph import build_graph, transient
 from factory.nodes import detect_target, worktree_path
@@ -61,6 +61,13 @@ def build_arg(build: str) -> str:
     return build
 
 
+def log(node: str, lines) -> None:
+    """A node's history lines in the run log, redacted: they carry agent and tool output."""
+    secrets = transcripts.secret_values()
+    for line in lines:
+        print(f"[{node}] {transcripts.redact(line, secrets)}")
+
+
 def thread_exists(saver, config) -> bool:
     """A start on a used thread would merge into its old values: input fields left out (also_fix,
     the goal counts) keep their previous values, so a plain start could run as a cleanup."""
@@ -78,15 +85,14 @@ def drive(graph, inp, config, interactive: bool) -> str | None:
                     if update:  # empty for a static breakpoint (--verify-only), handled below
                         paused = update[0].value
                     continue
-                for line in (update or {}).get("history", []):
-                    print(f"[{node}] {line}")
+                log(node, (update or {}).get("history", []))
         if paused is None:
             snap = graph.get_state(config)
             final = snap.values
             if snap.next:  # stopped at the --verify-only breakpoint
                 print("\n=== Verify only: stopped before", ", ".join(snap.next), "===")
                 for p in final.get("problems", []):
-                    print(f"\n[{p['kind']}] {p['source']}\n{p['text']}")
+                    print(transcripts.redact(f"\n[{p['kind']}] {p['source']}\n{p['text']}"))
                 ok = final.get("build_ok") and not has_blocking(final.get("problems", []))  # as routes.after_verify
                 status = "verified" if ok else "verify_problems"
                 print(f"\nstatus={status} build_ok={final.get('build_ok')} thread={thread}")
@@ -96,7 +102,7 @@ def drive(graph, inp, config, interactive: bool) -> str | None:
             step_output({"status": final.get("status", ""), "pr_url": final.get("pr_url", "")})
             return final.get("status")
 
-        print("\n=== Waiting for you ===\n" + json.dumps(paused, indent=2, default=str))
+        print("\n=== Waiting for you ===\n" + json.dumps(transcripts.redact_data(paused), indent=2, default=str))
         if not interactive:
             print(f"\nResume later: python run.py resume --thread {thread} --action approve")
             return None
@@ -113,7 +119,7 @@ def retried(name: str, call, attempts: int = 3, wait: float = 5.0):
         except Exception as e:
             if attempt == attempts or not transient(e):
                 raise
-            print(f"[{name}] attempt {attempt} failed ({type(e).__name__}: {e}); retrying")
+            print(transcripts.redact(f"[{name}] attempt {attempt} failed ({type(e).__name__}: {e}); retrying"))
             time.sleep(wait * attempt)
     raise AssertionError("unreachable")
 
@@ -122,8 +128,7 @@ def detect(inp: dict, attempts: int = 3, wait: float = 5.0) -> bool:
     """The graph's first node alone, without Gradle, agents or a checkpoint: a preview of what a run
     would pick (a build, a cleanup, a paused PR). Reads GitHub and the releases feed; writes nothing."""
     update = retried("detect_target", lambda: detect_target(inp), attempts, wait)
-    for line in update.get("history", []):
-        print(f"[detect_target] {line}")
+    log("detect_target", update.get("history", []))
     work = update.get("status") == "running"
     outputs = {"work": str(work).lower(), "target_build": update.get("target_build", ""),
                "target_version": update.get("target_version", ""),
@@ -148,8 +153,7 @@ def publish_recorded(path: str, prep_dir: Path, bundle: Path, repo: Path, attemp
     # No bundle for a write that pushes no commit (a tag, a hand-over).
     intent, lease = publish.checked(intent, record, repo.resolve(), bundle if bundle.exists() else None)
     update = retried("publish", lambda: publish.execute(intent, lease), attempts, wait)
-    for line in update["history"]:
-        print(f"[publish] {line}")
+    log("publish", update["history"])
     print(f"\nstatus={update['status']} pr={update.get('pr_url', '-')}")
     step_output({"status": update["status"], "pr_url": update.get("pr_url", "")})
     return update["status"]
@@ -167,8 +171,7 @@ def prepare_run(inp: dict, out: Path, verify_only: bool) -> str:
     for chunk in graph.stream(inp, config, stream_mode="updates"):
         for node, update in chunk.items():
             if node != "__interrupt__":
-                for line in (update or {}).get("history", []):
-                    print(f"[{node}] {line}")
+                log(node, (update or {}).get("history", []))
     snap = graph.get_state(config)
     values, work = snap.values, tuple(snap.next) == ("bump_versions",)
     if work:
@@ -371,12 +374,19 @@ def main() -> int:
     return 1 if status in FAILED_STATUSES else 0
 
 
+def _redacted_traceback(kind, value, tb) -> None:
+    """An uncaught error's message can quote tool output, as the history does."""
+    import traceback
+    sys.stderr.write(transcripts.redact("".join(traceback.format_exception(kind, value, tb))))
+
+
 if __name__ == "__main__":
+    sys.excepthook = _redacted_traceback
     try:
         sys.exit(main())
-    except SetupError as e:  # no traceback: the message says what to fix
-        print(f"\nstatus=setup_error\n{e}", file=sys.stderr)
+    except SetupError as e:  # no traceback: the message says what to fix; it quotes Gradle's output
+        print(transcripts.redact(f"\nstatus=setup_error\n{e}"), file=sys.stderr)
         sys.exit(2)
     except publish.Refused as e:
-        print(f"\nstatus=publish_refused\n{refusal_line(e)}", file=sys.stderr)
+        print(transcripts.redact(f"\nstatus=publish_refused\n{refusal_line(e)}"), file=sys.stderr)
         sys.exit(2)

@@ -544,6 +544,8 @@ def fix(state):
             discard_changes(wt)
             outcome, reasons = f"no commit message saying what and why{wrapped}, edits discarded{saved}", {}
         else:
+            # Pushed as written, past both exits (_publish, run.log); the edits themselves aren't redacted.
+            message = transcripts.redact(message)
             commit_all(wt, message)
             outcome, discarded = f"committed{wrapped}{recovered}: {message.splitlines()[0]}", False
     # After the wrap-up and the message recovery, which add to the same session.
@@ -555,7 +557,7 @@ def fix(state):
         history.append(summarize_agent_output(agent.output))
     if limited:
         cli = parse_spec(spec or agent_spec())[0]
-        said = next((ln.strip() for ln in agent.output.splitlines() if is_usage_limit(ln)), "")
+        said = transcripts.redact(next((ln.strip() for ln in agent.output.splitlines() if is_usage_limit(ln)), ""))
         update.update(agent_unavailable=f"{cli} usage limit{f': {said[:200]}' if said else ''}",
                       work_to_ship=_work_to_ship(state),
                       # The CLI's own message has a time without a zone; the reading has the reset.
@@ -852,12 +854,28 @@ def _pr_body(state, header: str) -> str:
     lines += ["", "<details><summary>Factory log</summary>", ""]
     lines += [f"- {h.splitlines()[0]}" for h in state.get("history", []) if h.strip()]
     lines += ["</details>"]
-    return "\n".join(lines)
+    # Before with_block cuts the body to GitHub's limit, which could leave half a secret.
+    return transcripts.redact("\n".join(lines))
+
+
+def _redact_outside_blocks(text: str, secrets: list[str]) -> str:
+    parts, last = [], 0
+    for m in pause_mod.BLOCK.finditer(text):
+        parts += [transcripts.redact(text[last:m.start()], secrets), m.group(0)]
+        last = m.end()
+    return "".join([*parts, transcripts.redact(text[last:], secrets)])
 
 
 def _publish(state, intent: publish.Intent, **update) -> dict:
     """The run's one GitHub write, done here, or recorded for `run.py publish` when the run has an
     intent_file (CI). `update`: the node's own fields, kept unless the write found the PR not ours."""
+    # Every text the write puts on GitHub, redacted here as well as where it is cut (_pr_body,
+    # pause.render): CI's publish job doesn't hold the AI logins. Not inside a state block, which
+    # render cleaned field by field; a replacement there could break its marker or a commit.
+    secrets = transcripts.secret_values()
+    texts = {f: _redact_outside_blocks(getattr(intent, f), secrets)
+             for f in ("title", "body", "label_text", "comment", "done") if getattr(intent, f)}
+    intent = dataclasses.replace(intent, **texts, progress=transcripts.redact_data(intent.progress, secrets))
     if path := state.get("intent_file"):
         # Every kind carries the run's id, so the publisher can tell this run's write from another's.
         publish.record(dataclasses.replace(intent, op=intent.op or _op(state)), path)

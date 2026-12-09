@@ -1,11 +1,13 @@
 """Deterministic repo operations: no LLM and no LangGraph, so they are unit-testable alone."""
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 # Problems that must be gone before the change can ship. invalid-plugin is blocking here because
@@ -79,16 +81,38 @@ TRANSCRIPTS_ENV = "FACTORY_TRANSCRIPTS"
 TARGET_IDE_ENV = "ORG_GRADLE_PROJECT_compatFactoryTargetIde"
 
 
+_empty_dir: str | None = None
+
+
+def _empty_gh_config() -> str:
+    """One empty directory per process, removed at exit, so the many calls leave nothing behind."""
+    global _empty_dir
+    if _empty_dir is None:
+        _empty_dir = tempfile.mkdtemp(prefix="compat-factory-gh-")
+        atexit.register(shutil.rmtree, _empty_dir, True)
+    return _empty_dir
+
+
 def untrusted_env(keep_ai_login: bool = False, target_ide: str | None = None) -> dict[str, str]:
     """Environment for processes that run agent-written code (the agents, Gradle). Without the
     GitHub token, build code the agent edited can't push or call the API as the maintainer; the
-    agent CLI itself keeps its own login when keep_ai_login."""
+    agent CLI itself keeps its own login when keep_ai_login.
+
+    Locally the maintainer's stored logins are also in reach: gh's (its config directory names the
+    account, the keyring holds the token) and git's credential helper. Both are cut here, which stops
+    gh and git from using them, not code that reads the keyring itself (docs/operations.md)."""
     # An inherited target IDE (exported by hand, or a parent run's) would reach callers that set none.
     drop = (set(GITHUB_SECRETS) | set(GITHUB_COMMAND_FILES) | (set() if keep_ai_login else set(AI_SECRETS))
             | {TARGET_IDE_ENV.upper(), TRANSCRIPTS_ENV})
     env = {k: v for k, v in os.environ.items() if k.upper() not in drop}
     if target_ide:
         env[TARGET_IDE_ENV] = target_ide
+    env["GH_CONFIG_DIR"] = _empty_gh_config()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    # An empty credential.helper clears the helpers set before it (gitcredentials(7)). Last of all
+    # config: git reads GIT_CONFIG_PARAMETERS (`git -c`) after the GIT_CONFIG_COUNT pairs, so the reset
+    # goes at its end, after whatever a parent `git -c` put there.
+    env["GIT_CONFIG_PARAMETERS"] = f"{env.get('GIT_CONFIG_PARAMETERS', '')} 'credential.helper'=''".lstrip()
     return env
 
 
@@ -420,15 +444,20 @@ def handles_build(pr: dict) -> bool:
     return pr.get("state") != "CLOSED" or not ignored(pr)
 
 
+def _own_prs(args: list[str], fields: str, cwd: str | Path | None, repo: str | None) -> list[dict]:
+    """This repo's PRs only: anyone can open one from a fork's branch of the same name, which would
+    otherwise count as the factory's (a build handled, a paused draft to resume)."""
+    prs = _gh_pr_list([*args, "--json", f"{fields},isCrossRepository"], cwd, repo)
+    return [p for p in prs if not p.get("isCrossRepository")]
+
+
 def branch_prs(branch: str, cwd: str | Path | None, repo: str | None = None) -> list[dict]:
     """Every PR from `branch`; gh pages past its first 30 up to the limit."""
-    return _gh_pr_list(["--head", branch, "--state", "all", "--limit", "500", "--json", "number,state,labels,url"],
-                       cwd, repo)
+    return _own_prs(["--head", branch, "--state", "all", "--limit", "500"], "number,state,labels,url", cwd, repo)
 
 
 def open_prs(cwd: str | Path | None, repo: str | None = None) -> list[dict]:
-    return _gh_pr_list(["--state", "open", "--limit", "200", "--json", "number,headRefName,headRefOid,url,labels"],
-                       cwd, repo)
+    return _own_prs(["--state", "open", "--limit", "200"], "number,headRefName,headRefOid,url,labels", cwd, repo)
 
 
 def head_prs(branch: str, cwd: str | Path | None) -> list[dict]:
@@ -442,7 +471,7 @@ _PR_FIELDS = "number,url,state,isDraft,labels,headRefName,headRefOid,baseRefName
 
 def labelled_prs(label: str, cwd: str | Path | None, repo: str | None = None) -> list[dict]:
     """Open PRs with `label`, oldest first."""
-    prs = _gh_pr_list(["--state", "open", "--label", label, "--limit", "100", "--json", _PR_FIELDS], cwd, repo)
+    prs = _own_prs(["--state", "open", "--label", label, "--limit", "100"], _PR_FIELDS, cwd, repo)
     return sorted(prs, key=lambda p: p["number"])
 
 

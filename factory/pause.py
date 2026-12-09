@@ -8,8 +8,9 @@ from __future__ import annotations
 import json
 import re
 import time
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 
+from . import transcripts
 from .repo_ops import BLOCKING_KINDS, CLEANUP_KINDS, START_TEXT_CHARS
 
 LABEL = "compat-factory-paused"
@@ -72,6 +73,11 @@ def _encode(data: dict) -> str:
 def render(p: Paused) -> str:
     """Within BLOCK_BUDGET: what a resume can do without goes first, the review last (then the resumed
     run reviews afresh)."""
+    # The texts agents and tools wrote, redacted before the cuts and the encoding below; the typed
+    # fields (commits, counts) stay as they are, so the block still parses.
+    secrets = transcripts.secret_values()
+    p = replace(p, **{f: transcripts.redact_data(getattr(p, f), secrets)
+                      for f in ("reason", "review", "earlier_concerns", "leftover_reasons", "start_problems")})
     data = asdict(p)
     data["reason"] = str(p.reason)[:MAX_TEXT]
     if p.review:
