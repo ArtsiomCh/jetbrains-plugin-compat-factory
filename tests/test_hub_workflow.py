@@ -105,7 +105,7 @@ def test_the_hub_matrix_and_the_called_workflow_come_from_one_pinned_commit():
     assert '"uses: $FACTORY_REPO/.github/workflows/compat-plugin.yml@$FACTORY_SHA"' in fetch["run"]
     names = [s.get("name") for s in steps("plugins")]
     assert all(".factory" not in yaml.safe_dump(s) for s in steps("plugins")[:names.index(FETCH)])
-    # Not the hub checkout's own factory/, which the private hub still has.
+    # Not a factory/ directory in the hub's checkout.
     assert next(s for s in steps("plugins") if s.get("id") == "matrix")["run"].startswith("python -I -m factory.hub ")
 
 

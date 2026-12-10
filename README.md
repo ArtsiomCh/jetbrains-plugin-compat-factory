@@ -65,7 +65,7 @@ Read in this order; each page links to the next level of detail.
 - [docs/history.md](docs/history.md): the dated decision log, with the incidents behind each decision; [docs/open-items.md](docs/open-items.md): what's open.
 
 The factory was built in a private hub repository, and this repository is its history, rewritten once when
-it was published. Docs written before then speak from the hub's side ("this repository's hub workflow") and
+it was published; development continues here since 2026-12-10. Docs written before then speak from the hub's side ("this repository's hub workflow") and
 quote the old commit IDs; [docs/commit-map.txt](docs/commit-map.txt) maps them to the ones here.
 
 ## Getting started

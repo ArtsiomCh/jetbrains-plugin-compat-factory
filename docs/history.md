@@ -3,9 +3,11 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
-## Status (2026-12-03)
+## Status (2026-12-03; the hub, 2026-12-10)
 
-Live from this repo's hub workflow since the cutover (2026-12-02, about 19:44 UTC), daily at 22:17 UTC for
+Since 2026-12-10 the factory is developed in this repository, and the maintainer's private hub holds only
+its copy of `compat-factory.yml` and `plugins.yml`, calling this repository's workflow pinned by commit.
+Live from that hub since the cutover (2026-12-02, about 19:44 UTC), daily at 22:17 UTC for
 terminalinker and ga_helper, one after the other, with a GitHub App; their own workflows, environments and
 tokens were deleted on 2026-12-03. A day with no new build ends after prepare's detect. Claude codes; Codex reviews
 on the hub's own ChatGPT login, Sol by default, Astra for a coder's `deep-review:` question, Luna near a limit.
@@ -23,6 +25,10 @@ Live repos: terminalinker (since 2026-11-20) and ga_helper (since 2026-11-26), f
 the 2026-12-02 cutover.
 
 ## Log
+
+### 2026-12-10: Development moves to this repository; the hub keeps only its workflow and plugin list.
+Why: since 2026-12-09 the hub ran this repository's code, not its own copy, and the run that day showed the whole path working, so changes made in the hub and cherry-picked here were a second copy to keep in step. Grilled by Codex (Luna) and Gemini (Neon); Gemini's proposal to wait for a Codex login refresh first was not taken, since the hub no longer runs the removed code and a fix would land here either way.
+What: the hub repository keeps `plugins.yml`, its `compat-factory.yml` and the check that guards pushes here (private, since its deny list names what must stay private); the factory's code, tests and docs left it. A factory change reaches the hub as in operations.md, "Bump pinned versions": a commit here moving `compat-factory.yml`'s pins to it, then the hub copies that file. The hub has no Dependabot; this repository's proposes the action bumps.
 
 ### 2026-12-10: The hub runs end to end on the public workflow.
 Why: the two 2026-12-09 entries left the secrets passed by name and the jobs' fetch from `job.workflow_*` unchecked on GitHub, and the nightly after the push never started: no run of any kind from 18:00 UTC to 10:22 UTC the next morning, with no Actions incident on githubstatus.com and the workflow file parsing (no failed run on the push). The schedule also missed its first night after the 2026-12-02 cutover, so a missed first night after a change to the hub workflow is the likely reading, not a cause found.
