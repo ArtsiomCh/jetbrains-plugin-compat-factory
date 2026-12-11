@@ -25,8 +25,8 @@ from .platform_sources import branch_of_coord, ensure_sources, is_complete, sour
 from .publish import LABEL_TEXT, checked_tag
 from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError,
                        build_scripts_changed, branch_prs, bump_gradle_properties, branch_of, build_tuple,
-                       commit_all, commits_ahead, discard_changes, get_prop, goal_texts, guard_checks, handles_build,
-                       has_blocking, head_sha, ignored, labelled_prs, open_prs, reason_for,
+                       check_origin, commit_all, commits_ahead, discard_changes, get_prop, goal_texts, guard_checks,
+                       handles_build, has_blocking, head_sha, ignored, labelled_prs, open_prs, reason_for,
                        parse_verifier_reports, remote_ref_exists, sh, sh_stdout,
                        stage_all, tail, target_verified, untrusted_env, verified_builds, verified_ides)
 
@@ -64,6 +64,8 @@ def detect_target(state):
     """New work first; with none, a paused draft whose limit has reset (resume_mode, nightly and empty
     manual CI runs). Also the run's id, here so every way into the graph has one before any write
     (publish.done_marker)."""
+    if state.get("repo_path"):
+        check_origin(state["repo_path"])  # here too: `langgraph dev` runs the graph without run.py
     return {**_detect(state), "run_id": state.get("run_id") or publish.new_op()}
 
 

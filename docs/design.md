@@ -317,6 +317,17 @@ variable named as one (`*_TOKEN`, `*_PASSWORD`, `*_PRIVATE_KEY` and the like, no
 the Codex login's strings, verbatim, JSON-escaped and line by line. Not covered: values under 16
 characters, credentials the run doesn't know, and the code the coder commits.
 
+gh's writes and reads go to origin's repository, the one the run pushes to: each gh call that names no
+repository gets `GH_REPO` from origin's URL and `GH_HOST=github.com` (`repo_ops.gh_env`), in that call's
+environment only, never the process's or the agents'. Left to itself, gh picks among the checkout's remotes,
+and in a fork's clone that's the parent (`gh repo fork` marks upstream `gh-resolved=base`). github.com only
+(its `www.` and `ssh.` aliases included):
+for another host gh resolves the repository itself, from an inherited `GH_REPO` too. User info in the URL
+is skipped; a github.com URL naming no owner/repository fails the run, as does a failed `git remote get-url`. `check_origin`
+refuses (exit 2) an inherited `GH_REPO` naming another repository and a push URL to another one; run.py runs
+it before `start`, `detect`, `prepare` and `resume`, and `detect_target` again for `langgraph dev`. Errors
+print URLs without user info.
+
 PRs from forks don't count: a fork's PR from a `compat/<build>` branch would otherwise mark the build
 handled, or be taken for a paused draft (`repo_ops._own_prs`).
 

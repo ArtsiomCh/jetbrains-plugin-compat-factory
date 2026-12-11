@@ -39,7 +39,7 @@ from factory import prep, publish, transcripts
 from factory.agents import parse_spec
 from factory.graph import build_graph, transient
 from factory.nodes import detect_target, worktree_path
-from factory.repo_ops import CLEANUP_KINDS, SetupError, default_branch, has_blocking, parse_also_fix, sh
+from factory.repo_ops import CLEANUP_KINDS, SetupError, check_origin, default_branch, has_blocking, parse_also_fix, sh
 from factory.routes import DEFAULT_MAX_FIX_ATTEMPTS
 
 FAILED_STATUSES = {"goal_not_met", "verify_problems", "agent_unavailable", "out_of_time"}
@@ -148,8 +148,6 @@ def publish_recorded(path: str, prep_dir: Path, bundle: Path, repo: Path, attemp
     except (OSError, ValueError) as e:
         raise publish.Refused(f"the recorded write is unusable: {e}") from e
     prep.materialize(record, prep_dir, repo.resolve(), None)
-    if name := prep.github_repo(record["origin"]):
-        os.environ["GH_REPO"] = name  # gh's repository, whatever the checkout's remotes say
     # No bundle for a write that pushes no commit (a tag, a hand-over).
     intent, lease = publish.checked(intent, record, repo.resolve(), bundle if bundle.exists() else None)
     update = retried("publish", lambda: publish.execute(intent, lease), attempts, wait)
@@ -327,6 +325,8 @@ def main() -> int:
             ap.error("with --from-prep, the base, the target, the paused PR and --verify-only come from the "
                      "prepared run")
         record = prep.read(Path(args.from_prep))
+    if args.cmd in ("start", "detect", "prepare") and not record:
+        check_origin(args.repo)
     if args.cmd == "detect":
         detect(target_input(args))
         return 0
@@ -369,6 +369,10 @@ def main() -> int:
                 bundle_result(Path(args.intent), Path(args.repo).resolve())
         else:
             config = {"configurable": {"thread_id": args.thread}}
+            if not thread_exists(saver, config):
+                raise SetupError(f"No run with thread {args.thread} in {args.db}")
+            if repo := graph.get_state(config).values.get("repo_path"):
+                check_origin(repo)
             status = drive(graph, Command(resume={"action": args.action, "note": args.note}), config,
                            interactive=True)
     return 1 if status in FAILED_STATUSES else 0

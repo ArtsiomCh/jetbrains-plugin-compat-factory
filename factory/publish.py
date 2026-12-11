@@ -13,8 +13,8 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 from . import pause as pause_mod
-from .repo_ops import (add_label, comment_pr, comments_text, guard_checks, has_label, head_prs, parse_pr_url, pr_view,
-                       protected_paths, remove_label, rev, run, sh, sh_stdout, tail, update_pr)
+from .repo_ops import (add_label, comment_pr, comments_text, gh_env, guard_checks, has_label, head_prs, parse_pr_url,
+                       pr_view, protected_paths, remove_label, rev, run, sh, sh_stdout, tail, update_pr)
 
 VERSION = 1
 PENDING = "publish_pending"
@@ -221,7 +221,7 @@ def _push_and_pr(i: Intent, lease: str | None = None) -> str:
     # The body on stdin: a failed call's error shows its command line, which the log would then show
     # (a run's text must not reach workflow commands), and Windows limits a command line to 32k.
     out = sh_stdout(["gh", "pr", "create", "--base", i.base, "--head", i.branch, "--title", i.title,
-                     "--body-file", "-"] + (["--draft"] if i.draft else []), cwd=wt, input=i.body)
+                     "--body-file", "-"] + (["--draft"] if i.draft else []), cwd=wt, input=i.body, env=gh_env(wt))
     return parse_pr_url(out)
 
 
@@ -275,7 +275,7 @@ def _publish_resumed(i: Intent) -> str:
         body += f"\n\n{done}"  # after the cut to GitHub's limit, which would drop it from the end
     update_pr(number, wt, title=i.title, body=body)
     if i.ready and pr.get("isDraft"):
-        rc, out, err = run(["gh", "pr", "ready", str(number)], cwd=wt, timeout=300)
+        rc, out, err = run(["gh", "pr", "ready", str(number)], cwd=wt, timeout=300, env=gh_env(wt))
         # A lost response fails too: look again. One comment per write, retries included.
         # Works with the hub App's token (2026-12-03); if it fails, the comment asks the maintainer.
         if rc != 0 and pr_view(number, wt).get("isDraft"):

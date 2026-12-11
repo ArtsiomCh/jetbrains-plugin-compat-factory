@@ -99,7 +99,7 @@ def test_a_prepared_run_continues_offline_and_publishes_from_the_rebuilt_repo(pl
     ("https://github.com/o/r.git\n", "https://github.com/o/r.git"),
 ])
 def test_the_record_holds_no_credentials(url, public):
-    assert prep._public_url(url) == public
+    assert repo_ops.public_url(url) == public
 
 
 def test_a_missing_or_partial_record_is_a_setup_error(tmp_path):
@@ -483,6 +483,41 @@ def test_a_checked_resumed_write_takes_the_pr_and_lease_from_the_record(plugin, 
     assert git(remote, "rev-parse", "compat/263.1") == sha
     run_id = record["state"]["run_id"]  # the done marker's: prepare's run id
     assert bodies[-1].endswith(publish.done_marker(run_id))
+
+
+@pytest.mark.parametrize("kind", ["pr", "resumed"])
+def test_a_recorded_publish_from_a_github_origin_pins_every_gh_call(plugin, monkeypatch, tmp_path, kind):
+    """The rebuilt repository is where gh_env reads the target from (test_gh_repo.py)."""
+    if kind == "pr":
+        record, out = prepared(plugin, monkeypatch, tmp_path)
+        intent, bundle, sha = forge(tmp_path, out, record)
+    else:
+        record, out, pr = resumed_prepared(plugin, monkeypatch, tmp_path)
+        progress = publish.progress({"target_build": "263.1", "target_version": "2026.3", "attempts": 2})
+        intent, bundle, sha = forge(tmp_path, out, record, kind="resumed", number=7, lease=record["base_sha"],
+                                    progress=progress, ready=True)
+    # As prepare records a GitHub checkout; materialize makes it the rebuilt repository's origin.
+    (out / prep.RECORD).write_text(json.dumps({**record, "origin": "https://github.com/a/fork.git"}))
+    calls, real = [], repo_ops.run
+
+    def transport(cmd, cwd=None, timeout=3600, input=None, env=None):
+        if cmd[:2] == ["git", "push"]:
+            return 0, "", ""
+        if cmd[0] != "gh":
+            return real(cmd, cwd, timeout, input, env)
+        calls.append((" ".join(cmd[1:3]), Path(cwd), (env or {}).get("GH_REPO"), (env or {}).get("GH_HOST")))
+        if cmd[1:3] == ["pr", "create"]:
+            return 0, "https://github.com/a/fork/pull/3\n", ""
+        if cmd[1:3] == ["pr", "view"]:
+            return 0, json.dumps(pr), ""
+        return 0, "[]", ""
+
+    monkeypatch.setattr(repo_ops, "run", transport)
+    monkeypatch.setattr(publish, "run", transport)
+    assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
+    assert ("pr create" if kind == "pr" else "pr ready") in [c[0] for c in calls]
+    rebuilt = (tmp_path / "publish" / "plugin").resolve()
+    assert {c[1:] for c in calls} == {(rebuilt, "a/fork", "github.com")}
 
 
 @pytest.mark.parametrize("given", [[], ["--prep", "p"]])

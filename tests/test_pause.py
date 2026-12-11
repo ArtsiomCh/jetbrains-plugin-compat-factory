@@ -106,6 +106,7 @@ def picking(monkeypatch, tmp_path):
     monkeypatch.setattr(nodes, "_detect_build", lambda s: {"status": "already_handled", "history": ["checked"]})
     prs = []
     monkeypatch.setattr(nodes, "labelled_prs", lambda label, cwd, repo: prs)
+    monkeypatch.setattr(nodes, "check_origin", lambda cwd: None)  # tmp_path isn't a repository
     return prs, {"repo_path": str(tmp_path), "resume_mode": "due", "base_branch": "main"}
 
 

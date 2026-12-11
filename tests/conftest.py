@@ -9,6 +9,13 @@ def no_release_feed(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_gh_target(monkeypatch):
+    """An exported GH_REPO or GH_HOST would fail check_origin in tests that don't set their own."""
+    monkeypatch.delenv("GH_REPO", raising=False)
+    monkeypatch.delenv("GH_HOST", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def no_real_agents(monkeypatch, tmp_path_factory):
     """A test that misses a patch must not start the real claude or codex: one left on the old
     agents.sh patch ran `claude -p` on the maintainer's login until killed (2026-11-27). The stub's

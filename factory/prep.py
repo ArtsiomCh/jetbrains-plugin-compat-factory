@@ -7,12 +7,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shutil
 import stat
 from pathlib import Path
 
-from .repo_ops import SetupError, rev, sh, sh_stdout
+from .repo_ops import SetupError, public_url, rev, sh, sh_stdout
 
 VERSION = 1
 RECORD, BUNDLE = "prep.json", "work.bundle"
@@ -36,11 +35,6 @@ def check_full_history(repo: Path) -> None:
         raise SetupError(f"{repo} is a shallow clone; a prepared run needs the whole history (fetch-depth: 0).")
 
 
-def _public_url(url: str) -> str:
-    """Without user info: the record goes to the job that runs agent-edited code."""
-    return re.sub(r"^([a-z][a-z0-9+.-]*://)[^/@]*@", r"\1", url.strip(), flags=re.I)
-
-
 def write(values: dict, out: Path, verify_only: bool = False) -> dict:
     """The record of a graph stopped before bump_versions. `branch_sha` (the branch's tip as fetched, ""
     when it didn't exist) is the lease a later push needs; `head` may be a merge commit of the base
@@ -59,7 +53,7 @@ def write(values: dict, out: Path, verify_only: bool = False) -> dict:
     refs = [f"refs/heads/{branch}", f"refs/remotes/origin/{base}"] + ([f"refs/remotes/origin/{branch}"] if branch_sha else [])
     # --tags: a plugin build may read them (git describe for its version).
     sh(["git", "bundle", "create", str(bundle), *refs, "--tags"], cwd=repo, check=True, timeout=1800)
-    record = {"version": VERSION, "origin": _public_url(sh_stdout(["git", "remote", "get-url", "origin"], cwd=repo)),
+    record = {"version": VERSION, "origin": public_url(sh_stdout(["git", "remote", "get-url", "origin"], cwd=repo)),
               "base": base, "base_sha": base_sha, "branch": branch, "head": head, "branch_sha": branch_sha,
               "verify_only": verify_only, "bundle_sha256": _sha256(bundle),
               "state": {k: v for k, v in values.items() if k not in LOCAL_KEYS}}
@@ -128,9 +122,3 @@ def _rebuild(record: dict, prep_dir: Path, bundle: Path, repo: Path, wt: Path | 
     sh(["git", "remote", "add", "origin", record["origin"]], cwd=repo, check=True)
     if wt:
         sh(["git", "worktree", "add", str(wt), branch], cwd=repo, check=True)
-
-
-def github_repo(origin: str) -> str:
-    """owner/name of a GitHub origin URL, "" for any other remote."""
-    m = re.search(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", origin)
-    return f"{m.group(1)}/{m.group(2)}" if m else ""

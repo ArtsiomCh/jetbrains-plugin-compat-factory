@@ -132,6 +132,7 @@ faked.
 | test_prompt_golden.py | every prompt, byte for byte against tests/golden/ |
 | test_pause.py | state block, routes, pick-up, resumed worktree, publishing |
 | test_publish.py | publish intents: record, load, status, `run.py publish` |
+| test_gh_repo.py | gh calls pinned to origin's repository; `check_origin`'s refusals |
 | test_prep.py | `prepare` then `start --from-prep` then checked `publish`: record, bundles, rebuilt repositories, hand-over in prepare, refused writes |
 | test_budget.py, test_quota.py | job time guard, quota readings and fallback |
 | test_platform_sources.py | source roles, download, cache |
