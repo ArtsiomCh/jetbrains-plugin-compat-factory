@@ -143,6 +143,11 @@ clone of intellij-community (larger and slower).
   artifact as `attempt-N/edits.patch` instead. Edits already in the worktree when an attempt starts (the
   maintainer's, at the gate) are committed first, so a discard can't take them. A coder that commits itself
   has its commits folded back into staged changes, so they get the same checks.
+- **Build output stays out of commits:** files added under `build/`, `.gradle/`, `.intellijPlatform/` or
+  `.kotlin/` (at any depth, in any case, matched literally) are unstaged before each factory commit, even
+  when the plugin's `.gitignore` misses them, and a discard keeps those directories (not a plain file by
+  their name, which would block the tool's directory): the reviewer reads the verifier reports in `build/`
+  ([build output][h-1211-build]).
 - **Commit messages** come from the coder, written to a file named per call: a subject and a body, both
   required, checked before the factory cuts a long subject or adds its `Factory-Attempt` trailer. If either
   is missing, the built-in claude coder's session is resumed once with no tools and asked for the message;
@@ -165,17 +170,24 @@ History: [commit messages][h-1122-messages], [unfinished attempts][h-1127-scope]
   change, no `.github/` or agent-configuration edits (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
   `AGENTS.override.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`), matched in any case and as whole
   path components: a case-insensitive file system reads `.Claude/` as `.claude/`, and a `.claude` symlink
-  can point at a directory of settings. No deleted, moved-out, disabled or removed tests. They are
-  line heuristics (`guard_checks`): they catch the obvious cases and the reviewer covers the rest. When they
+  can point at a directory of settings. No deleted, moved-out, disabled or removed tests. No file added
+  under the build directories above (compared with the merge base, renames as additions; edits to files
+  already tracked there stay allowed): the factory's own commits leave them out, so this catches commits
+  made without it. A ready PR's write runs them again on the commit it publishes, locally too: a commit made
+  at the gate after the review is refused, not published ([human gate](#human-gate)). They are line heuristics (`guard_checks`): they catch the obvious cases and the reviewer covers the rest. When they
   fail, no model review runs, since a flagged instruction file could steer it.
 - **Model review:** a fresh read-only session with a JSON output schema: `codex exec` in a clean checkout of
   HEAD (it reads only committed instruction files, which the guards reject), or `claude -p --safe-mode` with
   only Read, Glob and Grep and 50 turns. Each call has 30 minutes. It gets the problems from before the fix (target first, deduplicated), the
   coder's reasons for usages left, the commit messages newest first (as data, not instructions), the
-  verified IDEs and the platform sources. Its criteria cover renamed deprecated behaviour, replacements that
-  are themselves deprecated or discouraged on the target, claims the sources contradict, and behaviour
-  changed beyond the fix. Each concern must be something to change before merging, with a trigger a real
-  caller can produce; lesser observations go in the summary.
+  branch's file list (`git diff --name-status --no-renames`, so additions are marked, a file moved to a
+  new path included; cut at 10,000 characters with
+  a count of the rest; also in a full review, whose diff may be cut), the verified IDEs and the platform
+  sources. Its criteria cover renamed deprecated behaviour, replacements that are themselves deprecated or
+  discouraged on the target, claims the sources contradict, behaviour changed beyond the fix, and added
+  files no fix needs (build output, a tool's cache or session files, logs, binaries). Each concern must be
+  something to change before merging, a code concern with a trigger a real caller can produce; lesser
+  observations go in the summary.
 - **Bump-only:** when no agent ran and the branch's whole change is exactly the factory's version bump, the
   guards decide alone.
 - **Nothing new, same verdict:** when neither HEAD nor the leftover reasons changed since the last review,
@@ -184,6 +196,8 @@ History: [commit messages][h-1122-messages], [unfinished attempts][h-1127-scope]
   concerns of re-reviews since the last full one, the branch's file list, the diff since the reviewed commit
   and the branch's whole change to the files that diff touches. It repeats each unresolved concern, judges
   what the changes since break, and summarises the whole branch, since the PR shows only the last summary.
+  One exception to its scope: an added file in the branch's list that no fix needs is a concern even if
+  an earlier review saw it.
   In a cleanup run it rechecks every leftover reason, since the coder may have changed any. A full review instead: the first one, after an approval, after a guard-only
   rejection, when the reviewed commit left the branch or a merge came in, or when the diffs would exceed
   60,000 characters.
@@ -221,7 +235,12 @@ History: [5 attempts][h-1129-time], [stall rule][h-1130].
 Locally, `human_gate` calls `interrupt()`: the run is checkpointed in SQLite and resumed later with
 `approve`, `revise` (with a note), `reject` or `retry_review`. In CI (`--auto-gate`) there is no interrupt:
 an approved change opens a PR ready for review, and merging it is the gate. Escalations are drafts titled
-`[needs human]`.
+`[needs human]`. An `approve` overrides the model's concerns, not the guards: a ready PR whose commit
+fails them (one the maintainer made at the gate) is refused, as CI's checked publishing refuses it. The
+refusal writes nothing and goes back to a new, checkpointed gate that shows why (`publish_refused`); that
+`run.py` call exits 2 with `status=publish_refused`. The next `resume` is answered as any gate: `approve`
+checks the guards again on the new HEAD, and `reject`, `revise` and `retry_review` work as usual. Under
+`--auto-gate` there is no gate to go back to: the refusal ends the run.
 
 History: [normal PRs][h-1120-prs].
 
@@ -495,6 +514,7 @@ redacted ([operations](operations.md#see-what-the-coder-and-the-reviewer-did-on-
 
 History: [usage][h-1127-usage], [transcripts][h-1128].
 
+[h-1211-build]: history.md#2026-12-11-build-and-tool-directories-stay-out-of-commits-a-branch-that-adds-files-there-is-rejected
 [h-1203-template]: history.md#2026-12-03-the-workflow-template-is-deleted-the-docs-describe-only-the-hub
 [h-1202-tiers]: history.md#2026-12-02-the-coder-picks-the-reviews-depth-sol-by-default-astra-for-an-open-question-luna-near-a-limit
 [h-1202-hub]: history.md#2026-12-02-the-hub-workflow-runs-each-plugin-as-prepare-compute-and-publish-jobs-off-until-enabled

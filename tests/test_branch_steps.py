@@ -47,6 +47,92 @@ def test_review_is_given_the_branch_commit_messages(branch_worktree, monkeypatch
     assert "platform_sources" not in update  # FACTORY_REVIEWER=none: guard checks need no sources
 
 
+def test_review_rejects_build_output_the_coder_committed(branch_worktree, monkeypatch):
+    """A Kotlin session marker reached a commit (2026-12-11); a commit made without stage_all (a
+    maintainer's on a resumed PR) still could."""
+    state, wt = branch_worktree
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex:gpt-6.2-astra:high")
+    monkeypatch.setattr(agents, "_codex_review", lambda *a: pytest.fail("no model review past the guards"))
+    (wt / ".kotlin" / "sessions").mkdir(parents=True)
+    (wt / ".kotlin" / "sessions" / "kotlin-compiler-1.salive").write_text("")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-q", "-m", "fix")
+    review = nodes.review({**state, "attempts": 1})["review"]
+    assert review["verdict"] == "request_changes"
+    assert review["concerns"] == ["Build output or tool files added: .kotlin/sessions/kotlin-compiler-1.salive"]
+
+
+def test_a_local_ready_pr_refuses_build_output_committed_after_the_review(branch_worktree, monkeypatch):
+    """A commit made in the worktree at the human gate, then approve: CI's publish runs the guards on the
+    published commit, so a local run must too. A draft still goes out."""
+    state, wt = branch_worktree
+    (wt / ".Kotlin" / "sessions").mkdir(parents=True)
+    (wt / ".Kotlin" / "sessions" / "x.salive").write_text("")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-q", "-m", "at the gate")
+    monkeypatch.setattr(publish, "execute", lambda i: pytest.fail("no write"))
+    state = {**state, "auto_gate": False, "review": {"verdict": "approve", "concerns": [], "summary": ""}}
+    update = nodes.open_pr(state)
+    assert update["status"] == publish.REFUSED and routes.after_open_pr(update) == "human_gate"
+    assert nodes._refusal({**update, "history": ["x", *update["history"]]}).endswith(
+        "Build output or tool files added: .Kotlin/sessions/x.salive")
+    with pytest.raises(publish.Refused, match=r"\.Kotlin/sessions/x\.salive"):  # --auto-gate: no gate to go back to
+        nodes.open_pr({**state, "auto_gate": True})
+    monkeypatch.setattr(publish, "execute", lambda i: {"status": publish.status(i), "history": []})
+    assert nodes._publish(state, nodes._new_pr(state, "t", "b", draft=True, done=""))["status"] == "escalated"
+
+
+@pytest.mark.parametrize("second", ["reject", "approve"])
+def test_a_refused_local_publish_goes_back_to_a_fresh_gate(branch_worktree, monkeypatch, tmp_path, capsys, second):
+    """A refusal left open_pr pending: the next resume's action was ignored, and the earlier approve
+    published whatever HEAD then was."""
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from langgraph.types import Command
+    sys.path.insert(0, str(Path(__file__).parent.parent))
+    import run
+    state, wt = branch_worktree
+    writes = []
+    monkeypatch.setattr(publish, "execute", lambda i: writes.append(i.sha)
+                        or {"status": "pr_opened", "pr_url": "u", "history": []})
+    with SqliteSaver.from_conn_string(str(tmp_path / "f.sqlite")) as saver:
+        graph = run.build_graph().compile(checkpointer=saver)
+        config = {"configurable": {"thread_id": "t"}}
+        graph.update_state(config, {**state, "auto_gate": False, "status": "running", "history": [],
+                                    "review": {"verdict": "approve", "concerns": [], "summary": ""}},
+                           as_node="review")
+        assert run.drive(graph, None, config, interactive=False) is None  # at the gate
+        (wt / ".kotlin").mkdir()
+        (wt / ".kotlin" / "x.salive").write_text("")
+        git(wt, "add", "-A")
+        git(wt, "commit", "-q", "-m", "at the gate")
+        resume = lambda action: run.drive(graph, Command(resume={"action": action, "note": ""}), config,
+                                          interactive=True)
+        assert resume("approve") == publish.REFUSED and writes == []
+        assert "status=publish_refused" in capsys.readouterr().err
+        assert graph.get_state(config).next == ("human_gate",)
+        git(wt, "rm", "-q", "-r", ".kotlin")
+        git(wt, "commit", "-q", "-m", "drop it")
+        head = git(wt, "rev-parse", "HEAD").strip()
+        if second == "reject":
+            assert resume("reject") == "rejected" and writes == []
+            assert graph.get_state(config).values["history"][-2:] == ["Maintainer: reject", "Stopped by maintainer"]
+        else:
+            assert resume("approve") == "pr_opened" and writes == [head]
+
+
+def test_a_full_review_gets_the_branch_file_list(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    seen = {}
+    monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits, **k: seen.update(k)
+                        or {"verdict": "approve", "concerns": [], "summary": ""})
+    nodes.review(state)
+    assert seen["previous"] is None and seen["files"] == "M\tgradle.properties" and seen["added"] == []
+    git(wt, "mv", "src/A.kt", "debug.log")  # an R100 with renames: the reviewer looks for A
+    git(wt, "commit", "-q", "-m", "move")
+    nodes.review(state)
+    assert seen["files"].splitlines() == ["A\tdebug.log", "M\tgradle.properties", "D\tsrc/A.kt"]
+
+
 def test_a_bump_only_change_skips_the_model_review(branch_worktree, monkeypatch):
     state, wt = branch_worktree
     monkeypatch.setenv("FACTORY_REVIEWER", "codex:gpt-6.2-astra:high")

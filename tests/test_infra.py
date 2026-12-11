@@ -8,7 +8,7 @@ import pytest
 from factory import agents, nodes, publish
 from factory.agents import run_coding_agent
 from factory.graph import transient
-from factory.repo_ops import (LAUNCH_FAILED_RC, TARGET_IDE_ENV, TIMEOUT_RC, SetupError, commit_all, guard_checks, parse_pr_url,
+from factory.repo_ops import (LAUNCH_FAILED_RC, TARGET_IDE_ENV, TIMEOUT_RC, SetupError, commit_all, discard_changes, guard_checks, parse_pr_url,
                               remote_ref_exists, run, sh, target_verified, untrusted_env,
                               verified_builds)
 
@@ -609,7 +609,7 @@ def test_commit_all_skips_build_output(tmp_path, gitignored):
     (tmp_path / "src" / "A.kt").write_text("val a = 1\n")
     git(tmp_path, "add", "-A")
     git(tmp_path, "commit", "-q", "-m", "base")
-    for d in ("build", ".gradle", ".intellijPlatform", "sub/build"):
+    for d in ("build", ".gradle", ".intellijPlatform", "sub/build", ".kotlin/sessions"):
         (tmp_path / d).mkdir(parents=True)
         (tmp_path / d / "out.bin").write_text("x")
     (tmp_path / "src" / "A.kt").write_text("val a = 2\n")
@@ -618,6 +618,59 @@ def test_commit_all_skips_build_output(tmp_path, gitignored):
     assert commit_all(tmp_path, "change")
     assert git(tmp_path, "show", "--name-only", "--format=", "HEAD").split() == ["src/A.kt"]
     assert not commit_all(tmp_path, "nothing new")
+
+
+def test_commit_all_skips_build_output_that_replaces_a_deleted_file(tmp_path):
+    """Git pairs the two as a rename, which --diff-filter=A alone misses; the branch guard would then
+    reject every attempt's commit."""
+    git(tmp_path, "init", "-q", "-b", "main")
+    git(tmp_path, "config", "user.name", "t")
+    git(tmp_path, "config", "user.email", "t@t")
+    (tmp_path / "A.txt").write_text("same content in both files\n" * 5)
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "commit", "-q", "-m", "base")
+    (tmp_path / "A.txt").rename(tmp_path / "A.tmp")
+    (tmp_path / "build").mkdir()
+    (tmp_path / "A.tmp").rename(tmp_path / "build" / "A.txt")
+    assert commit_all(tmp_path, "change")
+    assert git(tmp_path, "show", "--name-status", "--format=", "HEAD").split() == ["D", "A.txt"]
+
+
+def test_commit_all_matches_build_output_literally_and_in_any_case(tmp_path):
+    """`build/a[1].txt` as a glob pathspec also unstaged the tracked `build/a1.txt`; `.Kotlin/` is the
+    tool's `.kotlin/` on a case-insensitive file system."""
+    git(tmp_path, "init", "-q", "-b", "main")
+    git(tmp_path, "config", "user.name", "t")
+    git(tmp_path, "config", "user.email", "t@t")
+    (tmp_path / "build").mkdir()
+    (tmp_path / "build" / "a1.txt").write_text("1\n")
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "commit", "-q", "-m", "base")
+    (tmp_path / "build" / "a1.txt").write_text("2\n")
+    (tmp_path / "build" / "a[1].txt").write_text("x")
+    (tmp_path / ".Kotlin" / "sessions").mkdir(parents=True)
+    (tmp_path / ".Kotlin" / "sessions" / "x.salive").write_text("")
+    assert commit_all(tmp_path, "change")
+    assert git(tmp_path, "show", "--name-only", "--format=", "HEAD").split() == ["build/a1.txt"]
+
+
+def test_discard_keeps_build_output_in_any_case(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "main")
+    git(tmp_path, "config", "core.ignorecase", "false")  # as on Linux: git then matches -e patterns by case
+    git(tmp_path, "config", "user.name", "t")
+    git(tmp_path, "config", "user.email", "t@t")
+    (tmp_path / "A.txt").write_text("a\n")
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "commit", "-q", "-m", "base")
+    for d in (".Kotlin/sessions", "sub/Build", ".INTELLIJPLATFORM", "stray", "nested/.kotlin"):
+        (tmp_path / d).mkdir(parents=True)
+        (tmp_path / d / "f").write_text("x")
+    (tmp_path / "sub" / ".Gradle").write_text("x")  # a plain file by a build dir's name would block the dir
+    discard_changes(tmp_path)
+    assert all((tmp_path / d / "f").exists()
+               for d in (".Kotlin/sessions", "sub/Build", ".INTELLIJPLATFORM", "nested/.kotlin"))
+    assert not (tmp_path / "stray").exists()
+    assert not (tmp_path / "sub" / ".Gradle").exists()
 
 
 def test_no_changes_pushes_checked_tag_in_ci_only(repo):

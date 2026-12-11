@@ -47,7 +47,7 @@ def _cleanup(tmp_path):
 
 PREVIOUS = agents.PreviousReview(concerns=["Foo.kt:12 drops the null check a caller relies on"],
                                  sha="e3d1338abcdef0123", since="diff --git a/src/Foo.kt\n+    if (x == null) return",
-                                 touched=DIFF, files=" src/Foo.kt | 2 +-", earlier=["Bar.kt:3 lost the guard"])
+                                 touched=DIFF, files="M\tsrc/Foo.kt", earlier=["Bar.kt:3 lost the guard"])
 QUESTION = "Does the lambda at Foo.kt:30 run on the EDT, where Foo.kt:12 now takes a read action?"
 REASONS_ONLY = agents.PreviousReview(["A.kt:3 reruns the processor on a restart"], "0123456789abcdef", "", "",
                                      " src/A.kt | 4 ++--")
@@ -90,7 +90,7 @@ CASES = {
     "wrap_up_compat_no_notes": lambda tmp, mp: agents.build_wrap_up_prompt(_compat(), MSG),
     "wrap_up_cleanup": lambda tmp, mp: agents.build_wrap_up_prompt(_cleanup(tmp), MSG),
     "wrap_up_cleanup_notes": lambda tmp, mp: agents.build_wrap_up_prompt(_cleanup(tmp), MSG, NOTES),
-    "review_full": lambda tmp, mp: agents._review_prompt(DIFF, _compat(), COMMITS),
+    "review_full": lambda tmp, mp: agents._review_prompt(DIFF, _compat(), COMMITS, files="M\tsrc/Foo.kt"),
     "review_cleanup": lambda tmp, mp: agents._review_prompt(DIFF, _cleanup(tmp), COMMITS),
     "review_blocked_cleanup_cut": lambda tmp, mp: _cut_review(mp),
     "rereview_compat": lambda tmp, mp: agents._review_prompt(DIFF, _compat(), COMMITS, PREVIOUS),

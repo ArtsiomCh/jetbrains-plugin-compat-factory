@@ -31,6 +31,7 @@ flowchart TD
     G -->|revise + note| F
     G -->|retry_review| R
     G -->|reject| DONE
+    P -->|local: the guards refuse the ready PR's commit| G
     V & R -.->|CI: usage limit or job time, work on the branch| PA([pause])
     F -.->|CI: job time, work on the branch| PA
     V & F & R -.->|job time, nothing worth a PR| OT([out_of_time])
@@ -40,7 +41,7 @@ flowchart TD
 Terminal nodes set `status` and, where something is published, `pr_url`; with `--intent`, the publishing ones
 set `publish_pending` and `run.py publish` reports the final status and URL. `run.py` maps statuses to exit
 codes (0 done, 1 `goal_not_met` / `agent_unavailable` / `out_of_time` / `verify_problems`, 2
-`setup_error`).
+`setup_error` / `publish_refused`).
 
 ## Flows
 
@@ -65,7 +66,8 @@ focused re-review (`_previous_review`), once, on the model `_pick_reviewer` chos
 coder's `deep-review:` question. The routes loop until the review approves, attempts run out, or the review loop stalls.
 
 **Gate and publish.** Locally, `human_gate` interrupts with the diffstat and the review; `run.py resume`
-answers it. On CI (`auto_gate`) an approval goes straight to `open_pr`. `open_pr` and `escalate` push the
+answers it. On CI (`auto_gate`) an approval goes straight to `open_pr`. A local ready PR whose commit
+fails the guards goes from `open_pr` back to `human_gate`, unpublished. `open_pr` and `escalate` push the
 branch with a lease and open a PR (escalations as drafts); the body comes from `_pr_body` (review, usages
 removed and left, the factory log). `no_changes` pushes the `compat-checked/<build>` tag on CI. Each of
 these nodes, `pause` and `hand_over` describe their GitHub write as a `publish.Intent`, which `_publish`

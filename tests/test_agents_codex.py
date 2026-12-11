@@ -62,6 +62,24 @@ def test_guard_violation_skips_the_llm_review(monkeypatch):
     assert "Agent configuration touched: AGENTS.override.md" in result["concerns"]
 
 
+def test_added_build_output_skips_the_llm_review(monkeypatch):
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex:gpt-6.2-astra:high")
+    monkeypatch.setattr(agents, "_codex_review", lambda *a: pytest.fail("reviewer ran"))
+    result = agents.review_diff("diff --git a/.kotlin/s.salive b/.kotlin/s.salive\nnew file mode 100644\n", {},
+                                added=[".kotlin/s.salive"])
+    assert result["verdict"] == "request_changes" and not result["model_reviewed"]
+    assert result["concerns"] == ["Build output or tool files added: .kotlin/s.salive"]
+
+
+def test_the_file_list_is_cut_at_a_line_and_says_how_to_see_the_rest():
+    listing = "".join(f"A\tbuild/f{i:05}.bin\n" for i in range(20_000))
+    cut = agents.file_list(listing, "origin/main...HEAD")
+    assert len(cut) < agents.MAX_FILES_CHARS + 100 and cut.splitlines()[0] == "A\tbuild/f00000.bin"
+    kept = len(cut.splitlines()) - 1
+    assert cut.endswith(f"... {20_000 - kept} more not listed (git diff --name-status --no-renames origin/main...HEAD)")
+    assert agents.file_list("M\tA.kt\n", "r") == "M\tA.kt"
+
+
 def test_codex_reviews_a_clean_checkout_of_head(tmp_path, monkeypatch):
     import subprocess
     import sys
@@ -274,13 +292,13 @@ def test_usage_parsing_never_fails_a_run():
 def test_a_re_review_gets_the_concerns_and_what_changed_not_the_whole_diff():
     previous = agents.PreviousReview(concerns=["build.gradle.kts:100 names the wrong mode"], sha="e3d1338abcdef0123",
                                      since="diff --git a/build.gradle.kts\n+// disable",
-                                     touched="diff --git a/build.gradle.kts\n+jvmDefault", files=" build.gradle.kts | 6 +",
+                                     touched="diff --git a/build.gradle.kts\n+jvmDefault", files="M\tbuild.gradle.kts",
                                      earlier=["A.kt:3 lost the guard"])
     prompt = agents._review_prompt("WHOLE BRANCH DIFF", {"base_branch": "master"}, "commit abc\nfix", previous)
     assert "re-review" in prompt and "(at e3d1338abcde)" in prompt and "from origin/master" in prompt
     assert "- build.gradle.kts:100 names the wrong mode" in prompt and "Repeat each unresolved one" in prompt
     assert "judged resolved since" in prompt and "- A.kt:3 lost the guard" in prompt
-    assert "+// disable" in prompt and "+jvmDefault" in prompt and " build.gradle.kts | 6 +" in prompt
+    assert "+// disable" in prompt and "+jvmDefault" in prompt and "M\tbuild.gradle.kts" in prompt
     assert "WHOLE BRANCH DIFF" not in prompt and "whole branch as it now stands" in prompt
     assert "check every reason" not in prompt
     reasons_only = agents._review_prompt("d", {"also_fix": ["deprecated"]}, "", agents.PreviousReview(["x"], "s", "", "", "f"))

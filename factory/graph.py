@@ -11,6 +11,7 @@ fix / verify / review -> pause | out_of_time (CI: not enough of the job's 6 hour
 review  -> human_gate | fix (reviewer/guard concerns) | open_pr / escalate / pause (auto_gate;
            escalate when the reviewer failed, pause when it was at its usage limit)
 human_gate (interrupt) -> open_pr | fix (revise + note) | review (retry_review) | done (reject)
+open_pr -> human_gate (local: the guards refused the ready PR's commit) | END
 """
 from __future__ import annotations
 
@@ -69,7 +70,7 @@ def build_graph() -> StateGraph:
     g.add_conditional_edges("review", routes.after_review, ["fix", "human_gate", "open_pr", "escalate", "pause",
                                                             "hand_over", "out_of_time"])
     g.add_conditional_edges("human_gate", routes.after_gate, ["open_pr", "fix", "review", "done"])
-    g.add_edge("open_pr", END)
+    g.add_conditional_edges("open_pr", routes.after_open_pr, {"human_gate": "human_gate", "end": END})
     g.add_edge("escalate", END)
     g.add_edge("no_changes", END)
     g.add_edge("cleanup_done", END)

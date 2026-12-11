@@ -96,6 +96,16 @@ diff --git a/src/test/kotlin/BarTest.kt b/src/test/kotlin/BarTest.kt
     assert guard_checks("diff --git a/src/main/A.kt b/src/main/A.kt\n+val x = 1\n") == []
 
 
+def test_guard_checks_reject_added_build_output():
+    issues = guard_checks("", [".kotlin/sessions/kotlin-compiler-1.salive", "src/A.kt", "sub/build/x.class"])
+    assert issues == ["Build output or tool files added: .kotlin/sessions/kotlin-compiler-1.salive, sub/build/x.class"]
+    many = guard_checks("", [f"build/{i}" for i in range(7)])[0]
+    assert many.endswith("build/4 and 2 more") and "build/5" not in many
+    # Only those directories: the wrapper, build scripts and a source package named like one stay allowed.
+    assert guard_checks("", ["gradle/wrapper/gradle-wrapper.jar", "build.gradle.kts", "src/kotlin/A.kt",
+                             "src/main/building/A.kt"]) == []
+
+
 def test_protected_paths_in_any_case():
     from factory.repo_ops import protected_paths
     for path in (".Claude/settings.json", ".MCP.json", "claude.md", "CLAUDE.local.md", "sub/Agents.md",

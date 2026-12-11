@@ -103,6 +103,11 @@ def drive(graph, inp, config, interactive: bool) -> str | None:
             return final.get("status")
 
         print("\n=== Waiting for you ===\n" + json.dumps(transcripts.redact_data(paused), indent=2, default=str))
+        if refusal := paused.get("publish_refused"):
+            # The fix is a commit outside the run, so no prompt; the gate waits for the next resume.
+            print(f"\nFix the branch, then: python run.py resume --thread {thread} --action approve")
+            print(transcripts.redact(f"\nstatus={publish.REFUSED}\n{refusal_line(refusal)}"), file=sys.stderr)
+            return publish.REFUSED
         if not interactive:
             print(f"\nResume later: python run.py resume --thread {thread} --action approve")
             return None
@@ -375,6 +380,8 @@ def main() -> int:
                 check_origin(repo)
             status = drive(graph, Command(resume={"action": args.action, "note": args.note}), config,
                            interactive=True)
+    if status == publish.REFUSED:  # as an uncaught publish.Refused, so scripts see the refusal
+        return 2
     return 1 if status in FAILED_STATUSES else 0
 
 

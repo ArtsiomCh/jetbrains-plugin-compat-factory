@@ -13,11 +13,12 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 from . import pause as pause_mod
-from .repo_ops import (add_label, comment_pr, comments_text, gh_env, guard_checks, has_label, head_prs, parse_pr_url,
-                       pr_view, protected_paths, remove_label, rev, run, sh, sh_stdout, tail, update_pr)
+from .repo_ops import (add_label, added_paths, comment_pr, comments_text, gh_env, guard_checks, has_label, head_prs,
+                       parse_pr_url, pr_view, protected_paths, remove_label, rev, run, sh, sh_stdout, tail, update_pr)
 
 VERSION = 1
 PENDING = "publish_pending"
+REFUSED = "publish_refused"
 KINDS = ("pr", "resumed", "hand_over", "tag")
 LABEL_TEXT = "The factory continues this PR on a nightly run"
 
@@ -350,9 +351,8 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
         raise Refused(f"{sha[:7]} doesn't build on the prepared {since[:7]}")
     names = sh_stdout(["git", "diff", "--no-renames", "--name-only", "-z", f"{base_sha}...{sha}"], cwd=repo)
     issues = protected_paths(n for n in names.split("\0") if n)
-    if (i.kind == "pr" and not i.draft) or (i.kind == "resumed" and i.ready):
-        # As review guarded it: the diff from the merge base, which is the prepared base.
-        issues += guard_checks(sh_stdout(["git", "diff", f"{base_sha}...{sha}"], cwd=repo))
+    if is_ready(i):
+        issues += ready_issues(repo, base_sha, sha)  # the prepared base is the merge base
     if issues:
         raise Refused("the commits break the guards: " + "; ".join(sorted(set(issues))))
     common = dict(worktree=str(repo), sha=sha, branch=branch, base=record["base"], title=i.title)
@@ -376,6 +376,16 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
     out = Intent(kind="resumed", **common, body=i.body, number=resume["number"], url=resume["url"],
                  lease=resume["head"], block=block, progress=progress, ready=i.ready, op=_run_id(record), done="")
     return replace(out, done=f"{status(out)}: {{url}}"), None
+
+
+def is_ready(i: Intent) -> bool:
+    return (i.kind == "pr" and not i.draft) or (i.kind == "resumed" and i.ready)
+
+
+def ready_issues(repo: str | Path, base: str, sha: str) -> list[str]:
+    """The review's guards on the commit a ready PR publishes, from the merge base as review diffs: a
+    commit made after the review (the maintainer's, at the gate) would otherwise go out unchecked."""
+    return guard_checks(sh_stdout(["git", "diff", f"{base}...{sha}"], cwd=repo), added_paths(repo, f"{base}...{sha}"))
 
 
 def _import(repo: Path, bundle: Path, branch: str) -> str:

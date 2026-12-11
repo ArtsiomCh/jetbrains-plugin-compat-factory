@@ -103,6 +103,8 @@ def test_a_review_that_cant_finish_isnt_started(monkeypatch, tmp_path):
     monkeypatch.setattr(nodes, "_is_factory_bump", lambda s, b: False)
     monkeypatch.setattr(nodes, "_previous_review", lambda s, b: None)
     monkeypatch.setattr(nodes, "sh", lambda cmd, **k: (0, "diff --git a/A.kt b/A.kt\n+val a = 2\n"))
+    monkeypatch.setattr(nodes, "sh_stdout", lambda cmd, **k: " A.kt | 2 +-")
+    monkeypatch.setattr(nodes, "added_paths", lambda wt, range_: [])
     monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
     monkeypatch.setattr(nodes, "review_diff", lambda *a, **k: pytest.fail("no review"))
     minutes_left(monkeypatch, 30)

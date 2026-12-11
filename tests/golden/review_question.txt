@@ -18,10 +18,13 @@ Request changes if any of these hold:
 - behaviour changes beyond what the fix needs (unrelated refactors, removed features);
 - a usage is hidden from Plugin Verifier (reflection, string-based lookups, suppressions) instead
   of replaced or guarded;
-- tests were weakened, or errors are swallowed to make the build pass.
+- tests were weakened, or errors are swallowed to make the build pass;
+- the change adds a file no fix needs: build output, a tool's cache or session file, a log, a binary.
+  Name its path (the file list marks additions with A); a new source, test, test-data, resource,
+  documentation or build-configuration file isn't one.
 Scope: judge only what the diff below adds, removes or alters, and what that breaks, including
-unchanged callers or behaviour it affects. Each concern names a changed line and the concrete problem
-it causes: an input or sequence of events that a real caller can produce, and what then goes wrong.
+unchanged callers or behaviour it affects. Each code concern names a changed line and the concrete
+problem it causes: an input or sequence of events that a real caller can produce, and what then goes wrong.
 Concerns are what must change before merging; put lesser observations (style, small inefficiencies,
 cases no caller reaches) in the summary instead.
 Code the diff doesn't touch and verifier notices it didn't cause are out of scope: don't raise them,

@@ -325,6 +325,7 @@ def test_a_checked_pr_pushes_the_bundled_commit_with_its_own_text(plugin, monkey
     ("kind", "doesn't fit a new run"), ("guards", "since-build changed"), ("ci", "CI config touched"),
     ("title", "title is over"), ("verify_only", "verify-only"), ("no_bundle", "needs the run's bundle"),
     ("other_run", "another run's"), ("no_run_id", "has no run id"), ("tag_build", "isn't the prepared target's tag"),
+    ("build_output", "tool files added: .kotlin/sessions/kotlin-compiler-1.salive"),
 ])
 def test_a_write_that_doesnt_fit_the_prepared_run_is_refused(plugin, monkeypatch, tmp_path, gh, case, why):
     checkout, remote = plugin
@@ -338,7 +339,8 @@ def test_a_write_that_doesnt_fit_the_prepared_run_is_refused(plugin, monkeypatch
               # Another build's tag on the same base: two builds' runs can share one.
               "tag_build": {"kind": "tag", "sha": record["base_sha"], "tag": "compat-checked/263.2"}}.get(case, {})
     edit = {"guards": {"gradle.properties": "pluginSinceBuild = 263\npluginUntilBuild =\n"},
-            "ci": {".github/workflows/ci.yml": "on: push\n"}}.get(case)
+            "ci": {".github/workflows/ci.yml": "on: push\n"},
+            "build_output": {".kotlin/sessions/kotlin-compiler-1.salive": ""}}.get(case)
     intent, bundle, sha = forge(tmp_path, out, record, edit=edit, orphan=case == "orphan", **fields)
     if case == "no_bundle":  # `publish --bundle` names a file the run didn't write
         bundle.unlink()

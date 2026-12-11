@@ -139,3 +139,8 @@ def after_review(state) -> str:
 def after_gate(state) -> str:
     action = (state.get("decision") or {}).get("action", "reject")
     return {"approve": "open_pr", "revise": "fix", "retry_review": "review"}.get(action, "done")
+
+
+def after_open_pr(state) -> str:
+    """A local ready PR the guards refused goes back to the maintainer (nodes._publish)."""
+    return "human_gate" if state.get("status") == "publish_refused" else "end"

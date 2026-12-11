@@ -228,6 +228,7 @@ def gh(monkeypatch):
     monkeypatch.setattr(publish, "comment_pr", lambda n, cwd, body: calls.append(("comment", n, body)))
     monkeypatch.setattr(nodes, "head_sha", lambda wt: SHA_C)
     monkeypatch.setattr(pause, "now", lambda: NOW)
+    monkeypatch.setattr(publish, "ready_issues", lambda repo, base, sha: [])
     return calls
 
 

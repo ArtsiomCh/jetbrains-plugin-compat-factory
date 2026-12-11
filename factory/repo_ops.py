@@ -299,13 +299,39 @@ def protected_paths(paths) -> list[str]:
     return issues
 
 
-def guard_checks(diff: str) -> list[str]:
+# .kotlin: the Kotlin Gradle plugin's project-local session and error files (2.x); a plugin's
+# .gitignore older than that misses it, and a run committed a session marker (2026-12-11).
+_BUILD_DIRS = ("build", ".gradle", ".intellijPlatform", ".kotlin")
+# Any case, as _AGENT_CONFIG: a case-insensitive file system writes `.Kotlin/` into the tool's `.kotlin/`.
+_BUILD_OUTPUT = re.compile(r"(^|/)(" + "|".join(map(re.escape, _BUILD_DIRS)) + ")/", re.I)
+_NAMED_PATHS = 5
+
+
+def build_output_added(added) -> list[str]:
+    """Paths a branch adds (`git diff --no-renames --diff-filter=A`) under a build or tool directory.
+    stage_all leaves them out of the factory's commits; this catches commits made without it (a
+    maintainer's on a resumed PR, a tampered offline run's at publish)."""
+    stray = [p for p in added if _BUILD_OUTPUT.search(p)]
+    if not stray:
+        return []
+    more = f" and {len(stray) - _NAMED_PATHS} more" if len(stray) > _NAMED_PATHS else ""
+    return [f"Build output or tool files added: {', '.join(stray[:_NAMED_PATHS])}{more}"]
+
+
+def added_paths(worktree: str | Path, range_: str) -> list[str]:
+    """Without renames: a tracked file moved under build/ is an addition there."""
+    out = sh_stdout(["git", "diff", "--no-renames", "--name-only", "--diff-filter=A", "-z", range_], cwd=worktree)
+    return [p for p in out.split("\0") if p]
+
+
+def guard_checks(diff: str, added=()) -> list[str]:
     """Hard rules the coding agent cannot talk its way around. Returns violations.
+    added: the paths the branch adds (added_paths), for build_output_added.
 
     Line-based heuristics over `git diff` output: they catch the obvious ways to narrow the
     supported range or weaken tests, and the LLM reviewer covers the rest.
     """
-    issues: list[str] = []
+    issues: list[str] = build_output_added(added)
     paths: tuple[str, ...] = ()
     rename_from = ""
     tests_added = tests_removed = 0
@@ -344,19 +370,21 @@ def guard_checks(diff: str) -> list[str]:
 
 # ---------------------------------------------------------------- git
 
-_BUILD_OUTPUT = re.compile(r"(^|/)(build|\.gradle|\.intellijPlatform)/")
-
-
 def stage_all(worktree: str | Path) -> bool:
     """True when a change is staged."""
     sh(["git", "add", "-A"], cwd=worktree, check=True)
     # Never commit build output, even if the repo's .gitignore misses it. Unstaged after the fact:
     # `git add` with exclude pathspecs fails once those paths exist and are gitignored.
-    added = sh_stdout(["git", "diff", "--cached", "--name-only", "--diff-filter=A", "-z"], cwd=worktree)
+    # --no-renames: a tracked file deleted while an identical one appears under build/ is a rename,
+    # which --diff-filter=A misses; the branch guard would then reject every attempt's commit.
+    added = sh_stdout(["git", "diff", "--cached", "--no-renames", "--name-only", "--diff-filter=A", "-z"],
+                      cwd=worktree)
     stray = [p for p in added.split("\0") if p and _BUILD_OUTPUT.search(p)]
-    if stray:  # paths on stdin: build/ can hold more files than a command line takes
-        sh(["git", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"], cwd=worktree,
-           check=True, input="\0".join(stray))
+    # Paths on stdin: build/ can hold more files than a command line takes. Literal: as globs,
+    # `build/a[1].txt` would also unstage a tracked edit to `build/a1.txt`.
+    if stray:
+        sh(["git", "--literal-pathspecs", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"],
+           cwd=worktree, check=True, input="\0".join(stray))
     rc, _ = sh(["git", "diff", "--cached", "--quiet"], cwd=worktree)
     return rc != 0
 
@@ -373,8 +401,11 @@ def discard_changes(worktree: str | Path) -> None:
     leaves out when the repo doesn't ignore it: the verifier reports in build/ are read later
     (source_roles, the reviewer's verified IDEs)."""
     sh(["git", "reset", "-q", "--hard", "HEAD"], cwd=worktree, check=True)
-    # Ignore-file syntax: a name without a slash matches at any depth, as _BUILD_OUTPUT does.
-    keep = [arg for d in ("build", ".gradle", ".intellijPlatform") for arg in ("-e", d)]
+    # Ignore-file syntax: a name with only a trailing slash matches directories at any depth, as
+    # _BUILD_OUTPUT does (a plain file named `.Kotlin` would block the tool's directory). Bracketed per
+    # letter for any case: git folds case in these patterns only where core.ignorecase is set.
+    keep = [arg for d in _BUILD_DIRS
+            for arg in ("-e", "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in d) + "/")]
     sh(["git", "clean", "-fdq", *keep], cwd=worktree, check=True)
 
 

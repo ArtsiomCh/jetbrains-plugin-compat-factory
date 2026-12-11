@@ -15,7 +15,7 @@ from . import pause as pause_mod  # the `pause` node below would shadow the modu
 from . import budget, publish, quota, routes, transcripts
 from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_DIFF_CHARS, MAX_NOTES_BYTES, MESSAGE_TIMEOUT, USAGE_LIMIT,
                      PreviousReview, agent_message, agent_spec,
-                     asks_for_cleanup, build_fix_prompt, build_wrap_up_prompt, goal_usages,
+                     asks_for_cleanup, build_fix_prompt, build_wrap_up_prompt, file_list, goal_usages,
                      is_usage_limit, new_commit_msg_file, new_notes_file, parse_spec, read_leftovers, read_message_file,
                      recover_commit_message, review_diff, review_history, reviewer_spec, split_notes,
                      run_coding_agent,
@@ -24,7 +24,7 @@ from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
 from .publish import LABEL_TEXT, checked_tag
 from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError,
-                       build_scripts_changed, branch_prs, bump_gradle_properties, branch_of, build_tuple,
+                       added_paths, build_scripts_changed, branch_prs, bump_gradle_properties, branch_of, build_tuple,
                        check_origin, commit_all, commits_ahead, discard_changes, get_prop, goal_texts, guard_checks,
                        handles_build, has_blocking, head_sha, ignored, labelled_prs, open_prs, reason_for,
                        parse_verifier_reports, remote_ref_exists, sh, sh_stdout,
@@ -649,9 +649,14 @@ def _previous_review(state, base: str) -> PreviousReview | None:
     if len(since) + len(touched) > MAX_DIFF_CHARS:
         return None
     return PreviousReview(concerns=review["concerns"], sha=sha, since=since, touched=touched,
-                          # Untruncated names: git shortens them to fit 80 columns without a terminal.
-                          files=sh_stdout(["git", "diff", "--stat=1000,1000", f"{base}...HEAD"], cwd=wt).rstrip(),
-                          earlier=state.get("earlier_concerns") or [])
+                          files=_branch_files(wt, base), earlier=state.get("earlier_concerns") or [])
+
+
+def _branch_files(wt: str, base: str) -> str:
+    # Status letters, not --stat: the reviewer flags an added file no fix needs, not an edited one.
+    # No renames: a file moved to debug.log is an A there, not an R100.
+    return file_list(sh_stdout(["git", "diff", "--name-status", "--no-renames", f"{base}...HEAD"], cwd=wt),
+                     f"{base}...HEAD")
 
 
 def review(state):
@@ -670,12 +675,15 @@ def review(state):
     bump_only = not attempt and _is_factory_bump(state, base)
     llm = reviewer_spec() != "none" and not bump_only
     _, diff = sh(["git", "diff", f"{base}...HEAD"], cwd=state["worktree"])
+    added = added_paths(state["worktree"], f"{base}...HEAD")
     # Newest first: a cut keeps the reasoning of the latest attempt, which answers the last review.
     _, commits = sh(["git", "log", "--format=commit %h%n%B", f"{base}..HEAD"], cwd=state["worktree"])
     previous = _previous_review(state, base)
+    # A full review gets the file list too: the diff may be cut, and a stray file is easy to miss in it.
+    files = previous.files if previous else _branch_files(state["worktree"], base)
     notes, spec = [], None
     # Not when the guards reject the diff: no model is called, and the coder gets their concerns.
-    model_call = llm and not guard_checks(diff)
+    model_call = llm and not guard_checks(diff, added)
     wanted = reviewer_spec()
     if model_call and not budget.enough(budget.REVIEW + budget.PUBLISH):  # before the probe and the download
         return _out_of_time(state, "before the review")
@@ -698,7 +706,8 @@ def review(state):
         return no_time("before the review")
 
     def call(who: str | None):
-        return review_diff(diff, state, commits.strip(), bump_only=bump_only, previous=previous, reviewer=who)
+        return review_diff(diff, state, commits.strip(), bump_only=bump_only, previous=previous, reviewer=who,
+                           added=added, files=files)
 
     try:
         try:
@@ -808,9 +817,22 @@ def human_gate(state):
         "review_unavailable": state.get("review_unavailable") or None,
         "review_stalled": _stall_note(state) or None,
         "non_blocking": sorted({p["kind"] for p in state.get("problems", [])}),
+        "publish_refused": _refusal(state),
         "resume_with": {"action": "approve | revise | reject | retry_review", "note": "optional, used by revise"},
     })
-    return {"decision": decision, "history": [f"Maintainer: {decision.get('action')}"]}
+    # running again: finish records a reject only from it, and a later gate mustn't show a stale refusal.
+    return {"decision": decision, "status": "running", "history": [f"Maintainer: {decision.get('action')}"]}
+
+
+REFUSED_PREFIX = "Publish refused: "
+
+
+def _refusal(state) -> str | None:
+    """Why the approved ready PR was refused (_publish), when the gate is back for that."""
+    if state.get("status") != publish.REFUSED:
+        return None
+    line = next((h for h in reversed(state.get("history", [])) if h.startswith(REFUSED_PREFIX)), "")
+    return line[len(REFUSED_PREFIX):] or None
 
 
 # ---------------------------------------------------------------- 8. ship / escalate
@@ -882,6 +904,16 @@ def _publish(state, intent: publish.Intent, **update) -> dict:
         # Every kind carries the run's id, so the publisher can tell this run's write from another's.
         publish.record(dataclasses.replace(intent, op=intent.op or _op(state)), path)
         return {**update, "status": publish.PENDING, "history": [f"Recorded the {intent.kind} write for run.py publish"]}
+    # As run.py publish's checked() does in CI. Only the hard guards: approving over the model's concerns
+    # stays the maintainer's call.
+    if publish.is_ready(intent) and (issues := publish.ready_issues(intent.worktree, f"origin/{intent.base}",
+                                                                    intent.sha)):
+        refusal = "the commits break the guards: " + "; ".join(issues)
+        if state.get("auto_gate"):
+            raise publish.Refused(refusal)
+        # Back to a fresh gate (routes.after_open_pr): left pending in open_pr, the next resume's action
+        # was ignored and the old approve published whatever HEAD then was.
+        return {"status": publish.REFUSED, "history": [f"{REFUSED_PREFIX}{refusal}"]}
     done = publish.execute(intent)
     return done if done["status"] == "already_handled" else {**update, **done}
 

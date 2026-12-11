@@ -628,6 +628,23 @@ MAX_BUILD_LINES = 30
 MAX_COMMITS_CHARS = 16_000
 
 MAX_DIFF_CHARS = 60_000
+MAX_FILES_CHARS = 10_000
+FILES_HEADER = "Files the branch changes (A added, M modified, D deleted, T type changed):"
+
+
+def file_list(name_status: str, range_: str) -> str:
+    """`git diff --name-status` for the review prompt, cut at a line: a branch of thousands of files
+    would otherwise dwarf the diff."""
+    lines, kept, size = name_status.rstrip().splitlines(), [], 0
+    for line in lines:
+        size += len(line) + 1
+        if size > MAX_FILES_CHARS:
+            break
+        kept.append(line)
+    if len(kept) < len(lines):
+        kept.append(f"... {len(lines) - len(kept)} more not listed (git diff --name-status --no-renames {range_})")
+    return "\n".join(kept)
+
 
 # OpenAI structured outputs reject a schema unless every property is required and extras are
 # forbidden, so this is written out instead of taken from Review.model_json_schema().
@@ -721,11 +738,12 @@ class PreviousReview:
     sha: str     # the commit the previous review saw
     since: str   # its diff to HEAD; empty when only leftover reasons changed
     touched: str  # the branch's diff from base, limited to the files `since` touches
-    files: str   # the whole branch's `git diff --stat`
+    files: str   # the whole branch's file_list
     earlier: list[str] = field(default_factory=list)  # concerns of the re-reviews before it, since the last full one
 
 
-def _review_prompt(diff: str, state, commits: str = "", previous: PreviousReview | None = None) -> str:
+def _review_prompt(diff: str, state, commits: str = "", previous: PreviousReview | None = None,
+                   files: str = "") -> str:
     cleanup = (f"\n{REVIEW_CLEANUP.substitute(kinds=', '.join(state['also_fix']))}"
                if state.get("also_fix") else "")
     if len(commits) > MAX_COMMITS_CHARS:
@@ -738,12 +756,12 @@ def _review_prompt(diff: str, state, commits: str = "", previous: PreviousReview
         changes = [REREVIEW.substitute(sha=previous.sha[:12], concerns=bullets(previous.concerns), earlier=earlier,
                                        base=f"origin/{state.get('base_branch', 'main')}"),
                    REREVIEW_REASONS if state.get("also_fix") else "",
-                   f"Files the branch changes:\n{previous.files}",
+                   f"{FILES_HEADER}\n{previous.files}",
                    "Changes since the previous review:\n"
                    + (previous.since or "(none: only the coder's reasons for usages it left changed)"),
                    f"The branch's change to those files:\n{previous.touched}" if previous.touched else ""]
     else:
-        changes = [f"Diff:\n{diff[:MAX_DIFF_CHARS]}"]
+        changes = [f"{FILES_HEADER}\n{files}" if files else "", f"Diff:\n{diff[:MAX_DIFF_CHARS]}"]
     return "\n\n".join(part for part in [
         f"{REVIEW_SYSTEM}{cleanup}",
         f"Target: {state.get('target_version')} ({state.get('target_build')})",
@@ -761,7 +779,7 @@ def _review_prompt(diff: str, state, commits: str = "", previous: PreviousReview
 
 
 def _codex_review(diff: str, state, model: str, effort: str, commits: str = "",
-                  previous: PreviousReview | None = None) -> Review:
+                  previous: PreviousReview | None = None, files: str = "") -> Review:
     with tempfile.TemporaryDirectory() as tmp:
         schema, out = Path(tmp, "review.schema.json"), Path(tmp, "review.json")
         schema.write_text(json.dumps(REVIEW_SCHEMA), encoding="utf-8")
@@ -774,7 +792,7 @@ def _codex_review(diff: str, state, model: str, effort: str, commits: str = "",
            env=untrusted_env())
         try:
             rc, events, err = run(reviewer_command(model, schema, out, effort), cwd=tree, timeout=1800,
-                                  input=_review_prompt(diff, state, commits, previous),
+                                  input=_review_prompt(diff, state, commits, previous, files),
                                   env=untrusted_env(keep_ai_login=True))
             commands = transcripts.keep_review(state.get("attempts", 0), events)
             if rc != 0:
@@ -789,12 +807,12 @@ def _codex_review(diff: str, state, model: str, effort: str, commits: str = "",
 
 
 def _claude_review(diff: str, state, model: str, effort: str, commits: str = "",
-                   previous: PreviousReview | None = None) -> Review:
+                   previous: PreviousReview | None = None, files: str = "") -> Review:
     # run(), not sh_stdout: claude prints its JSON even when it exits 1, e.g. with no login
     # (is_error true, result "Not logged in · Please run /login"; 2.1.330).
     read_dirs = list((state.get("platform_sources") or {}).values())
     rc, out, err = run(claude_reviewer_command(model, effort, read_dirs), cwd=state["worktree"],
-                       timeout=1800, input=_review_prompt(diff, state, commits, previous),
+                       timeout=1800, input=_review_prompt(diff, state, commits, previous, files),
                        env=untrusted_env(keep_ai_login=True))
     try:
         result = json.loads(out)
@@ -816,13 +834,15 @@ def reviewer_spec() -> str:
 
 
 def review_diff(diff: str, state, commits: str = "", bump_only: bool = False,
-                previous: PreviousReview | None = None, reviewer: str | None = None) -> dict:
+                previous: PreviousReview | None = None, reviewer: str | None = None, added=(),
+                files: str = "") -> dict:
     """Guard checks always run, on the whole diff. FACTORY_REVIEWER: <spec> (default codex) | none.
     commits: the branch's commit messages, the coder's account of each fix.
     bump_only: the diff is the factory's own version bump, nothing for a model to judge.
     previous: the review that requested changes, for a re-review of what changed since.
-    reviewer: replaces FACTORY_REVIEWER (the deep or fallback tier, nodes._pick_reviewer)."""
-    violations = guard_checks(diff)
+    reviewer: replaces FACTORY_REVIEWER (the deep or fallback tier, nodes._pick_reviewer).
+    added: the paths the branch adds (repo_ops.added_paths). files: its file_list, for a full review."""
+    violations = guard_checks(diff, added)
     reviewer = reviewer or reviewer_spec()
 
     if violations:
@@ -835,7 +855,7 @@ def review_diff(diff: str, state, commits: str = "", bump_only: bool = False,
     else:
         name, model, effort = parse_spec(reviewer)
         review = (_claude_review if name == "claude" else _codex_review)(diff, state, model, effort, commits,
-                                                                         previous)
+                                                                         previous, files)
 
     result = review.model_dump()
     # A re-review builds on a model having seen the whole branch; guard-only verdicts don't count.
