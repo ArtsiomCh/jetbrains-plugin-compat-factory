@@ -14,6 +14,25 @@ def test_parse_spec():
         agents.parse_spec("gemini")
 
 
+@pytest.mark.parametrize(("available", "main", "deep", "fallback"), [
+    (True, "codex:gpt-6.2-sol:high", "codex:gpt-6.2-astra:medium", "codex:gpt-6-luna:high"),
+    (False, "claude:opus:high", "claude:opus:xhigh", "claude:sonnet:high"),
+])
+def test_ci_reviewer_defaults(available, main, deep, fallback):
+    assert agents.ci_reviewer_specs(available, {}) == {
+        "FACTORY_REVIEWER": main,
+        "FACTORY_REVIEWER_DEEP": deep,
+        "FACTORY_REVIEWER_FALLBACK": fallback,
+    }
+
+
+@pytest.mark.parametrize("tier", ["FACTORY_REVIEWER", "FACTORY_REVIEWER_DEEP", "FACTORY_REVIEWER_FALLBACK"])
+def test_ci_reviewer_overrides_each_nonempty_tier(tier):
+    defaults = agents.ci_reviewer_specs(False, {})
+    overrides = dict.fromkeys(defaults, "") | {tier: "claude:sonnet:medium"}
+    assert agents.ci_reviewer_specs(False, overrides) == defaults | {tier: "claude:sonnet:medium"}
+
+
 def test_agent_command_passes_model_effort_and_prompt_on_stdin(monkeypatch):
     monkeypatch.delenv("FACTORY_AGENT_CMD", raising=False)
     monkeypatch.setenv("FACTORY_AGENT", "claude:opus:high")
@@ -327,6 +346,24 @@ def test_pr_body_groups_verifier_findings_by_ide():
     assert body.count("IU-263.1:") == 1
     windows = [{**p, "source": p["source"].replace("/", "\\")} for p in NOTICES]  # local runs on Windows
     assert nodes._pr_body({"problems": windows}, "header").count("IU-263.1:") == 1
+
+
+@pytest.mark.parametrize(("codex", "configured", "review", "shown"), [
+    ("false", "claude:opus:high", {}, False),
+    ("false", "claude:opus:high", {"model_reviewed": False}, False),
+    ("false", "claude:opus:high", {"model_reviewed": True}, False),
+    ("false", "claude:opus:high", {"model_reviewed": True, "reviewer": "claude:opus:high"}, True),
+    ("true", "codex:gpt-6.2-sol:high", {"model_reviewed": True, "reviewer": "claude:opus:xhigh"}, True),
+    ("true", "claude:opus:high", {"model_reviewed": True, "reviewer": "codex:gpt-6.2-astra:medium"}, False),
+])
+def test_ci_pr_body_discloses_same_vendor_review(monkeypatch, codex, configured, review, shown):
+    from factory import nodes
+    monkeypatch.delenv("FACTORY_AGENT_CMD", raising=False)
+    monkeypatch.setenv("FACTORY_AGENT", "claude:opus:high")
+    monkeypatch.setenv("FACTORY_CODEX_AVAILABLE", codex)
+    monkeypatch.setenv("FACTORY_REVIEWER", configured)
+    body = nodes._pr_body({"review": review}, "header")
+    assert ("\n\nreviewer: same vendor as the coder\n" in body) is shown
 
 
 def test_prompts_ask_for_a_commit_message_in_a_fresh_file():

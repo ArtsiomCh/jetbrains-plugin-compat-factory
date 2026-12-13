@@ -1,6 +1,7 @@
 """The GitHub write as data (factory/publish.py) and `run.py publish`; the writes themselves are tested
 in test_pause (resumed PRs, hand-over), test_infra (push, tag) and test_cleanup."""
 import json
+import os
 import sys
 
 import pytest
@@ -151,6 +152,56 @@ def from_prep(monkeypatch, tmp_path, intent, *extra):
     monkeypatch.setattr(run.prep, "read", lambda d: {"verify_only": False})
     monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", "--from-prep", "p",
                                       "--repo", str(tmp_path / "w"), "--auto-gate", "--intent", str(intent), *extra])
+
+
+@pytest.mark.parametrize(("codex", "verify_only", "main", "deep", "logged"), [
+    ("false", False, "claude:opus:high", "claude:opus:xhigh", True),
+    ("true", False, "codex:gpt-6.2-sol:high", "codex:gpt-6.2-astra:medium", False),
+    ("", True, "", "", False),
+])
+def test_start_from_prep_configures_ci_reviewer(monkeypatch, tmp_path, capsys, codex, verify_only, main, deep, logged):
+    from_prep(monkeypatch, tmp_path, tmp_path / "intent.json")
+    monkeypatch.setattr(run.prep, "read", lambda d: {"verify_only": verify_only})
+    monkeypatch.setattr(run, "seed", lambda *a: None)
+    monkeypatch.setattr(run, "drive", lambda *a, **k: "already_handled")
+    monkeypatch.delenv("FACTORY_AGENT_CMD", raising=False)
+    monkeypatch.setenv("FACTORY_AGENT", "claude:opus:high")
+    monkeypatch.setenv("FACTORY_CODEX_AVAILABLE", codex)
+    monkeypatch.setenv("FACTORY_REVIEWER", "")
+    monkeypatch.setenv("FACTORY_REVIEWER_DEEP", "")
+    monkeypatch.setenv("FACTORY_REVIEWER_FALLBACK", "claude:sonnet:medium")
+    assert run.main() == 0
+    assert os.environ["FACTORY_REVIEWER"] == main
+    assert os.environ["FACTORY_REVIEWER_DEEP"] == deep
+    assert os.environ["FACTORY_REVIEWER_FALLBACK"] == "claude:sonnet:medium"
+    assert ("reviewer: same vendor as the coder\n" in capsys.readouterr().out) is logged
+
+
+@pytest.mark.parametrize(("available", "tier", "spec", "error"), [
+    ("true", "FACTORY_REVIEWER", "cluade:opus", "Unknown agent"),
+    ("false", "FACTORY_REVIEWER", "codex", "Set CODEX_AUTH_JSON"),
+    ("false", "FACTORY_REVIEWER_DEEP", "codex:gpt-6.2-astra:medium", "Set CODEX_AUTH_JSON"),
+    ("false", "FACTORY_REVIEWER_FALLBACK", "codex:gpt-6-luna:high", "Set CODEX_AUTH_JSON"),
+    ("false", "FACTORY_REVIEWER", "none", None),
+])
+def test_start_from_prep_validates_reviewer_tiers(monkeypatch, tmp_path, capsys, available, tier, spec, error):
+    from_prep(monkeypatch, tmp_path, tmp_path / "intent.json")
+    monkeypatch.setattr(run.prep, "read", lambda d: {"verify_only": False})
+    seeded = []
+    monkeypatch.setattr(run, "seed", lambda *a: seeded.append(True))
+    monkeypatch.setattr(run, "drive", lambda *a, **k: "already_handled")
+    monkeypatch.setenv("FACTORY_CODEX_AVAILABLE", available)
+    for var in ("FACTORY_REVIEWER", "FACTORY_REVIEWER_DEEP", "FACTORY_REVIEWER_FALLBACK"):
+        monkeypatch.setenv(var, spec if var == tier else "")
+    if error:
+        with pytest.raises(SystemExit, match="2"):
+            run.main()
+        err = capsys.readouterr().err
+        assert tier in err and error in err
+        assert not seeded
+    else:
+        assert run.main() == 0
+        assert seeded and os.environ[tier] == spec
 
 
 def test_start_drops_an_earlier_runs_intent_and_bundle(monkeypatch, tmp_path):

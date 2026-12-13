@@ -36,7 +36,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
 from factory import prep, publish, transcripts
-from factory.agents import parse_spec
+from factory.agents import SAME_VENDOR_REVIEW_NOTE, ci_reviewer_specs, parse_spec, reviewer_spec, same_vendor_review
 from factory.graph import build_graph, transient
 from factory.nodes import detect_target, worktree_path
 from factory.repo_ops import CLEANUP_KINDS, SetupError, check_origin, default_branch, has_blocking, parse_also_fix, sh
@@ -305,13 +305,6 @@ def main() -> int:
     add_target_args(sub.add_parser("detect"))
 
     args = ap.parse_args()
-    # Used only near a limit or when the coder asks for a deeper review, hours into a run: a typo
-    # would then crash it.
-    for var in ("FACTORY_AGENT_FALLBACK", "FACTORY_REVIEWER_FALLBACK", "FACTORY_REVIEWER_DEEP"):
-        try:
-            parse_spec(os.environ.get(var) or "claude")
-        except ValueError as e:
-            ap.error(f"{var}: {e}")
     if args.cmd in ("start", "prepare") and args.paused:
         # A paused PR is continued without a gate: merging it is the maintainer's.
         if args.verify_only:
@@ -322,6 +315,7 @@ def main() -> int:
         # Only a prepared run's write can be checked when it's published (publish.checked).
         ap.error("--intent needs --from-prep")
     record = None
+    codex = None
     if args.cmd == "start" and args.from_prep:
         if not (args.auto_gate and args.intent):
             ap.error("--from-prep needs --auto-gate and --intent: the continuing run has no GitHub access")
@@ -330,6 +324,24 @@ def main() -> int:
             ap.error("with --from-prep, the base, the target, the paused PR and --verify-only come from the "
                      "prepared run")
         record = prep.read(Path(args.from_prep))
+        if not record["verify_only"]:
+            codex = os.environ.get("FACTORY_CODEX_AVAILABLE")
+            if codex is not None:
+                os.environ.update(ci_reviewer_specs(codex == "true", os.environ))
+    # A malformed tier can otherwise fail only after the coder has made commits.
+    reviewer_vars = ("FACTORY_REVIEWER", "FACTORY_REVIEWER_FALLBACK", "FACTORY_REVIEWER_DEEP")
+    for var in ("FACTORY_AGENT_FALLBACK", *reviewer_vars):
+        spec = os.environ.get(var)
+        if not spec or (var == "FACTORY_REVIEWER" and spec == "none"):
+            continue
+        try:
+            vendor, _, _ = parse_spec(spec)
+        except ValueError as e:
+            ap.error(f"{var}: {e}")
+        if codex is not None and codex != "true" and var in reviewer_vars and vendor == "codex":
+            ap.error(f"{var} requires Codex on CI. Set CODEX_AUTH_JSON or change {var}.")
+    if codex is not None and same_vendor_review(reviewer_spec()):
+        print(SAME_VENDOR_REVIEW_NOTE, flush=True)
     if args.cmd in ("start", "detect", "prepare") and not record:
         check_origin(args.repo)
     if args.cmd == "detect":

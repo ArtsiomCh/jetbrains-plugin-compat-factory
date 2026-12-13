@@ -84,6 +84,8 @@ def render(p: Paused) -> str:
         data["review"] = {"verdict": p.review.get("verdict"), "summary": str(p.review.get("summary", ""))[:MAX_TEXT],
                           "concerns": _cut(p.review.get("concerns") or [], MAX_CONCERNS),
                           "model_reviewed": bool(p.review.get("model_reviewed"))}
+        if reviewer := p.review.get("reviewer"):
+            data["review"]["reviewer"] = reviewer[:MAX_TEXT]
     data["earlier_concerns"] = _cut(p.earlier_concerns, MAX_CONCERNS)
     data["leftover_reasons"] = {str(k)[:MAX_TEXT]: str(v)[:MAX_TEXT]
                                 for k, v in list(p.leftover_reasons.items())[:MAX_REASONS]}
@@ -157,6 +159,7 @@ def parse(body: str) -> Paused:
          and all(isinstance(k, str) and isinstance(v, str) for k, v in p.leftover_reasons.items()), "leftover_reasons"),
         (p.review is None or (isinstance(p.review, dict) and p.review.get("verdict") in ("approve", "request_changes")
                               and isinstance(p.review.get("summary", ""), str)
+                              and isinstance(p.review.get("reviewer", ""), str)
                               and _str_list(p.review.get("concerns", []), "concerns") is not None), "review"),
         (p.reviewed_sha == "" or (isinstance(p.reviewed_sha, str) and _SHA.fullmatch(p.reviewed_sha)), "reviewed_sha"),
         (_str_list(p.earlier_concerns, "earlier_concerns") is not None, "earlier_concerns"),

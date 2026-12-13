@@ -268,9 +268,7 @@ def choose(spec: str, fallback: str | None, reading: Quota) -> tuple[str, str]:
     return spec, spec
 
 
-# The reviewer's tiers use the thresholds of the maintainer's interactive Codex use, since CI's login
-# draws on the same account's limits: the deep model only while both windows have room and the weekly one
-# isn't spent ahead of the week, the fallback near a limit, the main model otherwise.
+# Reserve capacity on the reviewer's subscription for later runs and interactive use.
 DEEP_SHORT_CAP = 85
 DEEP_LONG_CAP = 90
 FALLBACK_AT = 95

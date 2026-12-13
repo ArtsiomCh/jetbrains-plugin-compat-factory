@@ -66,6 +66,8 @@ jobs:
     environment:
       name: factory-github
       deployment: false
+    outputs:
+      codex: ${{ steps.codex.outputs.available }}
     steps:
       # First in every job that starts a plugin's run, before anything reaches a secret: anyone signed in
       # can download a public repository's artifacts, and these hold plugin source (prepare's bundle) and
@@ -80,12 +82,26 @@ jobs:
           [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = private ] || {
             echo "::error::The hub must run from a private repository (docs/design.md#ci-setup)"; exit 1; }
 
+      - name: Check whether Codex is configured
+        id: codex
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          if [ -n "$CODEX_AUTH_JSON" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::CODEX_AUTH_JSON is not set: the reviewer defaults to Claude"
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Hub repository name
+        if: steps.codex.outputs.available == 'true'
         id: hub
         run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
 
       # The App is installed on this repository too; this token can only write its environments' secrets.
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        if: steps.codex.outputs.available == 'true'
         id: app
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
@@ -98,6 +114,7 @@ jobs:
       # credentials, as the repository is public. Retried, as checkout's fetch is: publish comes after up
       # to 6 hours of compute.
       - name: Fetch the factory
+        if: steps.codex.outputs.available == 'true'
         env:
           REPO: ${{ job.workflow_repository }}
           SHA: ${{ job.workflow_sha }}
@@ -114,15 +131,18 @@ jobs:
           git -C .factory -c advice.detachedHead=false checkout -q "$SHA"
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.codex.outputs.available == 'true'
         with:
           python-version: "3.12"
 
       # As in compat-factory.yml's plugins job.
-      - run: |
+      - if: steps.codex.outputs.available == 'true'
+        run: |
           pip install --require-hashes --only-binary :all: -r .factory/requirements.lock
           pip install --no-deps --no-build-isolation ./.factory
 
       - name: Restore Codex login
+        if: steps.codex.outputs.available == 'true'
         id: codex_login
         env:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
@@ -288,7 +308,7 @@ jobs:
 
   compute:
     needs: [codex-login, prepare]
-    # A failed codex-login (an unsaved login) stops the plugin's run; only verify_only skips it.
+    # When configured, a failed or unsaved Codex login stops the plugin's run.
     if: >-
       ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.work == 'true'
       && needs.prepare.outputs.prep_artifact != ''
@@ -318,6 +338,16 @@ jobs:
         run: |
           echo "FACTORY_JOB_DEADLINE=$(( $(date +%s) + 355 * 60 ))" >> "$GITHUB_ENV"
           echo "nonce=$(openssl rand -hex 8)" >> "$GITHUB_OUTPUT"
+
+      - name: Validate Codex availability
+        if: ${{ !inputs.verify_only }}
+        env:
+          FACTORY_CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex }}
+        run: |
+          case "$FACTORY_CODEX_AVAILABLE" in
+            true|false) ;;
+            *) echo "::error::codex-login must report Codex availability as true or false"; exit 1 ;;
+          esac
 
       # As in codex-login: public code, so this job needs no repository access for it.
       - name: Fetch the factory
@@ -397,7 +427,7 @@ jobs:
       # Never saved from here: plugin and Gradle code run in this job, so a refresh after a 401 mid-run
       # is lost (docs/design.md, accepted risks).
       - name: Restore Codex login
-        if: ${{ !inputs.verify_only }}
+        if: ${{ !inputs.verify_only && needs.codex-login.outputs.codex == 'true' }}
         env:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
         run: |
@@ -409,7 +439,7 @@ jobs:
       # which needs unprivileged user namespaces; Ubuntu 24.04 blocks them through AppArmor. Same sysctls
       # as openai/codex-action (its issue #75).
       - name: Install Codex
-        if: ${{ !inputs.verify_only }}
+        if: ${{ !inputs.verify_only && needs.codex-login.outputs.codex == 'true' }}
         run: |
           npm install -g @openai/codex@0.166.0
           if [ "$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || echo 1)" != 1 ]; then
@@ -425,12 +455,10 @@ jobs:
           # Not for verify_only, which runs no agent: the build's runner needn't hold it.
           CLAUDE_CODE_OAUTH_TOKEN: ${{ !inputs.verify_only && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           FACTORY_AGENT: claude:opus:high
-          # Another vendor than the coder, one review per round. FACTORY_REVIEWER_DEEP instead when the
-          # coder leaves an open question and the limits have room; FACTORY_REVIEWER_FALLBACK near a
-          # limit (factory/quota.py, reviewer_tier).
-          FACTORY_REVIEWER: codex:gpt-6.2-sol:high
-          FACTORY_REVIEWER_DEEP: codex:gpt-6.2-astra:medium
-          FACTORY_REVIEWER_FALLBACK: codex:gpt-6-luna:high
+          FACTORY_CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex }}
+          FACTORY_REVIEWER: ${{ vars.FACTORY_REVIEWER }}
+          FACTORY_REVIEWER_DEEP: ${{ vars.FACTORY_REVIEWER_DEEP }}
+          FACTORY_REVIEWER_FALLBACK: ${{ vars.FACTORY_REVIEWER_FALLBACK }}
           # Used instead once a subscription window is at FACTORY_QUOTA_THRESHOLD percent (default
           # 75), read before each attempt (factory/quota.py).
           FACTORY_AGENT_FALLBACK: claude:sonnet:high

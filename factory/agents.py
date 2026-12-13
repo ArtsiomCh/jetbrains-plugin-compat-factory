@@ -15,6 +15,7 @@ import shlex
 import tempfile
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
@@ -829,8 +830,25 @@ def _claude_review(diff: str, state, model: str, effort: str, commits: str = "",
     return review
 
 
+SAME_VENDOR_REVIEW_NOTE = "reviewer: same vendor as the coder"
+
+
+def ci_reviewer_specs(codex_available: bool, overrides: Mapping[str, str]) -> dict[str, str]:
+    if codex_available:
+        main, deep, fallback = "codex:gpt-6.2-sol:high", "codex:gpt-6.2-astra:medium", "codex:gpt-6-luna:high"
+    else:
+        main, deep, fallback = "claude:opus:high", "claude:opus:xhigh", "claude:sonnet:high"
+    defaults = {"FACTORY_REVIEWER": main, "FACTORY_REVIEWER_DEEP": deep, "FACTORY_REVIEWER_FALLBACK": fallback}
+    return {name: overrides.get(name) or spec for name, spec in defaults.items()}
+
+
+def same_vendor_review(spec: str) -> bool:
+    return (not os.environ.get("FACTORY_AGENT_CMD")
+            and spec.partition(":")[0] == agent_spec().partition(":")[0])
+
+
 def reviewer_spec() -> str:
-    return os.environ.get("FACTORY_REVIEWER", "codex")
+    return os.environ.get("FACTORY_REVIEWER") or "codex"
 
 
 def review_diff(diff: str, state, commits: str = "", bump_only: bool = False,

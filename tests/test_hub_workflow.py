@@ -78,7 +78,8 @@ def test_each_called_job_runs_the_factory_from_the_workflows_own_commit(job):
     assert names.count(FETCH) == 1
     at = names.index(FETCH)
     fetch = steps(job)[at]
-    assert fetch == steps("codex-login")[[s.get("name") for s in steps("codex-login")].index(FETCH)]
+    common = next(s for s in steps("prepare") if s.get("name") == FETCH)
+    assert {k: v for k, v in fetch.items() if k != "if"} == common
     assert fetch["env"]["REPO"] == "${{ job.workflow_repository }}" and fetch["env"]["SHA"] == "${{ job.workflow_sha }}"
     assert "exit 1" in fetch["run"]  # an empty context must not fall back to anything
     assert all(".factory" not in yaml.safe_dump(s) for s in steps(job)[:at])
@@ -172,6 +173,44 @@ def test_compute_needs_a_successful_prepare_and_publish_a_nonempty_id():
     assert "needs.prepare.result == 'success'" in PLUGIN["jobs"]["compute"]["if"]
     assert "needs.prepare.outputs.prep_artifact != ''" in PLUGIN["jobs"]["compute"]["if"]
     assert "needs.compute.outputs.out_artifact != ''" in PLUGIN["jobs"]["publish"]["if"]
+
+
+def test_codex_login_reports_availability_independently_of_prepare():
+    prepare, login, compute = (JOBS[name] for name in ("prepare", "codex-login", "compute"))
+    gate, probe, *setup = login["steps"]
+    assert gate["name"] == "Refuse a public hub"
+    assert probe["id"] == "codex"
+    assert login["environment"]["name"] == prepare["environment"]["name"] == "factory-github"
+    assert probe["env"]["CODEX_AUTH_JSON"] == "${{ secrets.CODEX_AUTH_JSON }}"
+    assert "available=true" in probe["run"] and "available=false" in probe["run"]
+    assert "::notice::CODEX_AUTH_JSON is not set: the reviewer defaults to Claude" in probe["run"]
+    assert login["outputs"]["codex"] == "${{ steps.codex.outputs.available }}"
+    assert "CODEX_AUTH_JSON" not in yaml.safe_dump(prepare)
+    assert "codex" not in prepare["outputs"] and "needs" not in login
+    assert login["if"] == "${{ !inputs.verify_only }}"
+    restore = next(s for s in setup if s.get("id") == "codex_login")
+    assert restore["env"] == probe["env"]
+    before_restore = setup[:setup.index(restore) + 1]
+    assert all(s["if"] == "steps.codex.outputs.available == 'true'" for s in before_restore)
+    assert all("steps.codex_login." in s["if"] for s in setup[len(before_restore):])
+
+    assert set(compute["needs"]) == {"prepare", "codex-login"}
+    assert "needs.codex-login.result == 'success'" in compute["if"]
+    assert "inputs.verify_only && needs.codex-login.result == 'skipped'" in compute["if"]
+    assert "outputs.codex" not in compute["if"]
+    validate = compute["steps"][1]
+    assert validate["name"] == "Validate Codex availability" and validate["if"] == login["if"]
+    flag = "${{ needs.codex-login.outputs.codex }}"
+    assert validate["env"]["FACTORY_CODEX_AVAILABLE"] == flag
+    assert 'case "$FACTORY_CODEX_AVAILABLE" in' in validate["run"]
+    assert "true|false)" in validate["run"] and "::error::" in validate["run"] and "exit 1" in validate["run"]
+    codex_steps = [s for s in compute["steps"] if s.get("name") in ("Restore Codex login", "Install Codex")]
+    configured = "${{ !inputs.verify_only && needs.codex-login.outputs.codex == 'true' }}"
+    assert len(codex_steps) == 2 and all(s["if"] == configured for s in codex_steps)
+    env = next(s["env"] for s in compute["steps"] if s.get("id") == "factory")
+    assert env["FACTORY_CODEX_AVAILABLE"] == flag
+    for name in ("FACTORY_REVIEWER", "FACTORY_REVIEWER_DEEP", "FACTORY_REVIEWER_FALLBACK"):
+        assert env[name] == f"${{{{ vars.{name} }}}}"
 
 
 def test_verify_only_keeps_the_claude_login_off_the_build_runner():

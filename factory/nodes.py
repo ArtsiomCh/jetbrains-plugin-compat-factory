@@ -13,11 +13,12 @@ from langgraph.types import interrupt
 
 from . import pause as pause_mod  # the `pause` node below would shadow the module
 from . import budget, publish, quota, routes, transcripts
-from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_DIFF_CHARS, MAX_NOTES_BYTES, MESSAGE_TIMEOUT, USAGE_LIMIT,
+from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_DIFF_CHARS, MAX_NOTES_BYTES, MESSAGE_TIMEOUT,
+                     SAME_VENDOR_REVIEW_NOTE, USAGE_LIMIT,
                      PreviousReview, agent_message, agent_spec,
                      asks_for_cleanup, build_fix_prompt, build_wrap_up_prompt, file_list, goal_usages,
                      is_usage_limit, new_commit_msg_file, new_notes_file, parse_spec, read_leftovers, read_message_file,
-                     recover_commit_message, review_diff, review_history, reviewer_spec, split_notes,
+                     recover_commit_message, review_diff, review_history, reviewer_spec, same_vendor_review, split_notes,
                      run_coding_agent,
                      summarize_agent_output, wrap_up_writes)
 from .jetbrains import latest_release, release_version
@@ -728,6 +729,9 @@ def review(state):
         return _review_unavailable(attempt, notes, sources, f"the reviewer failed: {_failure_reason(e)}", limit)
     if spec:
         result["reviewer"] = spec
+        if (result.get("model_reviewed") and os.environ.get("FACTORY_CODEX_AVAILABLE")
+                and same_vendor_review(spec) and not same_vendor_review(wanted)):
+            notes.append(SAME_VENDOR_REVIEW_NOTE)
     full = previous is None
     counts = state.get("concern_counts") or []
     if result["verdict"] == "approve":
@@ -850,6 +854,9 @@ def _pr_body(state, header: str) -> str:
         by = f" ({review['reviewer']})" if review.get("reviewer") else ""
         lines = [header, "", f"**Review{by}:** {review.get('verdict', 'n/a')} - {review.get('summary', '')}"]
         lines += [f"- {c}" for c in review.get("concerns", [])]
+    if (review.get("model_reviewed") and (reviewer := review.get("reviewer"))
+            and os.environ.get("FACTORY_CODEX_AVAILABLE") and same_vendor_review(reviewer)):
+        lines += ["", SAME_VENDOR_REVIEW_NOTE]
     if (kinds := state.get("also_fix")) and "goal_baseline" in state:
         baseline, problems = state["goal_baseline"], state.get("problems", [])
         if not state.get("build_ok") or has_blocking(problems):

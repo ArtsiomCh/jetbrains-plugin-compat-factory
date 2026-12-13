@@ -56,8 +56,11 @@ def test_a_long_body_is_cut_but_keeps_its_block():
 
 
 def test_restore_keys_the_review_as_the_review_node_does():
-    restored = pause.restore(block(review_current=True))
+    paused = block(review_current=True)
+    paused.review["reviewer"] = "claude:opus:xhigh"
+    restored = pause.restore(pause.parse(body_with(paused)))
     assert restored["attempts"] == 1 and restored["review"]["verdict"] == "request_changes"
+    assert restored["review"]["reviewer"] == "claude:opus:xhigh" and restored["review"]["model_reviewed"] is True
     assert restored["concern_counts"] == [3, 3]  # the stall rule holds across the pause
     old = json.loads(pause.render(block())[len("<!-- compat-factory-state "):-len(" -->")])
     del old["concern_counts"]  # a block written before the field

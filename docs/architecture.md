@@ -77,6 +77,12 @@ a record and a bundle, and `start --from-prep` seeds a new thread with that stat
 (`update_state(..., as_node="prepare_worktree")`), so the graph's own route continues it
 ([prep.py](../factory/prep.py)).
 
+**Reviewer setup on CI.** On agent runs, `codex-login` runs independently of `prepare`. It checks the
+`factory-github` secret, restores and copies a configured login, and reports whether Codex is available.
+Once both jobs succeed and there is work, `compute` validates the flag before setup. `start --from-prep`
+uses it to choose reviewer defaults and validates the hub's tier overrides. The completed model review's
+spec survives pause and resume and lets `_pr_body` disclose a same-vendor review.
+
 **Pause and resume.** When a usage limit or the job's clock stops work that is worth keeping, `pause` opens
 (or updates) a draft labelled `compat-factory-paused` whose body ends in a hidden state block
 ([pause.py](../factory/pause.py)). A later run's `detect_target` restores the run state from that block,
@@ -107,7 +113,7 @@ draft the factory can't continue goes to `hand_over`.
 | [jetbrains.py](../factory/jetbrains.py) | Latest build and release version from JetBrains' releases feed | network |
 | [run.py](../run.py) | CLI: `start` (also `--from-prep`), `resume`, `detect`, `prepare`, `publish`; SQLite checkpoints; exit codes; step outputs for CI | |
 | [.github/workflows/compat-factory.yml](../.github/workflows/compat-factory.yml) | The hub (off until `FACTORY_HUB_ENABLED`): reads `plugins.yml`, runs each plugin through the public repository's `compat-plugin.yml` pinned by commit, whose jobs fetch the factory at that file's commit | |
-| [.github/workflows/compat-plugin.yml](../.github/workflows/compat-plugin.yml) | One plugin in the hub: `codex-login`, `prepare` (App token), `compute` (no GitHub access), `publish` (App token) | |
+| [.github/workflows/compat-plugin.yml](../.github/workflows/compat-plugin.yml) | One plugin in the hub: independent `prepare` (App token) and `codex-login` (agent runs), then `compute` (no GitHub access) and `publish` (App token) | |
 | [langgraph.json](../langgraph.json) | The graph for `langgraph dev` and LangSmith Deployment | |
 | [requirements.lock](../requirements.lock) | CI's Python packages: exact versions with hashes ([operations](operations.md#bump-pinned-versions)) | |
 

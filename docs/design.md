@@ -13,7 +13,7 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
   an isolated git worktree; the reviewer is a fresh read-only session of either. Both run on the CLI's own
   login (a subscription), not an API key: `claude -p` with `ANTHROPIC_API_KEY` set bills the API instead.
 - **The generator doesn't grade itself.** The reviewer is a separate session, by default of another vendor
-  (CI: Claude codes, Codex reviews), plus hard guards the coder can't argue with ([Review](#review)).
+  (on CI, Codex when configured), plus hard guards the coder can't argue with ([Review](#review)).
 - **Merging is the gate.** Nothing reaches the default branch without a human merge.
 - **Auditable.** Every node appends to `history`, which is printed as the run goes, kept in the run log, and
   summarised (first lines only) in the PR body.
@@ -201,15 +201,22 @@ History: [commit messages][h-1122-messages], [unfinished attempts][h-1127-scope]
   In a cleanup run it rechecks every leftover reason, since the coder may have changed any. A full review instead: the first one, after an approval, after a guard-only
   rejection, when the reviewed commit left the branch or a merge came in, or when the diffs would exceed
   60,000 characters.
-- **One review per round, its model picked first:** `FACTORY_REVIEWER` (Sol at high effort on CI) unless the
+- **One review per round, its model picked first:** `FACTORY_REVIEWER` unless the
   latest attempt's coder left an open question. That is a `deep-review:` line in its notes naming a specific
   interaction it couldn't settle from the code and that could make the change wrong; size alone doesn't
   qualify. The coder knows what it couldn't settle, so it picks the depth before the one review, as a caller
-  picks a model before asking; a second review confirming the first would duplicate it. With a question, `FACTORY_REVIEWER_DEEP` (Astra at medium effort) reviews when the
+  picks a model before asking; a second review confirming the first would duplicate it. With a question, `FACTORY_REVIEWER_DEEP` reviews when the
   limits allow it (see quota back pressure below). The question goes to whichever model reviews, as the
   coder's unchecked claim, last in the prompt, so a focused re-review may read outside the changed files to
   settle it. An attempt that writes no question, or whose edits are discarded, clears the last one; it isn't
   kept in a paused PR. Full or focused depends on the branch, as above, never on the model.
+- **CI reviewer defaults:** with a Codex login, the main, deep and fallback tiers are `codex:gpt-6.2-sol:high`,
+  `codex:gpt-6.2-astra:medium` and `codex:gpt-6-luna:high`. With only a Claude login, they are
+  `claude:opus:high`, `claude:opus:xhigh` and `claude:sonnet:high`. A non-empty hub repository variable
+  `FACTORY_REVIEWER`, `FACTORY_REVIEWER_DEEP` or `FACTORY_REVIEWER_FALLBACK` overrides its tier.
+  Agent runs reject an invalid reviewer spec or a Codex tier without the login at startup.
+  A Claude reviewer still uses a separate read-only session. The PR body discloses a completed model
+  review that shares the coder's vendor.
 - **Diff cap:** a full review sees the first 60,000 characters of the diff (`MAX_DIFF_CHARS`); a larger PR
   has no full-diff model review before the maintainer's.
 
@@ -249,7 +256,8 @@ History: [normal PRs][h-1120-prs].
 - **Reviewer:** any failure of the call or its verdict is caught in `review` and retried once (not a usage
   limit or a login error). Then the run escalates as a draft, pauses at a usage limit on CI, or stops at the
   gate locally. It never goes to `fix`, since nothing would check the result. The last review that ran stays
-  for the next re-review.
+  for the next re-review. The login available at CI setup determines the default reviewer vendor for the
+  run. A Codex usage limit still pauses the run with Codex as its reviewer.
 - **Coder:** a usage limit ends the attempts; the routes ship what the branch has. A branch holding only the
   factory's bump ends `agent_unavailable` with no PR or tag, since a bump-only draft would stop scheduled runs
   from retrying the build.
@@ -257,8 +265,8 @@ History: [normal PRs][h-1120-prs].
   ([quota.py](../factory/quota.py)). At the limit the call isn't made. A failed reading changes nothing.
   - **Coder:** `FACTORY_AGENT_FALLBACK` at `FACTORY_QUOTA_THRESHOLD` percent (default 75) of either window.
     No pace rule: a weaker coder can take more attempts and spend what the switch saved.
-  - **Reviewer** (`reviewer_tier`), the same thresholds as the maintainer's interactive Codex use, since CI's
-    Codex login draws on the same account. `FACTORY_REVIEWER_FALLBACK` (Luna) at 95% of either window. The
+  - **Reviewer** (`reviewer_tier`), using the main reviewer's subscription windows.
+    `FACTORY_REVIEWER_FALLBACK` at 95% of either window. The
     deep model only while the 5-hour window is under 85%, the weekly one under 90% and no more than
     `FACTORY_QUOTA_PACE_SLACK` points (default 10) ahead of the week's even spend. An unknown weekly window
     or reset time allows no deep review; a missing 5-hour window leaves the weekly one to decide. The main
@@ -483,13 +491,18 @@ a public repository's artifacts and the Codex login policy (below) rule it out. 
   it is on the public repository's default branch: GitHub also resolves a commit pushed to a fork through
   the parent's name. A hub's copy of compat-factory.yml must fit both its pinned compat-plugin.yml and the
   current one, so the workflow's inputs and secrets change additively (the tests check both).
-- **Codex login:** one ChatGPT login for the hub, in the `CODEX_AUTH_JSON` secret of `factory-github`
-  ([codex_login.py](../factory/codex_login.py)). Every refresh spends the old refresh token, so a
-  `codex-login` job before each plugin restores it, refreshes it when the access token has 2 days or less
-  left, saves it back, and copies it to `factory-ai` on every run: a run of several 6-hour plugins never
-  outlives the margin, and compute never starts with an older copy. Before a refresh it proves it can write both
+- **Codex login (optional):** one ChatGPT login for the hub, in the `CODEX_AUTH_JSON` secret of `factory-github`
+  ([codex_login.py](../factory/codex_login.py)). Except on verify-only runs, `codex-login` runs independently
+  of `prepare`, including when there is no work. With the secret set, it restores the login, refreshes it
+  when due, saves it back, and copies it to `factory-ai`. Each refresh spends the old refresh token, so saving
+  each time lets a run of several 6-hour plugins finish without outliving the refresh margin.
+  Before a refresh it proves it can write both
   environments (`CODEX_SAVE_PROBE`); its App token is narrowed to the hub repository's environments. Compute
-  restores the copy and never refreshes mid-run. OpenAI allows this login only in private repositories, so
+  requires that job to succeed and report a valid Codex availability flag. When the flag is true, compute
+  restores the fresh copy even when the reviewer tiers are overridden. Only `codex-login` saves refreshed
+  credentials. With the secret unset or empty, `codex-login` logs a notice and reports false, so compute skips
+  Codex setup.
+  OpenAI allows this login only in private repositories, so
   the hub stays private; whether that covers a public plugin repo run from it is unsettled.
 - **Notification:** the App authors PRs and comments. A comment from it mentions the plugin repo's owner,
   which notifies even without watching the repo; an organisation's name pings nobody.
