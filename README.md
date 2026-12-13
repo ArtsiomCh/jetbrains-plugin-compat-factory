@@ -10,9 +10,10 @@ human merges, or, when nothing needed changing, a tag that records the build as 
 ## See it work
 
 The first public example is [paparazzi-plugin PR 1](https://github.com/ArtsiomCh/paparazzi-plugin/pull/1), "Compatibility
-with 2026.3.1": open on the public fork, not merged and not offered upstream. A local run widened
-`pluginUntilBuild` to `263.*` first; the code fix took three attempts, with the reviewer requesting changes twice,
-and a fourth attempt removed a compiler artifact a human flagged at the gate, which changed how the factory stages
+with 2026.3.1": open on the public fork, not merged. The fix is offered upstream as
+[getyourguide/paparazzi-plugin PR 32](https://github.com/getyourguide/paparazzi-plugin/pull/32), not merged yet. A
+local run widened `pluginUntilBuild` to `263.*` first; the code fix took three attempts, with the reviewer requesting
+changes twice, and a fourth attempt removed a compiler artifact a human flagged at the gate, which changed how the factory stages
 and reviews. The Plugin Verifier shows no compatibility errors on 2024.3 or 2026.3.1. One warning per build, about
 the missing Kotlin plugin mode, and one deprecated call on 2026.3.1 remain, left alone as out of scope;
 [the case study](docs/case-study.md#a-public-one-paparazzi-plugin-pr-1) has the story.

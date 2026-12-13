@@ -133,8 +133,9 @@ the commit message had named the wrong Kotlin default mode. It was merged as is.
 
 The stories above are on private plugin repositories. This one is public:
 [paparazzi-plugin PR 1](https://github.com/ArtsiomCh/paparazzi-plugin/pull/1), "Compatibility with 2026.3.1", on a
-public fork of `getyourguide/paparazzi-plugin`. It is open on the maintainer's own fork, not merged, and not offered
-to the upstream repository.
+public fork of `getyourguide/paparazzi-plugin`. It is open on the maintainer's own fork, not merged. The fix is
+offered upstream as [getyourguide/paparazzi-plugin PR 32](https://github.com/getyourguide/paparazzi-plugin/pull/32),
+not merged yet.
 
 **Setup.** A local run, not a hub run: one run, then one "revise" note from the maintainer at the gate. The target
 was 2026.3.1 (build 263.8311.190). Before the run the maintainer added one commit to the fork,
@@ -203,7 +204,9 @@ Three reports of two kinds remain, and the run left them alone on purpose:
 Both predate the run. It was asked for compatibility with the new build, not for a deprecation cleanup. The Gradle
 build passed; the plugin has no test sources, and the run did not exercise it in a running IDE.
 
-**What's left.** The PR is open on the maintainer's own fork, not merged and not offered upstream. The gate, a
-revise and then an approve, was the maintainer, who is also the factory's author: no independent reviewer has looked
-at it yet. The coder's usage, reported by it, comes to about $1.51 at list price ($1.33 for the run, $0.18 for the
-revise); it uses a subscription login, so nothing was billed per use, and the Codex reviewer's usage isn't included.
+**What's left.** The PR is open on the maintainer's own fork, not merged. The fix is offered upstream as
+[getyourguide/paparazzi-plugin PR 32](https://github.com/getyourguide/paparazzi-plugin/pull/32), with only the final
+change and a version bump, not merged yet. The gate, a revise and then an approve, was the maintainer, who is also the
+factory's author: no independent reviewer has looked at it yet. The coder's usage, reported by it, comes to
+about $1.51 at list price ($1.33 for the run, $0.18 for the revise); it uses a subscription login, so nothing was
+billed per use, and the Codex reviewer's usage isn't included.
