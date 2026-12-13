@@ -7,6 +7,16 @@ build on a channel, it widens `pluginUntilBuild` if needed, builds, runs the tes
 when something breaks, has a coding agent fix it and a second agent review the fix. The result is a PR that a
 human merges, or, when nothing needed changing, a tag that records the build as checked.
 
+## See it work
+
+The first public example is [paparazzi-plugin PR 1](https://github.com/ArtsiomCh/paparazzi-plugin/pull/1), "Compatibility
+with 2026.3.1": open on the public fork, not merged and not offered upstream. A local run widened
+`pluginUntilBuild` to `263.*` first; the code fix took three attempts, with the reviewer requesting changes twice,
+and a fourth attempt removed a compiler artifact a human flagged at the gate, which changed how the factory stages
+and reviews. The Plugin Verifier shows no compatibility errors on 2024.3 or 2026.3.1. One warning per build, about
+the missing Kotlin plugin mode, and one deprecated call on 2026.3.1 remain, left alone as out of scope;
+[the case study](docs/case-study.md#a-public-one-paparazzi-plugin-pr-1) has the story.
+
 ## Who is trusted with what
 
 The design question is not "can an agent fix this" but "what is each party allowed to decide". On CI:
@@ -56,7 +66,7 @@ repositories. In this repository the hub workflow is disabled, and it runs nowhe
 
 Read in this order; each page links to the next level of detail.
 
-- [docs/case-study.md](docs/case-study.md): one real PR, what the first version of the factory got wrong, and the rules that came of it.
+- [docs/case-study.md](docs/case-study.md): one real PR, what the first version of the factory got wrong, the rules that came of it, and a public example on a fork.
 - [docs/architecture.md](docs/architecture.md): the graph, how a run flows through it, what each module does, where the tests are.
 - [docs/design.md](docs/design.md): how the factory behaves and why, by topic: scope, fixes, review, loops, pausing, CI security.
 - [docs/prompts.md](docs/prompts.md): what the agents are told, where each prompt section lives, and how to change one safely.

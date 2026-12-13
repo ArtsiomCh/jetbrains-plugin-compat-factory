@@ -1,10 +1,10 @@
 # Case study: a clean verifier run that was still the wrong fix
 
-One PR on [TerminaLinker](https://plugins.jetbrains.com/search?search=TerminaLinker), a terminal-links plugin,
-in November 2026: what the factory's first version did, why a human had to rework it, the rules that came of
-it, and four replays of the same PR as those rules changed. The plugin repositories are private, so the code
-below is cut down to what the story needs. Dates and decisions are in [history.md](history.md); the current
-rules in [design.md](design.md#fixes-follow-the-platforms-intent).
+The first story is one PR on [TerminaLinker](https://plugins.jetbrains.com/search?search=TerminaLinker),
+a terminal-links plugin, in November 2026: what the factory's first version did, why a human had to rework it,
+the rules that came of it, and four replays of the same PR as those rules changed. That plugin's repository is
+private, so its code is cut down to what the story needs. Dates and decisions are in [history.md](history.md);
+the current rules in [design.md](design.md#fixes-follow-the-platforms-intent).
 
 ## The run
 
@@ -128,3 +128,82 @@ Its first run fixed this in one attempt, then spent two more on cleanup nobody a
 gave the factory its scope rules ([design.md](design.md#scope-runs-stay-on-their-task)). The rerun opened
 PR 2 in 35 minutes with the same fix and nothing else, approved on the second review after one correction:
 the commit message had named the wrong Kotlin default mode. It was merged as is.
+
+## A public one: paparazzi-plugin PR 1
+
+The stories above are on private plugin repositories. This one is public:
+[paparazzi-plugin PR 1](https://github.com/ArtsiomCh/paparazzi-plugin/pull/1), "Compatibility with 2026.3.1", on a
+public fork of `getyourguide/paparazzi-plugin`. It is open on the maintainer's own fork, not merged, and not offered
+to the upstream repository.
+
+**Setup.** A local run, not a hub run: one run, then one "revise" note from the maintainer at the gate. The target
+was 2026.3.1 (build 263.8311.190). Before the run the maintainer added one commit to the fork,
+[7b146d2](https://github.com/ArtsiomCh/paparazzi-plugin/commit/7b146d297b3acbe2b7352062c19608097eed9e65), so that
+`verifyPlugin` checks the oldest supported IDE (2024.3, build 243) and the build the factory passes as its target,
+instead of `recommended()`, a moving set. That setup is the maintainer's, not the factory's. That commit's own message
+shows the maintainer had already run `verifyPlugin` against 2026.3.1 and seen the break, `ProjectStructureUtilKt`
+removed with the K1 sources. The factory's job was the fix, right for each caller.
+
+**What 263 broke.** The plugin's `pluginUntilBuild` was still `243.*`, so it would not install on 2026.3.1. The
+factory's first commit,
+[0bc20d9](https://github.com/ArtsiomCh/paparazzi-plugin/pull/1/commits/0bc20d95c7a6480b9786476721ff18ec49a79852),
+widened it to `263.*`. The verification on the new build then failed: the Kotlin plugin package
+`org.jetbrains.kotlin.idea.util.projectStructure` is gone in 263, removed with the Kotlin plugin's K1 sources. It
+held the `VirtualFile.getModule` helper the plugin used to find the module a file belongs to when locating its
+recorded snapshots.
+
+- **Attempt 1,** [2635946](https://github.com/ArtsiomCh/paparazzi-plugin/pull/1/commits/263594621312a24a0bf540af8f84edc69dfe4fd8):
+  calls `ModuleUtilCore.findModuleForFile(file, project)`, the public platform method the removed helper wrapped,
+  with no wrapper of its own (the method takes its own read action internally).
+- **Review 1: changes requested.** The method is annotated to require a background thread, on 243 and 263 alike
+  (`@RequiresBackgroundThread`, a documented contract), and the plugin's delete actions reach the lookup on the EDT.
+- **Attempt 2,** [0bc33f4](https://github.com/ArtsiomCh/paparazzi-plugin/pull/1/commits/0bc33f419b0885992701eed37a6d1b8f9cf3644b):
+  calls `ProjectFileIndex.getModuleForFile`, which needs only read access and exists on both builds, under
+  `Application.runReadAction(Computable)`.
+- **Review 2: changes requested.** The wrapper is redundant: every caller already holds read access. And 263's
+  `Application` docs tell plugins to avoid the `runReadAction(Computable)` overload.
+- **Attempt 3,** [c0e5212](https://github.com/ArtsiomCh/paparazzi-plugin/pull/1/commits/c0e5212ed7a6a25d2d913fbe9569cf5f5133e7d1):
+  drops the wrapper. Review 3 approved.
+
+```kotlin
+private fun Project.moduleForFile(file: VirtualFile): Module? {
+    if (isDefault) return null
+    return ProjectFileIndex.getInstance(this).getModuleForFile(file)
+}
+```
+
+This is the same lesson as the first story, per call site: each caller already has read access, the service inside
+a non-blocking read action on a background thread, the delete actions in their normal dispatch. The coder traced
+that from the platform sources of both builds and named every caller in the commit body.
+
+**The file nobody asked for.** Attempt 2 also committed `.kotlin/sessions/kotlin-compiler-<n>.salive`, an empty
+marker the Kotlin Gradle plugin writes during a build. The plugin's `.gitignore` predates `.kotlin/`. The factory's
+staging filtered newly added files under `build/`, `.gradle/` and `.intellijPlatform/`, no guard looked at added
+files, and the reviewer was asked about callers. So the verifier stayed clean and the review approved, and the file
+reached the gate, where a human saw it and sent the fix back with a note: "Remove the committed .kotlin/sessions
+file; it's a compiler artifact." Attempt 4,
+[9576d78](https://github.com/ArtsiomCh/paparazzi-plugin/pull/1/commits/9576d78ee9b0e991ba01ab9c8819de7fc0c227eb), removed
+the file and added `/.kotlin` to `.gitignore`. The review approved again, and so did the maintainer.
+
+A human caught that, not the factory. Commit
+[5ca7fd6](https://github.com/ArtsiomCh/jetbrains-plugin-compat-factory/commit/5ca7fd6762d9a15ee96869eefa28ed75372608d0)
+in this repository is the response: staging now filters newly added files under those directories, `.kotlin/`
+included; a guard rejects a branch that adds files under them at review and before a ready PR is published; and the
+reviewer gets the branch's file list and is asked to flag an added file that no fix needs. The
+[2026-12-11 entry](history.md#2026-12-11-build-and-tool-directories-stay-out-of-commits-a-branch-that-adds-files-there-is-rejected)
+has the details.
+
+**Verifier.** After the fix, Plugin Verifier reports no compatibility errors on 243.21565.193 or 263.8311.190.
+Three reports of two kinds remain, and the run left them alone on purpose:
+
+- On each build, a warning that the plugin depends on the Kotlin plugin without declaring a Kotlin compatibility
+  mode (`supportsKotlinPluginMode`).
+- On 263, a deprecated `FileEditorManager.openFile` call in `OpenFileAction`.
+
+Both predate the run. It was asked for compatibility with the new build, not for a deprecation cleanup. The Gradle
+build passed; the plugin has no test sources, and the run did not exercise it in a running IDE.
+
+**What's left.** The PR is open on the maintainer's own fork, not merged and not offered upstream. The gate, a
+revise and then an approve, was the maintainer, who is also the factory's author: no independent reviewer has looked
+at it yet. The coder's usage, reported by it, comes to about $1.51 at list price ($1.33 for the run, $0.18 for the
+revise); it uses a subscription login, so nothing was billed per use, and the Codex reviewer's usage isn't included.

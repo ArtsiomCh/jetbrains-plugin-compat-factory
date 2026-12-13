@@ -498,7 +498,7 @@ a public repository's artifacts and the Codex login policy (below) rule it out. 
 - **The plugin repos' own CI** runs the agent-edited build on every push and PR the factory makes, so its
   workflows must not reach secrets or write rights ([operations](operations.md#add-a-plugin-repo)).
 
-Not done: an API key or Codex access tokens (pay per use, or Business/Enterprise only).
+Not done: an API key or Codex access tokens (pay per use, or Business/Enterprise only). Neither is tested here, and a contribution that adds one would be welcome.
 
 History: [template][h-1120-template], [Windows][h-1120-windows], [detect first][h-1124-detect],
 [Codex login][h-1124-codex], [notify][h-1127-notify], [hub workflow][h-1202-hub],
