@@ -456,6 +456,7 @@ jobs:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ !inputs.verify_only && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           FACTORY_AGENT: claude:opus:high
           FACTORY_CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex }}
+          FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
           FACTORY_REVIEWER: ${{ vars.FACTORY_REVIEWER }}
           FACTORY_REVIEWER_DEEP: ${{ vars.FACTORY_REVIEWER_DEEP }}
           FACTORY_REVIEWER_FALLBACK: ${{ vars.FACTORY_REVIEWER_FALLBACK }}
@@ -474,14 +475,39 @@ jobs:
           mkdir "$RUNNER_TEMP/out"
           # The target, the base, the paused PR and verify-only come from prepare's record.
           python .factory/run.py --db "$RUNNER_TEMP/factory.sqlite" start --from-prep "$PREP_DIR" \
-            --repo "$RUNNER_TEMP/work/plugin" --auto-gate --intent "$RUNNER_TEMP/out/publish-intent.json"
+            --repo "$RUNNER_TEMP/work/plugin" --thread compute --auto-gate --intent "$RUNNER_TEMP/out/publish-intent.json"
 
+      # Bounded inside by quota.PROBE_TIMEOUT and selfeval.TIMEOUT (7 min); the step's timeout adds slack.
+      - name: Evaluate the run
+        if: ${{ !cancelled() && !inputs.verify_only }}
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # As in the factory step: the retrospective discloses a shared vendor.
+          FACTORY_AGENT: claude:opus:high
+          FACTORY_CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex }}
+          FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
+          FACTORY_TRANSCRIPTS: ${{ runner.temp }}/coder-transcripts
+          FACTORY_OUTCOME: ${{ steps.factory.outcome }}
+        run: |
+          if [ ! -f .factory/run.py ] || ! python .factory/run.py --db "$RUNNER_TEMP/factory.sqlite" \
+            retro --thread compute --factory-outcome "${FACTORY_OUTCOME:-skipped}" \
+            --out "$FACTORY_TRANSCRIPTS/retro" --publish-dir "$RUNNER_TEMP/out"; then
+            printf '%s\n' "Self-evaluation could not start." >> "$GITHUB_STEP_SUMMARY" ||
+              printf '%s\n' "Self-evaluation could not start."
+          fi
+
+      # Not the default success(): a timed-out retro step may count as cancelled despite continue-on-error.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: out
-        if: steps.factory.outputs.status == 'publish_pending'
+        if: ${{ !cancelled() && steps.factory.outcome == 'success' && steps.factory.outputs.status == 'publish_pending' }}
         with:
           name: out-${{ inputs.key }}-${{ github.run_attempt }}-${{ steps.clock.outputs.nonce }}
-          path: ${{ runner.temp }}/out
+          path: |
+            ${{ runner.temp }}/out/publish-intent.json
+            ${{ runner.temp }}/out/publish-intent.json.bundle
+            ${{ runner.temp }}/out/retro-stats.json
           if-no-files-found: error
           retention-days: 7
 
@@ -587,4 +613,6 @@ jobs:
           PLUGIN_REPO: ${{ inputs.repo }}
           STATUS: ${{ steps.publish.outputs.status }}
           PR_URL: ${{ steps.publish.outputs.pr_url }}
-        run: python -I -m factory.hub notify
+          # off: no report link.
+          FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
+        run: python -I -m factory.hub notify "$RUNNER_TEMP/untrusted" .factory

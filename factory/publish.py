@@ -53,6 +53,7 @@ class Intent:
     ready: bool = False
     comment: str = ""       # hand_over
     tag: str = ""
+    attempts: int = 0
 
 
 # Paused fields that come from the PR's own block at publish time, not from the run.
@@ -90,7 +91,7 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 _BRANCH = re.compile(r"compat(-cleanup)?/[0-9]+(\.[0-9]+)+")
 
 
-_TYPES = {"draft": bool, "cleanup": bool, "ready": bool, "number": int, "progress": dict}
+_TYPES = {"draft": bool, "cleanup": bool, "ready": bool, "number": int, "progress": dict, "attempts": int}
 
 
 def _invalid(i: Intent) -> str:
@@ -133,6 +134,72 @@ def done_marker(op: str) -> str:
 
 
 DONE = "<!-- compat-factory-done "
+PROVENANCE = "compat-factory-provenance"
+_PROVENANCE_BLOCK = re.compile(r"\n*<!-- " + PROVENANCE + r" (\{[^\n]*?\}) -->")
+_BUILD = re.compile(r"[0-9]+(?:\.[0-9]+)+")
+FACTORY_TREE = Path(__file__).resolve().parents[1]
+
+
+def factory_sha(tree: Path = FACTORY_TREE) -> str:
+    sha = rev(tree, "HEAD") if (tree / ".git").exists() else ""
+    return sha if _SHA.fullmatch(sha) else ""
+
+
+@dataclass(frozen=True)
+class Provenance:
+    base_sha: str
+    head_sha: str
+    factory_sha: str
+    run_id: str
+    attempts: int
+    mode: str
+    target_build: str
+    github_run_id: str = ""  # the publishing workflow run's; "" outside Actions
+    github_run_attempt: str = ""
+
+    def __post_init__(self):
+        def text(pattern: str):
+            return lambda v: isinstance(v, str) and re.fullmatch(pattern, v)
+
+        checks = {"base_sha": text(_SHA.pattern), "head_sha": text(_SHA.pattern), "factory_sha": text(_SHA.pattern),
+                  "run_id": text(r"[0-9a-f]{32}"), "attempts": lambda v: type(v) is int and v >= 0,
+                  "mode": lambda v: v in ("compat", "cleanup"), "target_build": text(_BUILD.pattern),
+                  "github_run_id": text(r"(?:[0-9]{1,20})?"), "github_run_attempt": text(r"(?:[0-9]{1,20})?")}
+        if bad := [name for name, ok in checks.items() if not ok(getattr(self, name))]:
+            raise ValueError(f"invalid factory provenance: {', '.join(bad)}")
+
+    def render(self) -> str:
+        data = {key: value for key, value in asdict(self).items() if value != ""}
+        return f"<!-- {PROVENANCE} {json.dumps(data, separators=(',', ':'))} -->"
+
+
+def parse_provenance(body: str) -> Provenance:
+    blocks = _PROVENANCE_BLOCK.findall(body)
+    if len(blocks) != 1:
+        raise ValueError("expected one factory provenance marker")
+    try:
+        return Provenance(**json.loads(blocks[0]))
+    except TypeError as error:
+        raise ValueError("invalid factory provenance fields") from error
+
+
+def _run_number(name: str) -> str:
+    value = os.environ.get(name, "")
+    return value if re.fullmatch(r"[0-9]{1,20}", value) else ""
+
+
+def _pr_body(i: Intent, block: str | None) -> str:
+    mode = "cleanup" if i.branch.startswith("compat-cleanup/") else "compat"
+    marker = ""
+    try:
+        if i.op:
+            base = rev(i.worktree, f"refs/remotes/origin/{i.base}")
+            marker = Provenance(base, i.sha, factory_sha(), i.op, i.attempts, mode, i.branch.split("/", 1)[1],
+                                _run_number("GITHUB_RUN_ID"), _run_number("GITHUB_RUN_ATTEMPT")).render()
+    except ValueError as error:
+        print(f"Provenance marker omitted: {error}")
+    suffix = "\n\n".join(part for part in (marker, block) if part)
+    return pause_mod.with_block(_PROVENANCE_BLOCK.sub("", i.body), suffix or None)
 
 
 def status(i: Intent) -> str:
@@ -163,6 +230,8 @@ def execute(i: Intent, lease: str | None = None) -> dict:
                     "history": [f"PR {i.url} is no longer the factory's paused draft; left as it is"]}
         url = i.url
     elif i.kind == "pr":
+        pause = pause_mod.BLOCK.search(i.body) if i.label else None
+        i = replace(i, body=_pr_body(i, pause.group(0).strip() if pause else None))
         url = _push_and_pr(i, lease)
         if i.label:
             # At once: unlabelled, the draft would only mark its build handled, and no run would pick it
@@ -271,7 +340,7 @@ def _publish_resumed(i: Intent) -> str:
         # The lease: the PR head this run started from. A merge commit or new commits fast-forward it.
         sh(["git", "push", "--no-follow-tags", f"--force-with-lease={i.branch}:{i.lease}", "origin",
             f"{local}:refs/heads/{i.branch}"], cwd=wt, check=True, timeout=300)
-    body = pause_mod.with_block(i.body, i.block or _progress_block(i, prior, local))
+    body = _pr_body(i, i.block or _progress_block(i, prior, local))
     if i.block is None:
         body += f"\n\n{done}"  # after the cut to GitHub's limit, which would drop it from the end
     update_pr(number, wt, title=i.title, body=body)
@@ -360,7 +429,9 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
         if i.label and (i.label != pause_mod.LABEL or not i.draft):
             raise Refused(f"label {i.label!r} on a {'draft' if i.draft else 'ready'} PR")
         body = pause_mod.with_block(i.body, _canonical(_block_of(i.body), record, sha) if i.label else None)
-        out = Intent(kind="pr", **common, body=body, draft=i.draft, label=i.label,
+        attempts = pause_mod.parse(body).attempts if i.label else i.attempts
+        _keep_attempts(attempts, record)
+        out = Intent(kind="pr", **common, body=body, draft=i.draft, label=i.label, op=_run_id(record), attempts=attempts,
                      label_text=LABEL_TEXT if i.label else "", cleanup=bool(state.get("also_fix")), done="")
         return replace(out, done=f"{status(out)}: {{url}}"), record["branch_sha"]
     if set(i.progress) != _PROGRESS_KEYS:
@@ -374,7 +445,8 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
     _keep_attempts(progress["attempts"], record)
     block = _canonical(i.block, record, sha) if i.block is not None else None
     out = Intent(kind="resumed", **common, body=i.body, number=resume["number"], url=resume["url"],
-                 lease=resume["head"], block=block, progress=progress, ready=i.ready, op=_run_id(record), done="")
+                 lease=resume["head"], block=block, progress=progress, ready=i.ready, op=_run_id(record),
+                 attempts=progress["attempts"], done="")
     return replace(out, done=f"{status(out)}: {{url}}"), None
 
 
@@ -413,7 +485,7 @@ def _target(record: dict) -> dict:
 # commit (nodes._previous_review). A forged rejection at the pushed head would leave nothing to review.
 # The cost: a resumed run reviews its whole branch again.
 _UNREVIEWED = {"review": None, "reviewed_sha": "", "review_current": False}
-_MARKERS = ("compat-factory-state", "compat-factory-done", "compat-factory-ready")
+_MARKERS = ("compat-factory-state", "compat-factory-done", "compat-factory-ready", PROVENANCE)
 
 
 def _run_id(record: dict) -> str:

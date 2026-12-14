@@ -16,6 +16,9 @@ import yaml
 
 from .repo_ops import run, tail
 
+# Here, not in selfeval: notify falls back to it when selfeval can't load.
+REPORT_FORM = "https://github.com/ArtsiomCh/jetbrains-plugin-compat-factory/issues/new?template=run-report.yml"
+
 # GitHub's own rules: owners are alphanumerics and hyphens, names also dots and underscores. Strict, as
 # the names go into artifact names, App token scopes and gh's -R.
 REPO = re.compile(r"(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/(?P<name>[A-Za-z0-9._-]+)")
@@ -66,7 +69,8 @@ def matrix(text: str, only: str = "") -> dict:
     return {"include": entries}
 
 
-def notify(repo: str, status: str, pr_url: str) -> None:
+def notify(repo: str, status: str, pr_url: str, *, retro_root: Path | None = None,
+           factory_tree: Path | None = None) -> None:
     """Pings the plugin repo's owner on the PR: a mention notifies even without watching the repo. A
     personal account is assumed; an organisation's name pings nobody."""
     m = REPO.fullmatch(repo)
@@ -78,6 +82,14 @@ def notify(repo: str, status: str, pr_url: str) -> None:
         raise HubError(f"unexpected status: {status[:40]!r}")
     if not (message := MESSAGES[status]):
         return
+    if retro_root is not None and factory_tree is not None and os.environ.get("FACTORY_SELF_EVAL") != "off":
+        # The link is optional; the notification isn't.
+        try:
+            from .selfeval import comment_url
+            link = comment_url(retro_root, factory_tree)
+        except Exception:  # noqa: BLE001
+            link = REPORT_FORM
+        message += f" [Report a factory run]({link})."
     rc, out, err = run(["gh", "api", f"repos/{repo}/issues/{pr[1]}/comments", "-f",
                         f"body=@{m['owner']} {message}", "--silent"], timeout=120)
     if rc != 0:
@@ -94,8 +106,10 @@ def main(argv: list[str]) -> int:
             if out := os.environ.get("GITHUB_OUTPUT"):
                 with open(out, "a", encoding="utf-8") as f:
                     f.write(f"matrix={line}\n")
-        elif argv == ["notify"]:
-            notify(os.environ.get("PLUGIN_REPO", ""), os.environ.get("STATUS", ""), os.environ.get("PR_URL", ""))
+        elif argv[:1] == ["notify"] and len(argv) in (1, 3):
+            retro = {"retro_root": Path(argv[1]), "factory_tree": Path(argv[2])} if len(argv) == 3 else {}
+            notify(os.environ.get("PLUGIN_REPO", ""), os.environ.get("STATUS", ""), os.environ.get("PR_URL", ""),
+                   **retro)
         else:
             print(__doc__, file=sys.stderr)
             return 2

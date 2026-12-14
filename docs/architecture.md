@@ -90,6 +90,12 @@ spec survives pause and resume and lets `_pr_body` disclose a same-vendor review
 resumed PR goes through `publish._publish_resumed`, ordered so a crash at any step leaves it resumable. A resumed
 draft the factory can't continue goes to `hand_over`.
 
+**Run retrospective.** After the graph stops, `run.py retro` reads the thread's SQLite checkpoint
+and available transcripts. The compute job publishes the private Markdown to its job summary and
+keeps it with the transcripts. Its publish artifact can also carry a small stats file. The notify
+step validates that file against the factory tree before constructing the public issue-form link.
+The publisher renders the PR's provenance from the prepared base, pushed commit and run id.
+
 ## Modules
 
 | File | Responsibility | Side effects |
@@ -108,10 +114,11 @@ draft the factory can't continue goes to `hand_over`.
 | [pause.py](../factory/pause.py) | The paused PR's state block: render, parse, restore, eligibility | none |
 | [platform_sources.py](../factory/platform_sources.py) | Downloads and caches IntelliJ sources per branch, read-only | network, disk cache |
 | [transcripts.py](../factory/transcripts.py) | Copies coder transcripts, edits patches and reviewer events to the artifact, redacted; tool counts | artifact directory |
+| [selfeval.py](../factory/selfeval.py) | Gates and runs the read-only retrospective, reads checkpoint evidence, validates stats and builds report links | evaluator CLI, private reports |
 | [codex_login.py](../factory/codex_login.py) | CI's Codex login: restore, probe, refresh, save (and copies to other environments), upload | GitHub secrets |
 | [hub.py](../factory/hub.py) | The hub workflow's plugin list (`plugins.yml` to a matrix) and its notify comment | gh |
 | [jetbrains.py](../factory/jetbrains.py) | Latest build and release version from JetBrains' releases feed | network |
-| [run.py](../run.py) | CLI: `start` (also `--from-prep`), `resume`, `detect`, `prepare`, `publish`; SQLite checkpoints; exit codes; step outputs for CI | |
+| [run.py](../run.py) | CLI: `start` (also `--from-prep`), `resume`, `detect`, `prepare`, `publish`, `retro`; SQLite checkpoints; exit codes; step outputs for CI | |
 | [.github/workflows/compat-factory.yml](../.github/workflows/compat-factory.yml) | The hub (off until `FACTORY_HUB_ENABLED`): reads `plugins.yml`, runs each plugin through the public repository's `compat-plugin.yml` pinned by commit, whose jobs fetch the factory at that file's commit | |
 | [.github/workflows/compat-plugin.yml](../.github/workflows/compat-plugin.yml) | One plugin in the hub: independent `prepare` (App token) and `codex-login` (agent runs), then `compute` (no GitHub access) and `publish` (App token) | |
 | [langgraph.json](../langgraph.json) | The graph for `langgraph dev` and LangSmith Deployment | |
@@ -145,6 +152,7 @@ faked.
 | test_budget.py, test_quota.py | job time guard, quota readings and fallback |
 | test_platform_sources.py | source roles, download, cache |
 | test_transcripts.py | transcript copy and redaction |
+| test_selfeval.py | retrospective gate, evaluator command and failure handling, report schema and URL, provenance |
 | test_codex_login.py | CI login restore, refresh, save, copies |
 | test_hub.py, test_hub_workflow.py | `plugins.yml` parsing, notify; the hub workflows' trust rules, read from the YAML |
 | test_infra.py | detect, worktree, verify setup errors, coder runs and wrap-up, guards, process/git/gh plumbing |

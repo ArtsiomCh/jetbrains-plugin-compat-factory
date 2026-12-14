@@ -114,7 +114,8 @@ def test_start_writes_the_status_and_pr_to_the_step_output(monkeypatch, tmp_path
     monkeypatch.setattr(run, "build_graph", lambda: type("B", (), {"compile": lambda self, **kw: Graph()})())
     out = tmp_path / "github_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
-    monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", *ARGS, "--auto-gate"])
+    monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", *ARGS,
+                                     "--auto-gate", "--self-eval", "off"])
     assert run.main() == 0
     assert out.read_text() == expected
 

@@ -33,6 +33,9 @@ class FactoryState(TypedDict):
     resume_mode: NotRequired[str]      # due | any: with no new build, continue a paused draft (factory/pause.py)
     intent_file: NotRequired[str]      # prepared run: record the GitHub write for `run.py publish`
     run_id: NotRequired[str]           # random, one per run: its write's id (publish.done_marker)
+    self_eval: NotRequired[str]
+    verify_only: NotRequired[bool]
+    initial_attempts: NotRequired[int]
 
     # ---- working state -----------------------------------------------------
     branch: NotRequired[str]           # compat/<build>, or compat-cleanup/<build> with also_fix

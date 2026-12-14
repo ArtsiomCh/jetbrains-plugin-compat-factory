@@ -26,6 +26,14 @@ the 2026-12-02 cutover.
 
 ## Log
 
+### 2026-12-14: Friction triggers a run retrospective.
+
+Attempts, review concerns and stops can reveal gaps in the factory's rules even when the run never opens
+a PR. The retrospective examines that run's checkpoint and available transcripts after compute, with a
+quota check and a time limit. Its evidence and suggestions stay in the private report. The notification
+links to a public issue form with validated run fields, and the PR body records the commits and run that
+produced its head. See [Self-evaluation](design.md#self-evaluation).
+
 ### 2026-12-13: CI can run with only a Claude login.
 Why: a maintainer setting up a hub may have only a Claude login. A separate Claude review still checks the coder's work, with less independence than a cross-vendor review, so the log and PR body disclose the shared vendor.
 What: On agent runs, `codex-login` runs independently of `prepare` and checks `CODEX_AUTH_JSON` in `factory-github`. If the secret is empty, the job logs a notice and reports false. Compute validates the flag, skips Codex setup when false, and defaults to Claude for all review tiers. Hub variables can override the tiers, with startup validation for invalid specs and Codex tiers without a login. A configured Codex login must still restore and copy successfully, and reaching its usage limit still pauses the run.

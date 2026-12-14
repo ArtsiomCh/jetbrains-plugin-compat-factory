@@ -1,0 +1,44 @@
+name: Factory run report
+description: Report a problem with how the compatibility factory handled a run.
+labels: [run-report]
+body:
+  - type: markdown
+    attributes:
+      value: This report is public. Review the prefilled fields and describe the factory behaviour without identifying a private plugin or sharing run logs.
+  - type: input
+    id: factory_sha
+    attributes:
+      label: Factory commit
+  - type: input
+    id: mode
+    attributes:
+      label: Run mode
+  - type: input
+    id: outcome
+    attributes:
+      label: Run outcome
+  - type: input
+    id: attempts
+    attributes:
+      label: Fix attempts
+  - type: input
+    id: review_rounds
+    attributes:
+      label: Review rounds
+  - type: textarea
+    id: findings
+    attributes:
+      label: Findings
+      description: Each row contains a stage, kind, factory rule pointer and confidence.
+  - type: textarea
+    id: details
+    attributes:
+      label: What happened?
+      description: Describe the factory behaviour you expected and what happened instead.
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Public report checklist
+      options:
+        - label: I checked that this report contains no private repository identifiers, code, logs or credentials.
+          required: true

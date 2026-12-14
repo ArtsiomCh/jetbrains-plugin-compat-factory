@@ -527,6 +527,46 @@ redacted ([operations](operations.md#see-what-the-coder-and-the-reviewer-did-on-
 
 History: [usage][h-1127-usage], [transcripts][h-1128].
 
+## Self-evaluation
+
+A retrospective looks for factory behaviour that caused avoidable friction. It runs after two or more
+fix attempts in this run, an escalation, fallback, stall, budget stop, pause, failure, review concerns,
+or a maintainer revision. Only this run's review rounds count: a resume's restored review and
+concern counts belong to the paused run. A clean run records that it was skipped without calling an
+evaluator. Verify-only and a cancelled factory step skip the retrospective, and a missing checkpoint
+leaves a note without a model call. A paused result is partial, and a CI resume evaluates its own
+history and new attempts.
+
+The evaluator gets bounded excerpts from the checkpoint history and available transcripts, plus
+factory rule excerpts. It treats run evidence as untrusted data and runs with stripped GitHub
+credentials in an empty directory. Claude gets no tools. Codex runs in its read-only sandbox without
+user config, execpolicy rules, shell tools, apps, plugins, hooks or browser and computer use; what
+remains (web search, file reads the sandbox allows) is the residual risk of a prompt-injected run.
+The call is limited to five minutes after an up to two-minute quota check. It stops where a reviewer
+would drop to its fallback (any window at 95%) or at the limit, and needs only enough job time left
+for the evaluation and compute's artifact uploads, so budget-stopped runs are evaluated too. Quota,
+auth, timeout and validation errors leave a note. The retrospective never changes the factory's
+status or what it publishes. It runs in compute, where plugin code has already run, so its findings
+are advisory.
+
+On CI the retrospective is a compute step after the factory step, so on a friction run the publish
+job starts only after it. Publish is never blocked or failed by it: the step continues on error, its
+10-minute timeout bounds the wait, and the out artifact's upload doesn't depend on its result. With
+`FACTORY_SELF_EVAL` set to `off` the notification carries no report link; a link that can't be built
+falls back to the blank form.
+
+The private retrospective can cite run evidence and suggest changes. The public report link carries
+the factory commit, run mode and outcome, counts, and finding classifications with pointers to
+factory rules. The publisher validates those fields again against its own factory checkout. A long
+link drops findings until it fits or opens the blank form. The form asks the reporter to confirm
+that the submission contains no private details.
+
+The publisher writes a hidden provenance marker into every PR body it creates or updates after a
+push. The marker records the base, pushed head, factory commit, run id, cumulative attempt count,
+mode and target build, plus the publishing workflow run's id and attempt on GitHub Actions. Resuming
+the PR replaces the marker when it updates the body for the push. A marker that can't be built is
+left out, and the publish log says why.
+
 [h-1211-build]: history.md#2026-12-11-build-and-tool-directories-stay-out-of-commits-a-branch-that-adds-files-there-is-rejected
 [h-1203-template]: history.md#2026-12-03-the-workflow-template-is-deleted-the-docs-describe-only-the-hub
 [h-1202-tiers]: history.md#2026-12-02-the-coder-picks-the-reviews-depth-sol-by-default-astra-for-an-open-question-luna-near-a-limit

@@ -669,15 +669,16 @@ def reviewer_command(model: str, schema: Path, out: Path, effort: str = "") -> l
     return cmd + _codex_model_flags(model, effort) + ["-"]
 
 
-def claude_reviewer_command(model: str, effort: str, read_dirs=()) -> list[str]:
+def claude_reviewer_command(model: str, effort: str, read_dirs=(), *, schema: dict = REVIEW_SCHEMA,
+                            tools: str = "Read,Glob,Grep", max_turns: int = 50) -> list[str]:
     # --tools, not --allowedTools: the reviewer must not even have Edit/Write/Bash available.
     # --safe-mode skips CLAUDE.md, hooks and MCP servers from the worktree, which the coder could
     # have written; it keeps the login (unlike --bare, which ignores CLAUDE_CODE_OAUTH_TOKEN).
     # Its file tools still reach --add-dir directories (2.1.330 help).
     # --json-schema puts the parsed result in the output's "structured_output". Checked on 2.1.329.
     return ["claude", "-p", "--safe-mode", "--output-format", "json",
-            "--json-schema", json.dumps(REVIEW_SCHEMA), "--tools", "Read,Glob,Grep",
-            *_add_dirs(read_dirs), "--max-turns", "50", *_claude_model_flags(model, effort)]
+            "--json-schema", json.dumps(schema), "--tools", tools,
+            *_add_dirs(read_dirs), "--max-turns", str(max_turns), *_claude_model_flags(model, effort)]
 
 
 def _report_branch(source: str) -> int:

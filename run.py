@@ -12,6 +12,7 @@
   python run.py prepare --repo . --paused due --out prep/   # detect, fetch, worktree: the part that needs GitHub ...
   python run.py start --from-prep prep/ --repo work/plugin --auto-gate --intent w.json   # ... the rest, offline ...
   python run.py publish --intent w.json --prep prep/ --bundle w.json.bundle --repo pub/plugin   # ... its write, checked
+  python run.py retro --thread <id>   # evaluate a recorded run without continuing the graph
 
 Exit codes: 0 done (including a PR, a draft escalation, a pause, a hand-over or a recorded write), 1 goal_not_met (--also-fix removed
 nothing), agent_unavailable or out_of_time (the coder's usage limit or the CI job's time ran out
@@ -35,15 +36,17 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
-from factory import prep, publish, transcripts
+from factory import prep, publish, selfeval, transcripts
 from factory.agents import SAME_VENDOR_REVIEW_NOTE, ci_reviewer_specs, parse_spec, reviewer_spec, same_vendor_review
 from factory.graph import build_graph, transient
 from factory.nodes import detect_target, worktree_path
-from factory.repo_ops import CLEANUP_KINDS, SetupError, check_origin, default_branch, has_blocking, parse_also_fix, sh
+from factory.repo_ops import (CLEANUP_KINDS, TRANSCRIPTS_ENV, SetupError, check_origin, default_branch, has_blocking,
+                              parse_also_fix, sh)
 from factory.routes import DEFAULT_MAX_FIX_ATTEMPTS
 
 FAILED_STATUSES = {"goal_not_met", "verify_problems", "agent_unavailable", "out_of_time"}
 GATE_ACTIONS = ["approve", "revise", "reject", "retry_review"]
+FACTORY_TREE = Path(__file__).resolve().parent
 
 
 def also_fix_arg(spec: str) -> list[str]:
@@ -114,6 +117,32 @@ def drive(graph, inp, config, interactive: bool) -> str | None:
         action = input(f"{' / '.join(GATE_ACTIONS)} > ").strip() or "reject"
         note = input("note for the agent > ").strip() if action == "revise" else ""
         inp = Command(resume={"action": action, "note": note})
+
+
+def drive_local(graph, inp, config, interactive: bool, db: str, value: str) -> str | None:
+    thread = config["configurable"]["thread_id"]
+    out = selfeval.local_dir(db, thread)
+    previous = os.environ.get(TRANSCRIPTS_ENV)
+    evidence = Path(previous) if previous else out / "transcripts"
+    outcome = ""
+    try:
+        if value != "off" and previous is None:
+            os.environ[TRANSCRIPTS_ENV] = str(evidence.resolve())
+        status = drive(graph, inp, config, interactive)
+        outcome = status or ""
+        return status
+    except (KeyboardInterrupt, EOFError):
+        outcome = "aborted"
+        raise
+    except Exception as e:
+        outcome = "setup_error" if isinstance(e, SetupError) else "failed"
+        raise
+    finally:
+        if previous is None:
+            os.environ.pop(TRANSCRIPTS_ENV, None)
+        if outcome and outcome != publish.REFUSED and value != "off":
+            selfeval.deliver(lambda: graph.get_state(config).values, out, tree=FACTORY_TREE, outcome=outcome,
+                             setting_override=value, evidence=evidence)
 
 
 def retried(name: str, call, attempts: int = 3, wait: float = 5.0):
@@ -277,6 +306,7 @@ def main() -> int:
                    help="stop after verify and print the problems: no agent, no review, no push or PR")
     s.add_argument("--no-wait", action="store_true")
     s.add_argument("--thread")
+    s.add_argument("--self-eval", help=f"override {selfeval.SETTING}: auto, off or vendor:model:effort")
     s.add_argument("--intent", metavar="FILE",
                    help="with --from-prep: record the run's GitHub write (PR, pause, hand-over, tag) here for "
                         "`publish` instead of doing it; the run ends with status publish_pending")
@@ -302,9 +332,26 @@ def main() -> int:
     r.add_argument("--action", required=True, choices=GATE_ACTIONS)
     r.add_argument("--note", default="")
 
+    retro = sub.add_parser("retro")
+    retro.add_argument("--thread", required=True)
+    retro.add_argument("--self-eval")
+    retro.add_argument("--out", type=Path)
+    retro.add_argument("--publish-dir", type=Path)
+    retro.add_argument("--factory-outcome", choices=["success", "failure", "cancelled", "skipped"], default="success")
+
     add_target_args(sub.add_parser("detect"))
 
     args = ap.parse_args()
+    if args.cmd == "retro":
+        if args.factory_outcome == "cancelled":
+            print("Self-evaluation skipped: the factory step was cancelled.")
+            return 0
+        local = selfeval.local_dir(args.db, args.thread)
+        out = args.out or local
+        evidence = Path(path) if (path := os.environ.get(TRANSCRIPTS_ENV)) else local / "transcripts"
+        return selfeval.deliver(lambda: selfeval.checkpoint(args.db, args.thread), out, tree=FACTORY_TREE,
+                                outcome="failed" if args.factory_outcome == "failure" else "",
+                                setting_override=args.self_eval, publish_dir=args.publish_dir, evidence=evidence)
     if args.cmd in ("start", "prepare") and args.paused:
         # A paused PR is continued without a gate: merging it is the maintainer's.
         if args.verify_only:
@@ -342,6 +389,16 @@ def main() -> int:
             ap.error(f"{var} requires Codex on CI. Set CODEX_AUTH_JSON or change {var}.")
     if codex is not None and same_vendor_review(reviewer_spec()):
         print(SAME_VENDOR_REVIEW_NOTE, flush=True)
+    verify_only = args.cmd == "start" and (args.verify_only or bool(record and record["verify_only"]))
+    if args.cmd == "start":
+        value = args.self_eval if args.self_eval is not None else os.environ.get(selfeval.SETTING) or "auto"
+        try:
+            if not verify_only:
+                selfeval.setting(value)
+                if value.startswith("codex:"):
+                    selfeval.resolve(value)
+        except ValueError as e:
+            ap.error(f"{selfeval.SETTING}: {e}")
     if args.cmd in ("start", "detect", "prepare") and not record:
         check_origin(args.repo)
     if args.cmd == "detect":
@@ -357,12 +414,12 @@ def main() -> int:
         publish_recorded(args.intent, Path(args.prep), Path(args.bundle), Path(args.repo))
         return 0
     with SqliteSaver.from_conn_string(args.db) as saver:
-        verify_only = args.cmd == "start" and (args.verify_only or bool(record and record["verify_only"]))
         graph = build_graph().compile(checkpointer=saver,
                                       interrupt_after=["verify"] if verify_only else None)
 
         if args.cmd == "start":
-            options = {"max_fix_attempts": args.max_fix_attempts, "auto_gate": args.auto_gate}
+            options = {"max_fix_attempts": args.max_fix_attempts, "auto_gate": args.auto_gate,
+                       "self_eval": value, "verify_only": verify_only}
             if args.platform_version:
                 options["platform_version"] = args.platform_version
             if args.verify_cmd:
@@ -381,17 +438,26 @@ def main() -> int:
                 inp = None
             else:
                 inp = {**target_input(args), **options, "history": []}
-            status = drive(graph, inp, config, interactive=not (args.no_wait or args.auto_gate))
+            interactive = not (args.no_wait or args.auto_gate)
+            if record or verify_only:
+                status = drive(graph, inp, config, interactive)
+            else:
+                status = drive_local(graph, inp, config, interactive, args.db, value)
             if record and status == publish.PENDING:
                 bundle_result(Path(args.intent), Path(args.repo).resolve())
         else:
             config = {"configurable": {"thread_id": args.thread}}
             if not thread_exists(saver, config):
                 raise SetupError(f"No run with thread {args.thread} in {args.db}")
-            if repo := graph.get_state(config).values.get("repo_path"):
+            state = graph.get_state(config).values
+            if repo := state.get("repo_path"):
                 check_origin(repo)
-            status = drive(graph, Command(resume={"action": args.action, "note": args.note}), config,
-                           interactive=True)
+            inp = Command(resume={"action": args.action, "note": args.note})
+            value = state.get("self_eval", os.environ.get(selfeval.SETTING) or "auto")
+            if state.get("verify_only") or state.get("intent_file"):
+                status = drive(graph, inp, config, interactive=True)
+            else:
+                status = drive_local(graph, inp, config, True, args.db, value)
     if status == publish.REFUSED:  # as an uncaught publish.Refused, so scripts see the refusal
         return 2
     return 1 if status in FAILED_STATUSES else 0

@@ -77,6 +77,28 @@ Only a closed, unmerged PR with the label stops counting: an open one still bloc
 
 The run log gives each attempt's usage and tool counts, and each Codex review's usage and command count. The full sessions (what the coder read, ran and wrote, with known secrets redacted) are the hub run's `coder-transcripts-<owner>__<repo>-<attempt>-<random>` artifacts, one per plugin and run attempt, kept 7 days: `gh run download <run id> -R <owner>/<hub> -p "coder-transcripts-*"`. There is one folder per attempt, holding `<session>.jsonl`, any subagents' transcripts (`<session>/subagents/`) and tool outputs too large for the transcript (`<session>/tool-results/`). A wrap-up after the turn limit continues the same file. An attempt whose edits were discarded (stopped, or no commit message) also leaves `edits.patch`; `git apply` it in a checkout of the branch to pick the work up, after fixing any `[REDACTED]` line. Each Codex review leaves `review-<attempt>/codex-events.jsonl` there (`review-<attempt>-2` for a retry): its `--json` events, whose `command_execution` items show every command it ran and its output.
 
+## Inspect a run retrospective
+
+Set the hub repository variable `FACTORY_SELF_EVAL` or pass `--self-eval` to a local `start`.
+The default, `auto`, uses `codex:gpt-6.2-sol:high` with a Codex login and
+`claude:opus:high` otherwise. The latter is disclosed when it shares the coder's vendor.
+Use `off` to disable the evaluation or specify a model as `vendor:model:effort`.
+An explicit Codex evaluator requires a Codex login. Verify-only skips evaluation.
+
+Friction triggers a quota check and at most one evaluator call, limited to five minutes. The Claude
+quota check can itself use one Haiku turn. The call is skipped once any window of the evaluator's
+subscription reaches 95%, and on CI if too little job time is left for it and compute's uploads. On a
+friction run the publish job waits for the retrospective, at most the step's 10 minutes; it never
+blocks or fails publishing. The private compute summary shows the result, and `retro.md` and
+`retro.json` (with the retrospective's `elapsed_seconds`) are kept with the transcripts. The PR notification links to a public issue form with validated
+fields about the factory run. Review those fields before adding your own description and submitting.
+The public factory repository needs a `run-report` label for GitHub to apply it from the form.
+
+Locally, the terminal run prints the retrospective and report link. A run at the human gate waits
+for the decision. To regenerate a report for a checkpoint, use
+`python run.py --db factory.sqlite retro --thread <id>`. The reports and available local transcripts
+live beside the database under `factory.sqlite.retro/`. Treat them as private.
+
 ## Paused PRs
 
 A draft labelled `compat-factory-paused` holds work an AI's usage limit stopped (its first line says which AI and until when, UTC), or work the CI job's 6 hours didn't leave time for.

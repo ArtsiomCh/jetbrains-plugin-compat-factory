@@ -106,7 +106,7 @@ def _resume_update(pr: dict, base: str, now: float, any_time: bool) -> dict | No
     if not pause_mod.eligible(p, now, any_time):
         return None
     return {"status": "running", "resume": resume, "resume_heads": [h for h in (p.head, p.pending_head) if h],
-            **target, **pause_mod.restore(p),
+            **target, **pause_mod.restore(p), "initial_attempts": p.attempts,
             "history": [f"Resuming paused PR {pr['url']} ("
                         + ("the job ran out of time" if p.role == "time" else
                            f"{p.role} {p.cli} was at its usage limit until {quota.utc(p.resets_at)}")
@@ -772,6 +772,8 @@ def _pick_reviewer(state, notes: list[str]) -> tuple[str, quota.Quota]:
             why = f"the coder's open question, but {why}"
     notes.append(f"{parse_spec(main)[0].capitalize()} quota before the review: {reading.text}; "
                  f"reviewer {spec} ({why})")
+    if tier == "fallback" and spec != main:
+        notes.append(f"Reviewer fallback: {spec}")
     return spec, reading
 
 
@@ -930,7 +932,7 @@ def _new_pr(state, title: str, body: str, draft: bool, done: str, label: str = "
     wt = state["worktree"]
     return publish.Intent(kind="pr", worktree=wt, done=done, sha=head_sha(wt), branch=state["branch"],
                           base=_base(state), title=title, body=body, draft=draft, label=label, label_text=label_text,
-                          cleanup=bool(state.get("also_fix")))
+                          cleanup=bool(state.get("also_fix")), op=_op(state), attempts=state.get("attempts", 0))
 
 
 def _resumed(state, title: str, body: str, block: str | None, ready: bool, done: str) -> publish.Intent:
@@ -938,7 +940,7 @@ def _resumed(state, title: str, body: str, block: str | None, ready: bool, done:
     return publish.Intent(kind="resumed", worktree=wt, done=done, sha=head_sha(wt), branch=state["branch"],
                           base=_base(state), title=title, body=body, number=resume["number"], url=resume["url"],
                           lease=resume["head"], block=block, progress=publish.progress(state), ready=ready,
-                          op=_op(state))
+                          op=_op(state), attempts=state.get("attempts", 0))
 
 
 def _op(state) -> str:

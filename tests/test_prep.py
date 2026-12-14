@@ -485,6 +485,8 @@ def test_a_checked_resumed_write_takes_the_pr_and_lease_from_the_record(plugin, 
     assert git(remote, "rev-parse", "compat/263.1") == sha
     run_id = record["state"]["run_id"]  # the done marker's: prepare's run id
     assert bodies[-1].endswith(publish.done_marker(run_id))
+    assert publish.parse_provenance(bodies[-1]) == publish.Provenance(
+        record["base_sha"], sha, publish.factory_sha(), run_id, 2, "compat", "263.1")
 
 
 @pytest.mark.parametrize("kind", ["pr", "resumed"])

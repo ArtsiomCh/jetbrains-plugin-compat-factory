@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from factory import quota, selfeval
+
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
 
@@ -216,6 +218,27 @@ def test_codex_login_reports_availability_independently_of_prepare():
 def test_verify_only_keeps_the_claude_login_off_the_build_runner():
     factory = next(s for s in steps("compute") if s.get("id") == "factory")
     assert factory["env"]["CLAUDE_CODE_OAUTH_TOKEN"].startswith("${{ !inputs.verify_only && ")
+
+
+def test_retro_runs_after_compute_and_keeps_its_private_output_out_of_publish():
+    compute = steps("compute")
+    factory = next(i for i, step in enumerate(compute) if step.get("id") == "factory")
+    retro = compute[factory + 1]
+    assert retro["name"] == "Evaluate the run"
+    assert retro["if"] == "${{ !cancelled() && !inputs.verify_only }}" and retro["continue-on-error"] is True
+    assert retro["timeout-minutes"] * 60 > quota.PROBE_TIMEOUT + selfeval.TIMEOUT + 60
+    assert retro["env"]["FACTORY_AGENT"] == compute[factory]["env"]["FACTORY_AGENT"]
+    assert retro["env"]["FACTORY_SELF_EVAL"] == "${{ vars.FACTORY_SELF_EVAL }}"
+    assert retro["env"]["FACTORY_CODEX_AVAILABLE"] == "${{ needs.codex-login.outputs.codex }}"
+    assert "GH_TOKEN" not in retro["env"] and "GITHUB_TOKEN" not in retro["env"]
+    assert 'retro --thread compute' in retro["run"]
+    upload = next(step for step in compute if step.get("id") == "out")
+    out = upload["with"]["path"]
+    assert "retro-stats.json" in out and "retro.md" not in out and "retro.json" not in out
+    # Independent of the retro step's result, which a step timeout can turn into a cancellation.
+    assert upload["if"].startswith("${{ !cancelled() && steps.factory.outcome == 'success'") and "retro" not in upload["if"]
+    notify = next(step for step in steps("publish") if step.get("name") == "Notify the maintainer")
+    assert notify["env"]["FACTORY_SELF_EVAL"] == "${{ vars.FACTORY_SELF_EVAL }}"
 
 
 def test_plugins_run_one_at_a_time_and_only_when_enabled():
