@@ -95,8 +95,10 @@ draft the factory can't continue goes to `hand_over`.
 
 **Run retrospective.** After the graph stops, `run.py retro` reads the thread's SQLite checkpoint
 and available transcripts. The compute job publishes the private Markdown to its job summary and
-keeps it with the transcripts. Its publish artifact can also carry a small stats file. The notify
-step validates that file against the factory tree before constructing the public issue-form link.
+keeps it with the transcripts. Its publish artifact can also carry a small stats file: the run's facts,
+the findings and their public explanations. The notify step validates that file against the factory tree,
+and checks the explanations against the names in the commits it pushed, before constructing the public
+issue-form link.
 The publisher renders the PR's provenance from the prepared base, pushed commit and run id.
 
 ## Modules
@@ -117,7 +119,7 @@ The publisher renders the PR's provenance from the prepared base, pushed commit 
 | [pause.py](../factory/pause.py) | The paused PR's state block: render, parse, restore, eligibility | none |
 | [platform_sources.py](../factory/platform_sources.py) | Downloads and caches IntelliJ sources per branch, read-only | network, disk cache |
 | [transcripts.py](../factory/transcripts.py) | Copies coder transcripts, edits patches and reviewer events to the artifact, redacted; tool counts | artifact directory |
-| [selfeval.py](../factory/selfeval.py) | Gates and runs the read-only retrospective, reads checkpoint evidence, validates stats and builds report links | evaluator CLI, private reports |
+| [selfeval.py](../factory/selfeval.py) | Gates and runs the read-only retrospective, reads checkpoint evidence, checks what may become public and builds report links | evaluator CLI, private reports |
 | [codex_login.py](../factory/codex_login.py) | CI's Codex login: restore, probe, refresh, save (and copies to other environments), upload | GitHub secrets |
 | [hub.py](../factory/hub.py) | The hub workflow's plugin list (`plugins.yml` to a matrix) and its notify comment | gh |
 | [jetbrains.py](../factory/jetbrains.py) | Latest build and release version from JetBrains' releases feed | network |
@@ -155,7 +157,7 @@ faked.
 | test_budget.py, test_quota.py | job time guard, quota readings and fallback |
 | test_platform_sources.py | source roles, download, cache |
 | test_transcripts.py | transcript copy and redaction |
-| test_selfeval.py | retrospective gate, evaluator command and failure handling, report schema and URL, provenance |
+| test_selfeval.py | retrospective gate, evaluator command and failure handling, timeline, the check on public texts, report schema and URL, provenance |
 | test_codex_login.py | CI login restore, refresh, save, copies |
 | test_hub.py, test_hub_workflow.py | `plugins.yml` parsing, notify; the hub workflows' trust rules, read from the YAML |
 | test_infra.py | detect, worktree, verify setup errors, coder runs and wrap-up, guards, process/git/gh plumbing |

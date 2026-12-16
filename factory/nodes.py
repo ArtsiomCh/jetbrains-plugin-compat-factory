@@ -24,9 +24,9 @@ from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_DIFF_CHARS, MAX_NOTES_BY
 from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
 from .publish import LABEL_TEXT, checked_tag
-from .repo_ops import (GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError,
+from .repo_ops import (BLOCKING_KINDS, GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError,
                        added_paths, build_scripts_changed, branch_prs, bump_gradle_properties, branch_of, build_tuple,
-                       check_origin, commit_all, commits_ahead, discard_changes, get_prop, goal_texts, guard_checks,
+                       changed_lines, check_origin, commit_all, commits_ahead, discard_changes, get_prop, goal_texts, guard_checks,
                        handles_build, has_blocking, head_sha, ignored, labelled_prs, open_prs, reason_for,
                        parse_verifier_reports, remote_ref_exists, sh, sh_stdout,
                        stage_all, tail, target_verified, untrusted_env, verified_builds, verified_ides)
@@ -352,7 +352,9 @@ def verify(state):
         update.update(goal_progress(state, len(goal_texts(problems, goal_kinds)), update["verified_sha"]))
         history.append(f"Goal usages ({', '.join(sorted(goal_kinds))}): {update['goal_count']}, "
                        f"{update['goal_baseline']} at the start")
-    return {**update, "history": history}
+    blocking = sum(p["kind"] in BLOCKING_KINDS for p in problems)
+    return {**update, "history": history,
+            "timeline": [{"event": "verify", "attempt": state.get("attempts", 0), "blocking": blocking}]}
 
 
 def goal_progress(state, count: int, head: str = "") -> dict:
@@ -461,11 +463,22 @@ def coder_spec(state) -> str:
     return agent_spec()
 
 
+_STOPPED = {USAGE_LIMIT: "usage_limit", "timeout": "timeout", "turn limit": "turn_limit"}
+
+
+def _attempt_event(state, attempt: int, spec: str | None, reading: quota.Quota, start: str, result: str,
+                   stopped: str = "") -> dict:
+    wt = state["worktree"]
+    return {"event": "attempt", "attempt": attempt, "coder": spec or "custom", "result": result, "stopped": stopped,
+            "lines": changed_lines(wt, f"{start}..HEAD"), "quota": quota.percentages(reading),
+            "branch_lines": changed_lines(wt, f"origin/{_base(state)}...HEAD")}
+
+
 def fix(state):
     attempt = state.get("attempts", 0) + 1
     msg_file = new_commit_msg_file()
     wt = state["worktree"]
-    history, spec = [], None
+    history, spec, reading = [], None, quota.Quota()
     after = MESSAGE_TIMEOUT + budget.VERIFY + budget.REVIEW + budget.PUBLISH  # what an attempt leaves room for
     if not budget.enough(budget.MIN_ATTEMPT + after):  # before the probe and the download spend more
         return _out_of_time(state, f"before agent attempt {attempt}")
@@ -533,6 +546,7 @@ def fix(state):
         out = _out_of_time(state, f"during agent attempt {attempt} ({timeout // 60} min)")
         return {**out, "history": [*history, f"Agent attempt {attempt}: cut at the job's deadline, edits "
                                               f"discarded{saved}", *out["history"]],
+                "timeline": [_attempt_event(state, attempt, spec, reading, start, "unfinished", "job_time")],
                 **_notes_update(attempt, notes, discarded=True), "deep_review_question": "",
                 **{k: v for k, v in sources.items() if k != "history"}}
     # Before staging, and only when the prompt asked for the file: a plugin could track one.
@@ -542,15 +556,16 @@ def fix(state):
     trailer = f"Factory-Attempt: {attempt}"
     wrapped = " after a turn-limit wrap-up" if agent.wrapped_up else ""
     limited = agent.stopped == USAGE_LIMIT
-    discarded = True
+    discarded, result, stopped = True, "unfinished", ""
     if agent.stopped:
+        stopped = _STOPPED.get(agent.stopped, "error")
         # 2026-11-27: a capped attempt's half-done edits were committed.
         saved = _save_edits(wt, attempt)
         discard_changes(wt)
         why = f"turn limit, then the wrap-up: {agent.stopped}" if agent.wrapped_up else agent.stopped
         outcome, reasons = f"unfinished ({why}), edits discarded{saved}", {}
     elif not stage_all(wt):
-        outcome, discarded = f"no changes{wrapped}", False
+        outcome, discarded, result = f"no changes{wrapped}", False, "no_changes"
     else:
         message, recovered = agent_message(text, trailer), ""
         if message is None and agent.session:
@@ -559,7 +574,7 @@ def fix(state):
             message = agent_message(asked, trailer)
             recovered = " (message asked for again)" if message else ""
         if message is None:
-            saved = _save_edits(wt, attempt)
+            saved, stopped = _save_edits(wt, attempt), "no_message"
             discard_changes(wt)
             outcome, reasons = f"no commit message saying what and why{wrapped}, edits discarded{saved}", {}
         else:
@@ -567,6 +582,11 @@ def fix(state):
             message = transcripts.redact(message)
             commit_all(wt, message)
             outcome, discarded = f"committed{wrapped}{recovered}: {message.splitlines()[0]}", False
+            result = "committed"
+    event = _attempt_event(state, attempt, spec, reading, start, result, stopped)
+    update["timeline"] = [event]
+    if result == "committed" and event["lines"]:
+        outcome += " (+{}/-{})".format(*event["lines"])
     # After the wrap-up and the message recovery, which add to the same session.
     tools = transcripts.keep(agent.session, attempt)
     # Usage below the first line: the PR body's factory log takes only first lines.
@@ -698,7 +718,7 @@ def review(state):
     previous = _previous_review(state, base)
     # A full review gets the file list too: the diff may be cut, and a stray file is easy to miss in it.
     files = previous.files if previous else _branch_files(state["worktree"], base)
-    notes, spec = [], None
+    notes, spec, reading = [], None, quota.Quota()
     # Not when the guards reject the diff: no model is called, and the coder gets their concerns.
     model_call = llm and not guard_checks(diff, added)
     wanted = reviewer_spec()
@@ -761,7 +781,10 @@ def review(state):
               # What the re-reviews since the last full review have asked for, so a later one checks
               # the fixes weren't undone.
               "earlier_concerns": [*previous.earlier, *previous.concerns] if previous and not full else [],
-              "history": [*notes, review_history(result, attempt)]}
+              "history": [*notes, review_history(result, attempt)],
+              "timeline": [{"event": "review", "attempt": attempt, "verdict": result["verdict"],
+                            "reviewer": spec if spec and result.get("model_reviewed") else "guards",
+                            "concerns": result.get("concerns") or [], "quota": quota.percentages(reading)}]}
     update.update({k: v for k, v in sources.items() if k != "history"})
     return update
 

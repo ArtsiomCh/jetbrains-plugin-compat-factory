@@ -239,6 +239,10 @@ def test_retro_runs_after_compute_and_keeps_its_private_output_out_of_publish():
     assert upload["if"].startswith("${{ !cancelled() && steps.factory.outcome == 'success'") and "retro" not in upload["if"]
     notify = next(step for step in steps("publish") if step.get("name") == "Notify the maintainer")
     assert notify["env"]["FACTORY_SELF_EVAL"] == "${{ vars.FACTORY_SELF_EVAL }}"
+    # The report's texts are checked against the repository publish rebuilt, not compute's.
+    assert notify["run"].endswith('notify "$RUNNER_TEMP/untrusted" .factory "$RUNNER_TEMP/publish/plugin"')
+    publish = next(step for step in steps("publish") if step.get("id") == "publish")
+    assert '--repo "$RUNNER_TEMP/publish/plugin"' in publish["run"]
 
 
 def test_the_coder_starts_at_medium_and_raises_its_effort_only_after_a_failed_verify_or_a_revise():

@@ -367,6 +367,8 @@ class Refused(Exception):
 
 MAX_TITLE, MAX_TEXT = 256, 65_536  # GitHub's limits
 MAX_BUNDLE = 1 << 30
+# In the rebuilt repository: the prepared base and the pushed commit, for the report's names (selfeval.py).
+BASE_REF, RESULT_REF = "refs/factory/base", "refs/factory/result"
 _PROGRESS_KEYS = {f.name for f in fields(pause_mod.Paused)} - {*_PRIOR, "head", "pending_head"}
 
 
@@ -413,6 +415,7 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
     if bundle is None:
         raise Refused(f"a {i.kind} write needs the run's bundle")
     sha = _import(repo, bundle, branch)
+    sh(["git", "update-ref", BASE_REF, base_sha], cwd=repo)  # unchecked: without it the report drops its texts
     if i.sha != sha:
         raise Refused(f"the bundle's {branch} is {sha[:7]}, not the recorded {i.sha[:7]}")
     since = record["head"] if resume else base_sha  # a resumed run's head contains the PR's and the base merge
@@ -467,9 +470,9 @@ def _import(repo: Path, bundle: Path, branch: str) -> str:
     rc, out = sh(["git", "bundle", "verify", "-q", str(bundle.resolve())], cwd=repo)
     if rc != 0:
         raise Refused(f"{bundle} isn't a usable bundle:\n{tail(out, 5)}")
-    rc, out = sh(["git", "fetch", "-q", "--no-tags", str(bundle.resolve()), f"+refs/heads/{branch}:refs/factory/result"],
+    rc, out = sh(["git", "fetch", "-q", "--no-tags", str(bundle.resolve()), f"+refs/heads/{branch}:{RESULT_REF}"],
                  cwd=repo, timeout=1800)
-    if rc != 0 or not (sha := rev(repo, "refs/factory/result")):
+    if rc != 0 or not (sha := rev(repo, RESULT_REF)):
         raise Refused(f"{bundle} has no commit for {branch}:\n{tail(out, 5)}")
     return sha
 

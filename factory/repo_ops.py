@@ -413,6 +413,15 @@ def head_sha(worktree: str | Path) -> str:
     return sh_stdout(["git", "rev-parse", "HEAD"], cwd=worktree).strip()
 
 
+def changed_lines(worktree: str | Path, range_: str) -> list[int]:
+    """[added, removed], binary files as none. [] when git fails: only the log and the retrospective use it."""
+    try:
+        rows = [ln.split("\t") for ln in sh_stdout(["git", "diff", "--numstat", range_], cwd=worktree).splitlines()]
+        return [sum(int(row[i]) for row in rows if row[i] != "-") for i in (0, 1)]
+    except (RuntimeError, ValueError, IndexError):
+        return []
+
+
 def commits_ahead(worktree: str | Path, base_ref: str) -> int:
     return int(sh_stdout(["git", "rev-list", "--count", f"{base_ref}..HEAD"], cwd=worktree).split()[0])
 

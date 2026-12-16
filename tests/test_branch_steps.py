@@ -431,6 +431,48 @@ def test_the_coders_notes_reach_the_next_attempt_but_never_the_branch(branch_wor
     assert "coder_notes" not in update  # the earlier notes stay
 
 
+def test_the_timeline_records_each_attempt_verify_and_review(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    reading = quota.Quota(40.0, windows=(("5h", quota._Window(40.4, None, False, 300)), ("7d", quota._Window(
+        float("nan"), None, False, 10080))))
+    monkeypatch.setattr(quota, "read", lambda spec, role="": reading)
+    monkeypatch.setenv("FACTORY_AGENT", "claude:opus:medium")
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent("Guard the read\n\nwhy"))
+    update = nodes.fix(state)
+    committed = {"event": "attempt", "attempt": 1, "coder": "claude:opus:medium", "result": "committed", "stopped": "",
+                 "lines": [2, 1], "branch_lines": [3, 2], "quota": {"5h": 40}}
+    assert update["timeline"] == [committed]
+    assert any(h.startswith("Agent attempt 1: exit 0, committed: Guard the read (+2/-1)") for h in update["history"])
+    state = {**state, "attempts": 1}
+    for stopped, kind in (("usage limit", "usage_limit"), ("exit 3", "error"), ("turn limit", "turn_limit")):
+        monkeypatch.setattr(nodes, "run_coding_agent", _agent("x\n\ny", stopped=stopped))
+        assert nodes.fix(state)["timeline"] == [{**committed, "attempt": 2, "result": "unfinished", "stopped": kind,
+                                                "lines": [0, 0]}]
+    monkeypatch.setenv("FACTORY_AGENT_CMD", "my-agent --key private")
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent("x\n\ny"))  # writes what the branch has
+    assert nodes.fix(state)["timeline"] == [{**committed, "attempt": 2, "coder": "custom", "result": "no_changes",
+                                            "lines": [0, 0], "quota": {}}]
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex:sol:medium")
+    monkeypatch.setattr(nodes, "review_diff", lambda *a, **k: {
+        "verdict": "request_changes", "concerns": ["one", "two"], "summary": "", "model_reviewed": True})
+    assert nodes.review(state)["timeline"] == [{"event": "review", "attempt": 1, "reviewer": "codex:sol:medium",
+                                               "verdict": "request_changes", "concerns": ["one", "two"],
+                                               "quota": {"5h": 40}}]
+    script = "import sys; sys.exit(1)"
+    assert nodes.verify({**state, "verify_cmd": [sys.executable, "-c", script]})["timeline"] == [
+        {"event": "verify", "attempt": 1, "blocking": 1}]
+
+
+def test_fix_survives_a_failed_line_count(branch_worktree, monkeypatch):
+    from factory import repo_ops
+    real = repo_ops.sh_stdout
+    monkeypatch.setattr(repo_ops, "sh_stdout", lambda cmd, *a, **k: (_ for _ in ()).throw(RuntimeError("git"))
+                        if "--numstat" in cmd else real(cmd, *a, **k))
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent("Guard the read\n\nwhy"))
+    update = nodes.fix(branch_worktree[0])
+    assert update["timeline"][0]["lines"] == [] and "committed: Guard the read\n" in update["history"][-2]
+
+
 def test_fix_logs_the_coders_tool_use(branch_worktree, monkeypatch, tmp_path):
     state, wt = branch_worktree
     sid = "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d"

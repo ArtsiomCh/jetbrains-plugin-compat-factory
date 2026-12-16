@@ -48,6 +48,11 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def percentages(reading: Quota) -> dict[str, int]:
+    # The comparison drops a NaN, which round() raises on.
+    return {name: round(min(w.used, 999)) for name, w in reading.windows if w.used >= 0}
+
+
 def threshold() -> float:
     return _env_float("FACTORY_QUOTA_THRESHOLD", DEFAULT_THRESHOLD)
 

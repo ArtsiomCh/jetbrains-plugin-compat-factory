@@ -314,6 +314,9 @@ def test_a_checked_pr_pushes_the_bundled_commit_with_its_own_text(plugin, monkey
     intent, bundle, sha = forge(tmp_path, out, record)
     assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
     assert git(remote, "rev-parse", "compat/263.1") == sha
+    # What the notify step checks the report's texts against.
+    rebuilt = tmp_path / "publish" / "plugin"
+    assert git(rebuilt, "rev-parse", publish.BASE_REF, publish.RESULT_REF).split() == [record["base_sha"], sha]
     create = gh[0]
     assert create[create.index("--base") + 1] == "main" and "--draft" not in create
     printed = capsys.readouterr().out

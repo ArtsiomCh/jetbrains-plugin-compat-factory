@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -10,13 +11,76 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 
 import run
 from factory import hub, pause, publish, quota, selfeval
+from factory.repo_ops import sh
 
 TREE = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
-PUBLIC = {"stage": "review", "kind": "routing", "rule_pointer": "docs/design.md#review", "confidence": "high"}
+PUBLIC = {"stage": "review", "kind": "routing", "rule_pointer": "docs/design.md#review", "confidence": "high",
+          "public_text": ""}
 PRIVATE = {**PUBLIC, "evidence_pointer": "history:1", "counterfactual": "<private note>"}
 STATS = {"factory_sha": SHA, "mode": "compat", "outcome": "escalated", "attempts": 2, "review_rounds": 1,
-         "findings": [PUBLIC]}
+         "stop": "unknown", "timeline": [], "findings": [PUBLIC]}
+TEXT = ("The reviewer kept asking for changes to a cosmetic colour difference that needs customised settings, so the "
+        "change grew from +43/-38 to +167/-50 lines. The review rules don't separate such comments from problems "
+        "that users see. Let the reviewer list them without blocking (i.e. as notes).")
+
+
+def event(kind="attempt", **change):
+    quota_used = {"5h": 19, "7d": 13}
+    return {"attempt": {"event": "attempt", "attempt": 1, "coder": "claude:opus:high", "result": "committed",
+                        "stopped": "", "lines": [43, 38], "branch_lines": [43, 38], "quota": quota_used},
+            "verify": {"event": "verify", "attempt": 1, "blocking": 0},
+            "review": {"event": "review", "attempt": 1, "reviewer": "codex:gpt-6.2-sol:high",
+                       "verdict": "request_changes", "concerns": 2, "quota": quota_used}}[kind] | change
+
+
+def git(cwd, *args):
+    return sh(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True)[1]
+
+
+@pytest.fixture
+def plugin(tmp_path):
+    """A checkout of someone/cool-plugin whose branch edits one class, with the refs publish.checked leaves."""
+    wt = tmp_path / "plugin"
+    source = wt / "src" / "com" / "acme" / "jdcr" / "JdcrAnnotator.java"
+    source.parent.mkdir(parents=True)
+    git(tmp_path, "init", "-q", "-b", "main", str(wt))
+    source.write_text("package com.acme.jdcr;\n\nclass JdcrAnnotator {\n  int a;\n}\nclass OldHelperType {}\n")
+    (wt / "Plain.java").write_text("class Balera {}\n")
+    (wt / "Untouched.java").write_text("class UntouchedType {}\n")
+    (wt / ".gitattributes").write_text("*.java -diff\n")  # must not hide the names
+    git(wt, "add", "-A")
+    git(wt, "commit", "-q", "-m", "base")
+    git(wt, "remote", "add", "origin", "https://github.com/someone/cool-plugin.git")
+    git(wt, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(wt, "update-ref", publish.BASE_REF, "HEAD")
+    source.write_text("package com.acme.jdcr;\n\nclass JdcrAnnotator {\n  int b;\n}\n// the class is here\n")
+    (wt / "src" / "Comment.java").write_text("class Comment {}\n")
+    (wt / "src" / "Example.kt").write_text(
+        "enum class Xylophonic {}\nenum struct Kestral {}\nclass `Quokka? Moon!` {}\nclass `++` {}\n"
+        'private class lowerbeacon {}\nclass ColorSettingsPage { class Innersignal {} }\n'
+        '/*\nclass irrelevantword\n*/\n@Suppress("example") class Annotatedbeacon {}\n', encoding="utf-8")
+    for path in ("src/main/resources/META-INF/plugin.xml", ".github/workflows/build.yml"):
+        file = wt / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch()
+    git(wt, "add", "-A")
+    git(wt, "update-index", "--chmod=+x", "Plain.java")
+    git(wt, "commit", "-q", "-m", "fix")
+    git(wt, "update-ref", publish.RESULT_REF, "HEAD")
+    return wt
+
+
+def guard(wt, secrets=()):
+    return selfeval._guard(TREE, "someone/cool-plugin", wt, publish.BASE_REF, publish.RESULT_REF, list(secrets))
+
+
+def link(data, sha=SHA, checks=selfeval.Guard()):
+    return selfeval.report_link(data, TREE, sha, checks)[0]
+
+
+def details(url):
+    return parse_qs(urlsplit(url).query).get("details", [""])[0]
 
 
 @pytest.mark.parametrize("setting", ["Codex:model:high", "codex", "auto:", "claude::high", "codex:m:high:extra",
@@ -77,7 +141,7 @@ def window(used: float) -> quota.Quota:
 
 
 def test_url_only_carries_form_fields():
-    query = parse_qs(urlsplit(selfeval.report_url(STATS, TREE, SHA)).query)
+    query = parse_qs(urlsplit(link(STATS)).query)
     assert query == {"template": ["run-report.yml"], "factory_sha": [SHA], "mode": ["compat"],
                      "outcome": ["escalated"], "attempts": ["2"], "review_rounds": ["1"],
                      "findings": ["review | routing | docs/design.md#review | high"]}
@@ -93,24 +157,40 @@ def test_url_only_carries_form_fields():
     {"findings": [{**PUBLIC, "rule_pointer": "docs/design.md#missing"}]},
     {"findings": [{**PUBLIC, "rule_pointer": "factory/prompts/private.md"}]},
     {"findings": [{**PUBLIC, "rule_pointer": "../design.md#review"}]},
+    {"stop": "because"}, {"timeline": [event(quota={"x": 1})]},
+    {"timeline": [event(note="free text")]}, {"timeline": [event("review", concerns=["text"])]},
+    {"timeline": [event("verify")] * (selfeval.MAX_EVENTS + 1)},
 ])
 def test_url_falls_back_for_untrusted_values(change):
-    assert selfeval.report_url({**STATS, **change}, TREE, SHA) == selfeval.REPORT_FORM
+    assert link({**STATS, **change}) == selfeval.REPORT_FORM
 
 
 def test_url_drops_findings_to_fit_then_opens_the_blank_form(monkeypatch):
-    one = selfeval.report_url(STATS, TREE, SHA)
+    one = link(STATS)
     monkeypatch.setattr(selfeval, "MAX_URL", len(one))
-    assert selfeval.report_url({**STATS, "findings": [PUBLIC, PUBLIC]}, TREE, SHA) == one
+    assert link({**STATS, "findings": [PUBLIC, PUBLIC]}) == one
     monkeypatch.setattr(selfeval, "MAX_URL", len(selfeval.REPORT_FORM))
-    assert selfeval.report_url(STATS, TREE, SHA) == selfeval.REPORT_FORM
+    assert link(STATS) == selfeval.REPORT_FORM
+
+
+def test_link_drops_texts_from_the_last_then_the_timeline_then_findings(monkeypatch, plugin):
+    data = {**STATS, "timeline": [event()], "findings": [{**PUBLIC, "public_text": f"{TEXT} {n}"} for n in "ABC"]}
+    seen = []
+    while (url := link(data, checks=guard(plugin))) != selfeval.REPORT_FORM:
+        assert len(url) <= selfeval.MAX_URL
+        query = parse_qs(urlsplit(url).query)
+        text = query.get("details", [""])[0]
+        seen.append(("".join(n for n in "ABC" if f"notes). {n}" in text), "Attempt 1" in text,
+                     len(query.get("findings", [""])[0].splitlines())))
+        monkeypatch.setattr(selfeval, "MAX_URL", len(url) - 1)
+    assert seen == [("ABC", True, 3), ("AB", True, 3), ("A", True, 3), ("", True, 3), ("", False, 3), ("", False, 2),
+                    ("", False, 1), ("", False, 0)]
 
 
 @pytest.mark.parametrize("data", [
     {"no_actionable_finding": True, "findings": [PRIVATE]},
     {"no_actionable_finding": False, "findings": []},
     {"no_actionable_finding": False, "findings": [{**PRIVATE, "kind": "arbitrary"}]},
-    {"no_actionable_finding": False, "findings": [{**PRIVATE, "evidence_pointer": "secret"}]},
     {"no_actionable_finding": False, "findings": [PRIVATE] * (selfeval.MAX_FINDINGS + 1)},
     {"no_actionable_finding": False, "findings": [{**PRIVATE, "counterfactual": "x" * 1201}]},
 ])
@@ -175,15 +255,15 @@ def test_outputs_keep_model_prose_and_evidence_private(monkeypatch, tmp_path):
         assert timeout <= selfeval.TIMEOUT
         return selfeval.Evaluation(no_actionable_finding=False, findings=[selfeval.Finding(**PRIVATE)])
 
-    state = {"status": "paused", "attempts": 5, "initial_attempts": 4,
+    state = {"status": "paused", "agent_unavailable": "usage limit", "attempts": 5, "initial_attempts": 4,
              "history": ["Review of attempt 5 by claude:opus:high: request_changes (1 concerns)\nprivate plugin"]}
     out, stats_path = deliver(monkeypatch, tmp_path, state, evaluation=evaluate)
     stats = json.loads(stats_path.read_text(encoding="utf-8"))
-    assert stats == {**STATS, "outcome": "paused", "attempts": 1}
+    assert stats == {**STATS, "outcome": "paused", "attempts": 1, "stop": "coder_limit"}
     assert json.loads((out / "retro.json").read_text(encoding="utf-8"))["evaluation"]["findings"] == [PRIVATE]
     md = (out / "retro.md").read_text(encoding="utf-8")
     assert "Partial run." in md and "Same vendor as the coder." in md and "&lt;private note&gt;" in md
-    assert "private+note" not in selfeval.report_url(stats, TREE, SHA)
+    assert "private+note" not in link(stats)
 
 
 @pytest.mark.parametrize("state, reading, note", [
@@ -246,6 +326,21 @@ def test_bad_evidence_pointer_gets_a_note(monkeypatch, tmp_path):
     assert json.loads(path.read_text(encoding="utf-8"))["findings"] == []
 
 
+@pytest.mark.parametrize("bad_pointer", [
+    {"evidence_pointer": "secret"}, {"evidence_pointer": "history:99"}, {"evidence_pointer": None},
+    {"rule_pointer": "secret"}, {"rule_pointer": "docs/design.md#absent"}, {"rule_pointer": ["invalid"]},
+])
+def test_bad_pointer_drops_only_its_finding(monkeypatch, tmp_path, bad_pointer):
+    result = selfeval.Evaluation.model_validate({"no_actionable_finding": False,
+                                               "findings": [{**PRIVATE, **bad_pointer}, PRIVATE]})
+    out, path = deliver(monkeypatch, tmp_path, {"status": "escalated", "history": ["one"]},
+                        evaluation=lambda *args: result)
+    retro = json.loads((out / "retro.json").read_text(encoding="utf-8"))
+    assert retro["evaluation"] == {"no_actionable_finding": False, "findings": [PRIVATE]}
+    assert "Omitted 1 finding" in retro["note"]
+    assert json.loads(path.read_text(encoding="utf-8"))["findings"] == [PUBLIC]
+
+
 def test_retro_cli_never_fails_on_a_missing_or_unwritable_checkpoint(monkeypatch, tmp_path):
     missing = tmp_path / "missing.sqlite"
     out = tmp_path / "retro"
@@ -284,6 +379,7 @@ def test_pr_notification_rebuilds_the_link_from_validated_stats(monkeypatch, tmp
     calls = []
     monkeypatch.setattr(hub, "run", lambda cmd, **kw: calls.append(cmd) or (0, "", ""))
     hub.notify("owner/repo", "escalated", "https://github.com/owner/repo/pull/1", retro_root=tmp_path, factory_tree=TREE)
+    assert "nothing is published until you submit" in calls[-1][-2]
     assert "findings=review" in calls[-1][-2] and "owner/repo" not in calls[-1][-2]
     path.write_text(json.dumps({**STATS, "findings": [PRIVATE]}), encoding="utf-8")
     hub.notify("owner/repo", "escalated", "https://github.com/owner/repo/pull/1", retro_root=tmp_path, factory_tree=TREE)
@@ -335,3 +431,202 @@ def test_provenance_omission_is_logged(monkeypatch, capsys):
                        branch="compat/263.1", attempts=1, op="1" * 32)
     assert publish.PROVENANCE not in publish._pr_body(i, None)
     assert "Provenance marker omitted: invalid factory provenance: base_sha" in capsys.readouterr().out
+
+
+def test_text_check_passes_an_honest_text(plugin):
+    checks = guard(plugin)
+    assert checks.problem(TEXT) == ""
+    # "comment" is a changed file's name here, and an ordinary word; the setting is a term of design.md.
+    assert checks.problem("A comment on attempt(s) 2 and 3 came from `FACTORY_REVIEWER` and/or the coder.") == ""
+    for phrase in ("CI/CD", "I/O", "and/or", "Claude/Codex", "5h/7d", "main/master", "+43/-38 -> +167/-50",
+                   "263.x", "2026.3", "e.g.", "i.e.", "resources", "GitHub", "annotator", "settings",
+                   "color settings page", "The class is here.", "irrelevantword"):
+        assert checks.problem(phrase) == "", phrase
+    design = (TREE / "docs" / "design.md").read_text(encoding="utf-8")
+    for term in re.findall(r"`[^`\n]+`", design):
+        assert checks.problem(term) == "", term
+
+
+@pytest.mark.parametrize("text, reason", [
+    ("x" * (selfeval.MAX_PUBLIC_TEXT + 1), "over 600"),
+    ("two\nlines", "plain text"), ("zero\u200bwidth", "plain text"), ("\u0421yrillic", "plain text"), ("\x1b[31m", "plain text"),
+    ("the value hunter2hunter2hunter2 leaked", "secret"), ("token ghp_0123456789abcdefghijABCDEFGHIJ", "secret"),
+    ("the known pass-phrase-of-the-run", "secret"),
+    ("ask me@example.com", "mention"), ("ping @someone-else", "mention"),
+    ("see https://example.com", "link"), ("see www.example", "link"),
+    ("```code```", "code"), ("calls `getUserData` twice", "code"), ("it calls foo(1)", "code"), ("a <b>tag</b>", "code"),
+    ("[text](link)", "code"), ("an unpaired ` mark", "code"), ("see #12", "code"),
+    ("*odd*", "code"), ("_odd_ ", "code"), ("[a](b)", "code"),
+    ("in src/main", "path"), ("in /opt/tool", "path"), ("in some\\folder", "path"), ("edited Main.java", "path"),
+    ("at example.com", "path"), ("in a/b/c", "path"),
+    ("x.io", "path"), ("www.x.org", "link"), ("evil.example", "path"), ("evil-263.x", "path"),
+    ("by Someone", "names the plugin"), ("the cool plugin failed", "names the plugin"), ("COOL-PLUGIN", "names the plugin"),
+    ("the jdcrannotator class", "names the plugin"), ("the JDCR package", "names the plugin"),
+    ("the acme code", "names the plugin"), ("the OldHelperType", "names the plugin"),
+    ("Xylophonic", "names the plugin"), ("Kestral", "names the plugin"), ("Quokka? Moon!", "names the plugin"),
+    ("++", "names the plugin"),
+    ("lowerbeacon", "names the plugin"), ("Balera", "names the plugin"), ("BALERAs", "names the plugin"),
+    ("Innersignal", "names the plugin"), ("Annotatedbeacon", "names the plugin"),
+    ("Jdcr Annotator", "names the plugin"), ("JdcrAnnotators", "names the plugin"),
+    ("JdcrAnnotator_impl", "names the plugin"), ("ColorSettingsPage", "names the plugin"),
+    ("COOL__\u2013 \u2014PLUGIN", "names the plugin"), ("coolplugin", "names the plugin"),
+])
+def test_text_check_rejects(plugin, text, reason):
+    assert reason in guard(plugin, ["pass-phrase-of-the-run"]).problem(text)
+
+
+def test_text_check_fails_closed_without_the_plugins_names(tmp_path, plugin):
+    git(plugin, "update-ref", "-d", publish.BASE_REF)
+    for checks in (selfeval.Guard(), guard(None), guard(plugin), guard(tmp_path)):
+        assert "couldn't be listed" in checks.problem(TEXT)
+
+
+@pytest.mark.parametrize("cap", ["MAX_NAMES_DIFF", "MAX_NAMES"])
+def test_name_caps_fail_closed(monkeypatch, plugin, cap):
+    monkeypatch.setattr(selfeval, cap, 100 if cap == "MAX_NAMES_DIFF" else 2)
+    assert "couldn't be listed" in guard(plugin).problem(TEXT)
+
+
+def test_blank_lines_in_changed_blob_take_linear_time(monkeypatch, tmp_path):
+    def output(_checkout, args, _limit, _timeout, _env):
+        return {"merge-base": b"a" * 40 + b"\n", "diff": b"A\0Example.kt\0",
+                "cat-file": b"\n" * 200_000 + b"package quietbeacon\n"}[args[0]]
+
+    monkeypatch.setattr(selfeval, "_git_output", output)
+    start = selfeval.time.monotonic()
+    assert "quietbeacon" in selfeval._changed_names(tmp_path, "base", "head")
+    assert selfeval.time.monotonic() - start < 5
+
+
+def test_timeline_is_typed_and_hides_a_custom_command():
+    state = {"timeline": [event("verify", attempt=0, blocking=1), event(coder="run-my-agent --key abc"),
+                          event("review", concerns=["private one", "private two"]), {"event": "other"}, None,
+                          event(attempt=2, result="unfinished", stopped="usage_limit", lines=[0, 0])]}
+    events = selfeval._timeline(state)
+    assert [e.event for e in events] == ["verify", "attempt", "review", "attempt"]
+    text = "\n".join(selfeval._sentences(events, "coder_limit"))
+    assert text == """The check before any new attempt found 1 blocking problem.
+Attempt 1 (custom; quota used before it: 5h 19%, 7d 13%) committed +43/-38 lines and the whole branch changed +43/-38.
+A review of attempt 1 (codex:gpt-6.2-sol:high; quota used before it: 5h 19%, 7d 13%) requested changes with 2 concerns.
+Attempt 2 (claude:opus:high; quota used before it: 5h 19%, 7d 13%) hit a usage limit, and its edits were discarded.
+The run stopped because the coder was at its usage limit."""
+
+
+@pytest.mark.parametrize("spec, expected", [
+    ("claude:claude-sonnet-4-5-20260101:high", "claude:claude-sonnet-4-5-20260101:high"),
+    ("codex:gpt-6.2-mini:low", "codex:gpt-6.2-mini:low"), ("codex:gpt-6.2:medium", "codex:gpt-6.2:medium"),
+    ("claude:JdcrAnnotator:high", "claude"), ("claude:opus:anything", "claude"),
+    ("codex:gpt-6.2-evil.example:high", "codex"), ("codex:gpt-6.2:secret", "codex"),
+    ("codex:gpt-6.2-unknown:high", "codex"), ("command with a secret", "custom"),
+])
+def test_model_specs_are_sanitised_in_compute_and_publish(spec, expected):
+    assert selfeval._timeline({"timeline": [event(coder=spec)]})[0].coder == expected
+    text = details(link({**STATS, "timeline": [event(coder=spec), event("review", reviewer=spec)]}))
+    assert text.count(f"({expected}; quota") == 2
+
+
+@pytest.mark.parametrize("state, outcome, stop", [
+    ({}, "pr_opened", "finished"), ({}, "failed", "error"), ({}, "goal_not_met", "no_progress"),
+    ({"attempts": 5, "agent_unavailable": "usage limit"}, "escalated", "coder_limit"),
+    ({"attempts": 5}, "escalated", "attempts_used"), ({"attempts": 3, "concern_counts": [2, 2, 3]}, "escalated", "reviews_stalled"),
+    ({"attempts": 5, "concern_counts": [2, 2, 3]}, "escalated", "reviews_stalled"),
+    ({"review_unavailable": "x"}, "escalated", "reviewer_failed"),
+    ({"review_unavailable": "x", "reviewer_limit": {"cli": "codex"}}, "paused", "reviewer_limit"),
+    ({"out_of_time": True}, "paused", "job_time"),
+    ({"problems": [{"kind": "unverified"}]}, "escalated", "target_not_verified"),
+])
+def test_stop_reason(state, outcome, stop):
+    assert selfeval._stop(state, outcome) == stop
+    assert selfeval.ReportStats(**{**STATS, "stop": stop}).stop == stop
+
+
+def test_checkpoint_without_a_timeline_still_evaluates_and_continues(tmp_path, monkeypatch):
+    with SqliteSaver.from_conn_string(str(tmp_path / "f.sqlite")) as saver:
+        graph = run.build_graph().compile(checkpointer=saver)
+        config = {"configurable": {"thread_id": "old", "checkpoint_ns": ""}}
+        old = empty_checkpoint()
+        old["channel_values"] = {"history": ["before"], "attempts": 1}
+        old["channel_versions"] = {"history": "1", "attempts": "1"}
+        saver.put(config, old, {"source": "loop", "step": 1, "parents": {}}, old["channel_versions"])
+        graph.update_state(config, {"timeline": [event()], "history": ["after"]}, as_node="fix")
+        values = graph.get_state(config).values
+        assert values["history"] == ["before", "after"] and values["timeline"] == [event()]
+    prompts = []
+    out, path = deliver(monkeypatch, tmp_path, {"status": "escalated", "history": ["before"]},
+                        evaluation=lambda spec, prompt, timeout: prompts.append(prompt)
+                        or selfeval.Evaluation(no_actionable_finding=True, findings=[]))
+    assert "before" in prompts[0] and json.loads(path.read_text(encoding="utf-8"))["timeline"] == []
+
+
+def test_evaluator_gets_every_reviews_concerns_under_a_cap(monkeypatch, tmp_path):
+    concerns = [f"concern {n} " + "x" * 2000 for n in range(6)]
+    reviews = [event("review", attempt=n, concerns=concerns) for n in range(1, 9)]
+    shared = selfeval._reviews({"timeline": reviews}, [])
+    assert len(shared) == 8 and all(len(c) == 500 for r in shared for c in r["concerns"])
+    assert [len(c) for c in selfeval._reviews({"timeline": reviews[:1]}, [])[0]["concerns"]] == [1000] * 6
+    prompts = []
+    deliver(monkeypatch, tmp_path, {"status": "escalated", "timeline": [event(), *reviews]},
+            evaluation=lambda spec, prompt, timeout: prompts.append(prompt)
+            or selfeval.Evaluation(no_actionable_finding=True, findings=[]))
+    assert all(f"concern {n} " in prompts[0] for n in range(6)) and '"review:8"' in prompts[0]
+    assert "committed +43/-38 lines" in prompts[0]
+
+
+def test_private_summary_shows_the_links_text_and_why_one_was_left_out(monkeypatch, tmp_path, plugin):
+    findings = [selfeval.Finding(**{**PRIVATE, "counterfactual": "</pre> @all **x**", "public_text": text})
+                for text in (TEXT, "The JdcrAnnotator grew.", "y" * 700)]
+    state = {"status": "escalated", "worktree": str(plugin), "timeline": [event()], "history": ["x"]}
+    out, path = deliver(monkeypatch, tmp_path, state, evaluation=lambda *a: selfeval.Evaluation(
+        no_actionable_finding=False, findings=findings))
+    md = (out / "retro.md").read_text(encoding="utf-8")
+    stats = json.loads(path.read_text(encoding="utf-8"))
+    assert [f["public_text"] for f in stats["findings"]] == [TEXT, "", ""]
+    assert "left out: it names the plugin" in md and "left out: it is over 600" in md
+    url = md.rsplit("(", 1)[1].split(")")[0]
+    assert TEXT in details(url) and selfeval.html.escape(details(url)) in md
+    assert "JdcrAnnotator" not in md and "&lt;/pre&gt; @all" in md and md.count("</pre>") == 4
+
+
+def test_publish_rechecks_a_tampered_stats_file(monkeypatch, tmp_path, plugin):
+    (tmp_path / "publish-intent.json").touch()
+    path = tmp_path / selfeval.STATS_FILE
+    monkeypatch.setattr(publish, "factory_sha", lambda tree: SHA)
+
+    def carried(**change):
+        path.write_text(json.dumps({**STATS, "timeline": [event()], **change}), encoding="utf-8")
+        return details(selfeval.comment_url(tmp_path, TREE, "someone/cool-plugin", plugin))
+
+    finding = lambda text: [{**PUBLIC, "public_text": TEXT}, {**PUBLIC, "public_text": text}]
+    for bad_text in ("Look at JdcrAnnotator", "Look at @all"):
+        text = carried(findings=finding(bad_text))
+        assert "Attempt 1" in text and TEXT in text and "Finding 2" not in text
+    assert "Attempt 1 (claude;" in carried(timeline=[event(coder="claude:JdcrAnnotator:high")])
+    assert carried(findings=finding("x" * selfeval.MAX_STATS_BYTES)) == ""
+
+
+def test_hub_main_notifies_with_checked_report(monkeypatch, tmp_path, plugin):
+    (tmp_path / "publish-intent.json").touch()
+    stats = {**STATS, "timeline": [event()], "findings": [{**PUBLIC, "public_text": TEXT}]}
+    path = tmp_path / selfeval.STATS_FILE
+    path.write_text(json.dumps(stats), encoding="utf-8")
+    monkeypatch.setattr(publish, "factory_sha", lambda tree: SHA)
+    calls = []
+    monkeypatch.setattr(hub, "run", lambda args, **kw: (calls.append(args) or 0, "", ""))
+    monkeypatch.setenv("PLUGIN_REPO", "someone/cool-plugin")
+    monkeypatch.setenv("STATUS", "escalated")
+    monkeypatch.setenv("PR_URL", "https://github.com/someone/cool-plugin/pull/1")
+    assert hub.main(["notify", str(tmp_path), str(TREE), str(plugin)]) == 0
+    assert TEXT in details(calls[0][-2].split("[Report a factory run](")[1].split(")")[0])
+
+    monkeypatch.setenv("STATUS", "handed_over")
+    assert hub.main(["notify"]) == 0
+    assert "@someone" in calls[1][-2] and "Report a factory run" not in calls[1][-2]
+    path.write_text(json.dumps({**stats, "outcome": "handed_over", "stop": "handed_over"}), encoding="utf-8")
+    hand_over = details(selfeval.comment_url(tmp_path, TREE, "someone/cool-plugin", None))
+    assert "Attempt 1" in hand_over and "handed its paused pull request over" in hand_over and TEXT not in hand_over
+
+
+def test_comment_link_leaves_no_markdown_or_mention(plugin):
+    tricky = 'He said "stop) now" and it was odd.'
+    url = link({**STATS, "findings": [{**PUBLIC, "public_text": tricky}]}, checks=guard(plugin))
+    assert tricky in details(url) and not set(url) & set('()[]<>*@`" ')

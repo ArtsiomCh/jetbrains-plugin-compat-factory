@@ -551,8 +551,17 @@ evaluator. Verify-only and a cancelled factory step skip the retrospective, and 
 leaves a note without a model call. A paused result is partial, and a CI resume evaluates its own
 history and new attempts.
 
-The evaluator gets bounded excerpts from the checkpoint history and available transcripts, plus
-factory rule excerpts. It treats run evidence as untrusted data and runs with stripped GitHub
+The nodes record the run's facts as they go, in the state's `timeline`: each attempt's coder spec, result,
+changed lines (its own and the whole branch's) and the quota read before it; each verify's blocking problem
+count; each review's reviewer, verdict, concerns and quota. An attempt can have several reviews. The
+retrospective adds why the run stopped, one of a fixed set of reasons taken from the state fields that
+routed it there. A checkpoint from before the timeline evaluates without it.
+
+The evaluator gets the timeline and every review's concerns, each up to 1000 characters and evenly shortened
+when together they pass 24,000, then bounded excerpts from the checkpoint history and available transcripts,
+plus factory rule excerpts. The prompt asks first whether an earlier attempt was good enough to ship, whether
+the concerns behind later attempts affected users with default settings, and whether the change kept
+growing. It treats run evidence as untrusted data and runs with stripped GitHub
 credentials in an empty directory. Claude gets no tools. Codex runs in its read-only sandbox without
 user config, execpolicy rules, shell tools, apps, plugins, hooks or browser and computer use; what
 remains (web search, file reads the sandbox allows) is the residual risk of a prompt-injected run.
@@ -569,11 +578,41 @@ job starts only after it. Publish is never blocked or failed by it: the step con
 `FACTORY_SELF_EVAL` set to `off` the notification carries no report link; a link that can't be built
 falls back to the blank form.
 
-The private retrospective can cite run evidence and suggest changes. The public report link carries
-the factory commit, run mode and outcome, counts, and finding classifications with pointers to
-factory rules. The publisher validates those fields again against its own factory checkout. A long
-link drops findings until it fits or opens the blank form. The form asks the reporter to confirm
-that the submission contains no private details.
+The private retrospective can cite run evidence and suggest changes. The public report link prefills an
+issue form with the factory commit, run mode and outcome, counts, finding classifications with pointers to
+factory rules, and in "What happened?" the timeline as sentences written by code, without the concerns'
+texts, and the evaluator's public explanation of each finding. Compute and publish show model specs only
+for recognised Claude and Codex model families with a valid effort. Other settings show the CLI name
+or `custom`. If a finding cites an unknown rule or evidence pointer, the evaluator drops that finding.
+If it drops every finding, the private retrospective reports that the evaluation was skipped.
+
+A public explanation is dropped, never edited, unless it passes one check (`selfeval.Guard`): plain
+printable text of at most 600 characters; no secret, link, email, mention, path, file name, code or markup,
+nor backticked text outside this document's exact terms. The check rejects the plugin's owner and repository
+names, as well as file, directory, package and type names from both committed versions of each changed path.
+It treats case, CamelCase boundaries, spaces, hyphens, en and em dashes, underscores and dots as spelling
+variants and recognises plural endings. An unusual part of a name also matches on its own. Ordinary words
+come from the factory's docs, prompts and a list in code. A name made of ordinary words matches only in its
+exact CamelCase spelling, including its plural. If Git's output or the name list exceeds its cap, or the
+names can't be read, no explanation passes. A dropped explanation leaves its finding in place, and the
+private summary gives the reason.
+
+The text check allows exact backticked terms from this document and common prose such as CI/CD, 5h/7d,
+numeric diffs, IDE versions and abbreviations such as e.g. It rejects ambiguous slash or dotted tokens
+outside these forms because they can be paths or domains.
+The check can't recognise a plugin's other names, such as a class the branch doesn't touch; the prompt
+forbids them, and the maintainer reads the text before submitting.
+
+Compute's result is untrusted, so the publisher validates the fields against its own factory checkout and runs
+the same check again, with the plugin repository from the workflow's input and the names from the commits
+it pushed (`refs/factory/base` and `refs/factory/result` in the repository `publish.checked` rebuilt). A
+hand-over pushes no commit, so its link carries no explanations.
+
+A link is at most 6000 characters. Over that it drops explanations from the last finding first, then the
+timeline, then findings, and at last opens the blank form. The private summary shows the text its link
+carries. The PR comment says that opening the link sends that text to GitHub and that nothing is published
+until the form is submitted. The form asks the reporter to confirm that the submission contains no private
+details.
 
 The publisher writes a hidden provenance marker into every PR body it creates or updates after a
 push. The marker records the base, pushed head, factory commit, run id, cumulative attempt count,

@@ -90,8 +90,13 @@ quota check can itself use one Haiku turn. The call is skipped once any window o
 subscription reaches 95%, and on CI if too little job time is left for it and compute's uploads. On a
 friction run the publish job waits for the retrospective, at most the step's 10 minutes; it never
 blocks or fails publishing. The private compute summary shows the result, and `retro.md` and
-`retro.json` (with the retrospective's `elapsed_seconds`) are kept with the transcripts. The PR notification links to a public issue form with validated
-fields about the factory run. Review those fields before adding your own description and submitting.
+`retro.json` (with the retrospective's `elapsed_seconds`) are kept with the transcripts.
+
+The PR notification links to a public issue form prefilled with the run's facts and timeline and an
+AI-written explanation of each finding. Opening the link sends that text to GitHub, so read it first under
+"Public report" in the private summary, which also says why an explanation was left out. Nothing is
+published until you submit. Before you do, check the text for anything that identifies a private plugin:
+code drops the names it knows from the branch's changed files, not every name in the plugin.
 The public factory repository needs a `run-report` label for GitHub to apply it from the form.
 
 Locally, the terminal run prints the retrospective and report link. A run at the human gate waits

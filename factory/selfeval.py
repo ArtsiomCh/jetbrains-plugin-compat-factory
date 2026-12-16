@@ -7,19 +7,22 @@ import os
 import re
 import sqlite3
 import stat
+import subprocess
 import tempfile
 import time
 from contextlib import closing
+from dataclasses import dataclass, field
 from hashlib import sha256
 from itertools import islice
 from pathlib import Path
+from threading import Timer
 from typing import Annotated, Literal
 from urllib.parse import urlencode
 
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from . import budget, publish, quota, transcripts
+from . import budget, publish, quota, routes, transcripts
 from .agents import (_codex_failure, _prompt, agent_spec, claude_reviewer_command, is_usage_limit,
                      raise_if_login_failed, reviewer_command)
 from .hub import REPORT_FORM
@@ -27,9 +30,15 @@ from .repo_ops import LAUNCH_FAILED_RC, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError,
 
 SETTING = "FACTORY_SELF_EVAL"
 STATS_FILE = "retro-stats.json"
-MAX_URL = 1500
+MAX_URL = 6000
 MAX_FINDINGS = 5
-MAX_STATS_BYTES = 4096
+MAX_STATS_BYTES = 16_384
+MAX_PUBLIC_TEXT = 600
+MAX_EVENTS = 40
+# The concerns given to the evaluator: each one, and all together.
+MAX_CONCERN, MAX_CONCERNS = 1000, 24_000
+MAX_NAMES_DIFF = 50_000_000
+MAX_NAMES = 10_000
 MAX_OUTPUT_BYTES = 24_000
 TIMEOUT = 300
 # What compute still does after this step: upload the out artifact and the transcripts. Pushes and the PR are
@@ -80,24 +89,20 @@ class PublicFinding(_Model):
     kind: Literal["missing_context", "unclear_rule", "wrong_instruction", "routing", "budget", "tooling"]
     rule_pointer: str
     confidence: Literal["low", "medium", "high"]
-
-    @field_validator("rule_pointer")
-    @classmethod
-    def rule_shape(cls, value: str) -> str:
-        if len(value) > 150 or not re.fullmatch(r"docs/design\.md#[a-z0-9_-]+|factory/prompts/[a-z0-9_]+\.md", value):
-            raise ValueError("expected a factory rule pointer")
-        return value
-
+    # Checked by Guard, not here: a bad text must cost only itself, not the finding.
+    public_text: str = ""
 
 class Finding(PublicFinding):
+    public_text: str  # required in the output schema
     evidence_pointer: str
     counterfactual: str
 
-    @field_validator("evidence_pointer")
+    @model_validator(mode="before")
     @classmethod
-    def evidence_shape(cls, value: str) -> str:
-        if not re.fullmatch(r"(history|transcript):[1-9][0-9]{0,9}", value):
-            raise ValueError("expected a run evidence pointer")
+    def invalid_pointers(cls, value):
+        if isinstance(value, dict):
+            value = {**value, **{key: "" for key in ("rule_pointer", "evidence_pointer")
+                                 if not isinstance(value.get(key), str)}}
         return value
 
     @field_validator("counterfactual")
@@ -127,12 +132,70 @@ Outcome = Literal["already_handled", "already_compatible", "pr_opened", "escalat
 Count = Annotated[int, Field(ge=0, le=9999)]
 
 
+Lines = Annotated[list[Annotated[int, Field(ge=0, le=99_999_999)]], Field(max_length=2)]  # added, removed; [] unknown
+Windows = Annotated[dict[Annotated[str, Field(pattern=r"^(5h|7d|[0-9]{1,6}min)$")], Annotated[int, Field(ge=0, le=999)]],
+                    Field(max_length=4)]
+_PUBLIC_MODELS = {
+    "claude": re.compile(r"(?:opus|sonnet|haiku)|claude-(?:opus|sonnet|haiku)(?:-[0-9]+)+"),
+    "codex": re.compile(r"gpt-[0-9]+(?:\.[0-9]+)*(?:-(?:sol|astra|luna|codex|mini))?"),
+}
+
+
+def _public_spec(value):
+    if not isinstance(value, str) or value == "guards":
+        return value
+    cli, _, rest = value.partition(":")
+    if cli not in _PUBLIC_MODELS:
+        return "custom"
+    model, _, effort = rest.partition(":")
+    if len(model) <= 64 and effort in _EFFORTS[cli] and _PUBLIC_MODELS[cli].fullmatch(model):
+        return value
+    return cli
+
+
+Spec = Annotated[str, BeforeValidator(_public_spec)]
+
+
+class AttemptEvent(_Model):
+    event: Literal["attempt"]
+    attempt: Count
+    coder: Spec
+    result: Literal["committed", "no_changes", "unfinished"]
+    stopped: Literal["", "usage_limit", "timeout", "turn_limit", "no_message", "job_time", "error"]
+    lines: Lines
+    branch_lines: Lines
+    quota: Windows
+
+
+class VerifyEvent(_Model):
+    event: Literal["verify"]
+    attempt: Count
+    blocking: Count
+
+
+class ReviewEvent(_Model):
+    event: Literal["review"]
+    attempt: Count
+    reviewer: Spec
+    verdict: Literal["approve", "request_changes"]
+    concerns: Count
+    quota: Windows
+
+
+Event = Annotated[AttemptEvent | VerifyEvent | ReviewEvent, Field(discriminator="event")]
+Stop = Literal["finished", "nothing_to_change", "coder_limit", "reviewer_limit", "reviewer_failed", "job_time",
+               "reviews_stalled", "attempts_used", "target_not_verified", "no_progress", "maintainer", "handed_over",
+               "error", "interrupted", "unknown"]
+
+
 class ReportStats(_Model):
     factory_sha: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
     mode: Literal["compat", "cleanup"]
     outcome: Outcome
     attempts: Count
     review_rounds: Count
+    stop: Stop = "unknown"
+    timeline: Annotated[list[Event], Field(max_length=MAX_EVENTS)] = []
     findings: Annotated[list[PublicFinding], Field(max_length=MAX_FINDINGS)]
 
 
@@ -157,25 +220,348 @@ def _rules(tree: Path) -> tuple[set[str], str]:
     return pointers, "\n\n".join(excerpts)
 
 
-def report_url(data: dict, tree: Path, expected_sha: str) -> str:
+def _stop(state: dict, outcome: str) -> str:
+    """Why the run ended, from the fields that routed it there, checked in nodes.escalate's order."""
+    ends = {"pr_opened": "finished", "already_handled": "nothing_to_change", "already_compatible": "nothing_to_change",
+            "nothing_to_fix": "nothing_to_change", "rejected": "maintainer", "handed_over": "handed_over",
+            "publish_refused": "error", "setup_error": "error", "failed": "error", "aborted": "interrupted",
+            "in_progress": "interrupted"}
+    if outcome in ends:
+        return ends[outcome]
+    if outcome == "escalated" and any(p.get("kind") == "unverified" for p in state.get("problems") or []):
+        return "target_not_verified"
+    if state.get("review_unavailable"):
+        return "reviewer_limit" if state.get("reviewer_limit") else "reviewer_failed"
+    if state.get("agent_unavailable"):
+        return "coder_limit"
+    if state.get("out_of_time"):
+        return "job_time"
+    if outcome == "goal_not_met":
+        return "no_progress"
+    if outcome == "escalated":
+        return ("reviews_stalled" if routes.stalled(state)
+                else "attempts_used" if not routes.attempts_left(state) else "unknown")
+    return "unknown"
+
+
+_EVENT = TypeAdapter(Event)
+
+
+def _timeline(state: dict) -> list:
+    """The run's events without their texts or malformed entries."""
+    events = []
+    for raw in state.get("timeline") or []:
+        try:
+            event = {**raw, "concerns": len(raw["concerns"])} if raw["event"] == "review" else dict(raw)
+            events.append(_EVENT.validate_python(event))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return events[-MAX_EVENTS:]
+
+
+def _count(n: int, what: str) -> str:
+    return f"{n or 'no'} {what}{'' if n == 1 else 's'}"
+
+
+_STOPPED_TEXT = {"": "didn't finish", "usage_limit": "hit a usage limit", "timeout": "ran out of its time",
+                 "turn_limit": "hit the turn limit", "no_message": "left no usable commit message",
+                 "job_time": "was cut off at the job's deadline", "error": "failed"}
+_STOP_TEXT = {
+    "finished": "The run finished and its pull request is ready for the maintainer.",
+    "nothing_to_change": "The run stopped because there was nothing to change.",
+    "coder_limit": "The run stopped because the coder was at its usage limit.",
+    "reviewer_limit": "The run stopped because the reviewer was at its usage limit.",
+    "reviewer_failed": "The run stopped because the reviewer failed.",
+    "job_time": "The run stopped because the job ran out of time.",
+    "reviews_stalled": "The run stopped because the reviews didn't converge.",
+    "attempts_used": "The run stopped because its attempts were used up.",
+    "target_not_verified": "The run stopped because the target build wasn't verified.",
+    "no_progress": "The run stopped because the cleanup made no progress.",
+    "maintainer": "The maintainer stopped the run.",
+    "handed_over": "The run handed its paused pull request over to the maintainer.",
+    "error": "The run stopped on an error.",
+    "interrupted": "The run was interrupted.",
+}
+
+
+def _sentences(events: list, stop: str) -> list[str]:
+    out, attempted = [], set()
+
+    def on(spec: str, windows: dict[str, int]) -> str:
+        used = ", ".join(f"{name} {n}%" for name, n in windows.items())
+        return f"({spec}{f'; quota used before it: {used}' if used else ''})"
+
+    for e in events:
+        if e.event == "verify":
+            when = f"after attempt {e.attempt}" if e.attempt in attempted else "before any new attempt"
+            out.append(f"The check {when} found {_count(e.blocking, 'blocking problem')}.")
+        elif e.event == "review":
+            verdict = "approved" if e.verdict == "approve" else "requested changes"
+            who = on("factory guards only" if e.reviewer == "guards" else e.reviewer, e.quota)
+            out.append(f"A review of attempt {e.attempt} {who} {verdict} with {_count(e.concerns, 'concern')}.")
+        else:
+            attempted.add(e.attempt)
+            who = f"Attempt {e.attempt} {on(e.coder, e.quota)}"
+            total = " and the whole branch changed +{}/-{}".format(*e.branch_lines) if len(e.branch_lines) == 2 else ""
+            if e.result == "committed":
+                size = " +{}/-{} lines".format(*e.lines) if len(e.lines) == 2 else ""
+                out.append(f"{who} committed{size}{total}.")
+            elif e.result == "no_changes":
+                out.append(f"{who} changed nothing.")
+            else:
+                out.append(f"{who} {_STOPPED_TEXT[e.stopped]}, and its edits were discarded.")
+    return out + ([_STOP_TEXT[stop]] if stop in _STOP_TEXT else [])
+
+
+# File, directory and type names that are ordinary words but don't occur in the factory's own docs.
+_COMMON = frozenset("""annotation changelog client color colour config controller converter data dialog editor element
+    event example folding font formatter handler helper highlight highlighter html icon image images index info
+    inspection item json key language license list listener main manager message messages module node object org
+    panel parser popup provider reader reference renderer scanner schema scheme search server src state style syntax
+    table task template text theme tool tools tree type types user util utils value version viewer writer xml
+    action annotator api assets build common completion component core fixture github gradle groovy icons impl inf
+    integration intention java kotlin lib meta notification platform plugin production public resource settings
+    shared support test ui unit""".split())
+_HUMP = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+
+def _singular(word: str) -> str:
+    if len(word) > 3 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if word.endswith(("ches", "shes", "sses", "xes", "zzes")):
+        return word[:-2]
+    if len(word) > 2 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]
+    return word
+
+
+def _name_parts(text: str) -> list[str]:
+    return [_singular(w.lower()) for w in re.findall(r"[A-Za-z0-9]+", _HUMP.sub(" ", text))]
+
+
+@dataclass
+class Guard:
+    """What a public text is checked against. names None: the plugin's names are unknown, so no text passes."""
+    names: frozenset[str] | None = None
+    terms: frozenset[str] = frozenset()
+    secrets: list[str] = field(default_factory=list)
+    exact_names: frozenset[str] = frozenset()
+
+    def problem(self, text: str) -> str:
+        """Why the text can't be public, "" when it can. The caller drops it: an edited text could still
+        tell what was cut."""
+        if self.names is None:
+            return "the plugin's names couldn't be listed"
+        if len(text) > MAX_PUBLIC_TEXT:
+            return f"it is over {MAX_PUBLIC_TEXT} characters"
+        # ASCII and typographic punctuation: a look-alike letter or an invisible character would hide a name.
+        if not re.fullmatch(r"[ -~\u2013\u2014\u2018\u2019\u201c\u201d\u2026]+", text) or not text.strip():
+            return "it isn't plain text"
+        if transcripts.redact(text, self.secrets) != text:
+            return "it may hold a secret"
+        if text.count("`") % 2 or any(t not in self.terms for t in _TERM.findall(text)):
+            return "it holds code or markup"
+        prose = _TERM.sub(" ", text)
+        if _SECRET.search(prose):
+            return "it may hold a secret"
+        if "@" in prose:
+            return "it holds an email address or a mention"
+        if re.search(r"://|\bwww\.", prose, re.I):
+            return "it holds a link"
+        if _CODE.search(re.sub(r"(?<=[0-9]) +-> +(?=[+-]?[0-9])", " ", prose)):
+            return "it holds code or markup"
+        if _DOTTED.search(_DOTTED_PROSE.sub(" ", prose)) or "\\" in prose or any(
+                not _SLASH_OK.fullmatch(w.strip(".,;:()\"'")) for w in prose.split() if "/" in w):
+            return "it holds a path, a file name or a domain"
+        if (any(_singular(word) in self.exact_names for word in re.findall(r"[A-Za-z0-9]+", text))
+                or any(name in text for name in self.exact_names if not name.isalnum())):
+            return "it names the plugin or something in it"
+        parts = _name_parts(text)
+        longest = max(map(len, self.names), default=0) + 2
+        for start in range(len(parts)):
+            name = ""
+            for part in islice(parts, start, None):
+                name += part
+                if len(name) > longest:
+                    break
+                if name in self.names or _singular(name) in self.names:
+                    return "it names the plugin or something in it"
+        return ""
+
+
+# Besides the known values: compute's secrets aren't known to the publisher. A long run of letters and digits.
+_SECRET = re.compile(r"(?<![A-Za-z0-9_+=-])(?=[A-Za-z_+=-]*[0-9])[A-Za-z0-9_+=-]{20,}|[A-Za-z0-9]{32,}")
+_TERM = re.compile(r"`([^`]*)`")
+_CODE = re.compile(r"~~~|[{}<>|]|\w\((?!e?s\))|\]\(|->|=>|==|\*\*|\*\S[^*]*\*|(?<!\w)_\S.*?_(?!\w)|#\w|!\[|&\w+;")
+_DOTTED = re.compile(r"[\w.]\.[A-Za-z]|(?<!\w)\.[A-Za-z]")
+_DOTTED_PROSE = re.compile(r"(?<![\w.-])(?:e\.g\.|i\.e\.|[0-9]+\.x)(?![\w/-]|\.[\w.-])", re.I)
+_SLASH_OK = re.compile(r"CI/CD|I/O|and/or|Claude/Codex|5h/7d|main/master|[+-]?[0-9]+%?/[+-]?[0-9]+%?", re.I)
+
+
+def _vocabulary(tree: Path) -> tuple[set[str], frozenset[str]]:
+    """The factory's words (its docs and prompts are ordinary English about this work) and backticked terms.
+    Not history.md or open-items.md, which name plugins."""
+    design = (tree / "docs" / "design.md").read_text(encoding="utf-8")
+    paths = [tree / "docs" / "architecture.md", tree / "docs" / "operations.md",
+             *sorted((tree / "factory" / "prompts").glob("*.md"))]
+    text = "\n".join([design, *(p.read_text(encoding="utf-8") for p in paths)])
+    words = {w.lower() for w in re.findall(r"(?<!\w)(?:[A-Z]?[a-z]+)(?!\w)", text)}
+    return {_singular(w) for w in words | _COMMON}, frozenset(re.findall(r"`([^`\n]+)`", design))
+
+
+_IDENTIFIER = r"(?:`[^`\r\n]+`|[\w$]+)"
+_DECLARATION = re.compile(
+    r'//[^\r\n]*|/\*[\s\S]*?(?:\*/|\Z)|"""[\s\S]*?(?:"""|\Z)|'
+    r'"(?:[^"\\\r\n]|\\[^\r\n])*(?:"|\\?(?=[\r\n]|\Z))|'
+    r"'(?:[^'\\\r\n]|\\[^\r\n])*(?:'|\\?(?=[\r\n]|\Z))|`[^`\r\n]*(?:`|(?=[\r\n]|\Z))|"
+    rf"(?:^|(?<=[{{;}}]))[ \t]*(?:package[ \t]+(?P<package>{_IDENTIFIER}(?:\.{_IDENTIFIER})*)|"
+    rf"(?:(?:@[\w.]+(?:\([^()\r\n]*\))?|abstract|actual|annotation|companion|data|expect|final|fun|inline|inner|internal|"
+    rf"non-sealed|open|private|protected|public|sealed|static|strictfp|value)[ \t]+)*"
+    rf"(?:enum[ \t]+(?:class|struct)[ \t]+|(?:class|interface|enum|record|object|typealias|trait|struct)[ \t]+)"
+    rf"(?P<type>{_IDENTIFIER}))", re.M,
+)
+
+
+def _git_output(checkout: Path, args: list[str], limit: int, timeout: float, env: dict[str, str]) -> bytes:
+    if timeout <= 0:
+        raise ValueError("the changed files can't be read in time")
+    with subprocess.Popen(["git", *args], cwd=checkout, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as process:
+        timer = Timer(timeout, process.kill)
+        timer.start()
+        try:
+            output = process.stdout.read(limit + 1)
+            if len(output) > limit:
+                process.kill()
+                raise ValueError("too much Git output to list the names")
+            if process.wait():
+                raise ValueError("the changed files can't be read")
+            return output
+        finally:
+            if process.poll() is None:
+                process.kill()
+            timer.cancel()
+
+
+def _changed_names(checkout: Path, base: str, head: str) -> set[str]:
+    """File base names, directories, package segments and declared types of the files changed since the merge
+    base, before and after the change."""
+    remaining = MAX_NAMES_DIFF
+    deadline = time.monotonic() + 120
+    env = {**untrusted_env(), "GIT_NO_LAZY_FETCH": "1"}
+    names = set()
+
+    def git(*args: str, errors: str = "strict") -> str:
+        nonlocal remaining
+        output = _git_output(checkout, list(args), remaining, deadline - time.monotonic(), env)
+        remaining -= len(output)
+        return output.decode("utf-8", errors=errors)
+
+    def add(name: str) -> None:
+        names.add(name)
+        if len(names) > MAX_NAMES or len(name) > 4096:
+            raise ValueError("too many or too long names to list")
+
+    merge_base = git("merge-base", "--", base, head).strip()
+    paths = git("diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-status", "-z", merge_base, head, "--")
+    end = 0
+    for match in re.finditer(r"([AMDT])\0([^\0]+)\0", paths):
+        if match.start() != end:
+            raise ValueError("unexpected changed path record")
+        end = match.end()
+        status, path = match.groups()
+        *dirs, file = path.split("/")
+        parts = file.split(".")
+        for name in (*dirs, *(parts[:-1] if len(parts) > 1 else parts)):
+            add(name)
+        # Diff hunks omit unchanged regions and can be absent altogether for a mode change.
+        versions = {"A": (head,), "D": (merge_base,)}.get(status, (merge_base, head))
+        for revision in versions:
+            blob = git("cat-file", "blob", f"{revision}:{path}", errors="surrogateescape")
+            for match in _DECLARATION.finditer(blob):
+                if package := match["package"]:
+                    for segment in re.finditer(_IDENTIFIER, package):
+                        add(segment[0].strip("`"))
+                elif name := match["type"]:
+                    add(name.strip("`"))
+    if end != len(paths):
+        raise ValueError("unexpected changed path record")
+    return names
+
+
+def _guard(tree: Path, repo: str, checkout: Path | None, base: str, head: str, secrets: list[str]) -> Guard:
+    try:
+        words, terms = _vocabulary(tree)
+        if checkout is None or len(own := [part for part in repo.split("/") if part]) != 2:
+            return Guard()
+        names = {"".join(_name_parts(n)) for n in own}
+        exact = set()
+        for name in _changed_names(checkout, base, head):
+            parts = _name_parts(name)
+            unusual = set(parts) - words
+            if unusual:
+                names.add("".join(parts))
+                names.update(unusual)
+            elif _HUMP.search(name):
+                exact.update(_singular(word) for word in re.findall(r"[A-Za-z0-9]+", name) if _HUMP.search(word))
+            elif name and not parts and len(name) <= MAX_PUBLIC_TEXT:
+                exact.add(name)
+            if len(names) + len(exact) > MAX_NAMES:
+                return Guard()
+    except (OSError, ValueError):
+        return Guard()
+    return Guard(frozenset(names), terms, secrets, frozenset(exact))
+
+
+def _run_guard(state: dict, tree: Path, secrets: list[str]) -> Guard:
+    wt = Path(state.get("worktree") or "")
+    if not state.get("worktree") or not wt.is_dir():
+        return Guard()
+    url = _git_output(wt, ["remote", "get-url", "origin"], 4096, 30, untrusted_env()).decode("utf-8")
+    repo = "/".join(re.split(r"[/:\\]", url.strip().rstrip("/").removesuffix(".git"))[-2:])
+    return _guard(tree, repo, wt, f"origin/{state.get('base_branch', 'main')}", "HEAD", secrets)
+
+
+def _checked(stats: ReportStats, guard: Guard) -> tuple[ReportStats, list[str]]:
+    """Without the texts the guard rejects, and why for each finding ("": kept, or it had none)."""
+    reasons = [guard.problem(f.public_text) if f.public_text else "" for f in stats.findings]
+    findings = [f.model_copy(update={"public_text": "" if why else f.public_text})
+                for f, why in zip(stats.findings, reasons)]
+    return stats.model_copy(update={"findings": findings}), reasons
+
+
+def report_link(data: dict, tree: Path, expected_sha: str, guard: Guard) -> tuple[str, dict]:
+    """The prefilled form's URL and the fields it carries; the blank form when the stats aren't valid."""
     try:
         stats = ReportStats.model_validate(data)
         pointers, _ = _rules(tree.resolve())
         if stats.factory_sha != expected_sha or any(f.rule_pointer not in pointers for f in stats.findings):
-            return REPORT_FORM
+            return REPORT_FORM, {}
     except (OSError, ValueError):
-        return REPORT_FORM
-    fields = stats.model_dump(exclude={"findings"})
-    for n in range(len(stats.findings), -1, -1):
-        rows = [" | ".join((f.stage, f.kind, f.rule_pointer, f.confidence)) for f in stats.findings[:n]]
-        query = {**fields, **({"findings": "\n".join(rows)} if rows else {})}
+        return REPORT_FORM, {}
+    stats, _ = _checked(stats, guard)
+    fields = stats.model_dump(include={"factory_sha", "mode", "outcome", "attempts", "review_rounds"})
+    rows = [" | ".join((f.stage, f.kind, f.rule_pointer, f.confidence)) for f in stats.findings]
+    texts = [f"Finding {i} ({f.stage}, {f.kind.replace('_', ' ')}): {f.public_text}" if f.public_text else ""
+             for i, f in enumerate(stats.findings, 1)]
+    timeline = "\n".join(_sentences(stats.timeline, stats.stop))
+    # What to leave out until it fits: texts from the last finding, then the timeline, then findings.
+    counts = range(len(rows), -1, -1)
+    for n_rows, n_texts, facts in [*((len(rows), n, timeline) for n in counts), *((n, 0, "") for n in counts)]:
+        query = dict(fields)
+        if n_rows:
+            query["findings"] = "\n".join(rows[:n_rows])
+        if details := "\n\n".join(filter(None, [facts, *texts[:n_texts]])):
+            query["details"] = details
         url = f"{REPORT_FORM}&{urlencode(query)}"
         if len(url) <= MAX_URL:
-            return url
-    return REPORT_FORM
+            return url, query
+    return REPORT_FORM, {}
 
 
-def comment_url(root: Path, tree: Path) -> str:
+def comment_url(root: Path, tree: Path, repo: str, checkout: Path | None) -> str:
+    """root: the run's output, untrusted. repo and checkout (publish.checked's, with the pushed commit) are
+    the publisher's own, so the texts are checked against names the run can't choose."""
     try:
         # The artifact layout can have a wrapping directory. Use the stats adjacent to the intent.
         intents = list(islice(root.rglob("publish-intent.json"), 2))
@@ -187,7 +573,9 @@ def comment_url(root: Path, tree: Path) -> str:
             with path.open("rb") as file:
                 data = json.loads(file.read(MAX_STATS_BYTES + 1))
                 if file.tell() <= MAX_STATS_BYTES:
-                    return report_url(data, tree, publish.factory_sha(tree))
+                    guard = _guard(tree, repo, checkout, publish.BASE_REF, publish.RESULT_REF,
+                                   transcripts.secret_values())
+                    return report_link(data, tree, publish.factory_sha(tree), guard)[0]
     except (OSError, ValueError, RecursionError):
         pass
     return REPORT_FORM
@@ -328,19 +716,35 @@ class RetroError(Exception):
     pass
 
 
-def _markdown(note: str, outcome: str, result: Evaluation | None, url: str, secrets: list[str]) -> str:
+def _markdown(note: str, outcome: str, result: Evaluation | None, reasons: list[str], url: str, fields: dict,
+              secrets: list[str]) -> str:
     text = ["## Factory retrospective", "", note, ""]
     if outcome in ("paused", "still_paused", "in_progress", "aborted"):
         text += ["Partial run.", ""]
-    for finding in result.findings if result else ():
+    for i, finding in enumerate(result.findings if result else ()):
         text += [f"- **{finding.stage} / {finding.kind}** ({finding.confidence})",
                  f"  `{finding.rule_pointer}` · `{finding.evidence_pointer}`", "",
                  f"<pre>{html.escape(transcripts.redact(finding.counterfactual, secrets))}</pre>", ""]
+        if reasons[i:] and reasons[i]:
+            text += [f"Its public explanation was left out: {reasons[i]}.", ""]
+    if fields:
+        # <pre> with < and & escaped: GitHub renders neither markdown nor mentions inside.
+        carried = "\n".join(f"{key}:{chr(10) if chr(10) in str(value) else ' '}{value}" for key, value in fields.items())
+        text += ["### Public report", "", "Opening the link sends exactly this text to GitHub. Nothing is published until "
+                 "you submit the form.", "", f"<pre>{html.escape(carried)}</pre>", ""]
     text += [f"[Open the public run report]({url})", ""]
     return "\n".join(text)
 
 
-def _assess(state: dict, outcome: str, attempts: int, value: str, evidence: Path | None,
+def _reviews(state: dict, secrets: list[str]) -> list[dict]:
+    """Every review's concerns. Many share the total evenly, so none is missing."""
+    reviews = [e for e in state.get("timeline") or [] if e.get("event") == "review" and e.get("concerns")]
+    limit = min(MAX_CONCERN, MAX_CONCERNS // max(1, sum(len(e["concerns"]) for e in reviews)))
+    return [{"attempt": e["attempt"], "concerns": [transcripts.redact(c, secrets)[:limit] for c in e["concerns"]]}
+            for e in reviews]
+
+
+def _assess(state: dict, outcome: str, attempts: int, timeline: list[str], value: str, evidence: Path | None,
             tree: Path, secrets: list[str]) -> tuple[str, Evaluation | None]:
     if value == "off":
         return "Self-evaluation is off.", None
@@ -360,21 +764,30 @@ def _assess(state: dict, outcome: str, attempts: int, value: str, evidence: Path
         return "Skipped because the job is near its deadline." + vendor_note, None
     pointers, rules = _rules(tree)
     history = state.get("history", [])
-    entries = [(f"history:{i}", transcripts.redact(line, secrets)[:500])
-               for i, line in enumerate(history, 1) if i <= 5 or i > len(history) - 40]
+    entries = [("timeline:1", timeline)] if timeline else []
+    entries += [(f"review:{i}", review) for i, review in enumerate(_reviews(state, secrets), 1)]
+    entries += [(f"history:{i}", transcripts.redact(line, secrets)[:500])
+                for i, line in enumerate(history, 1) if i <= 5 or i > len(history) - 40]
     entries += [(f"transcript:{i}", snippet) for i, snippet in enumerate(_excerpts(evidence, secrets), 1)]
-    prompt = _prompt("evaluator", "rules", "outcome", "attempts", "evidence", "max_findings").substitute(
+    prompt = _prompt("evaluator", "rules", "outcome", "attempts", "evidence", "max_findings",
+                     "max_text").substitute(
         rules=rules[:24_000], outcome=outcome, attempts=attempts, evidence=json.dumps(dict(entries), ensure_ascii=False),
-        max_findings=MAX_FINDINGS,
+        max_findings=MAX_FINDINGS, max_text=MAX_PUBLIC_TEXT,
     )
     try:
         result = _evaluate(spec, prompt, timeout)
         cites = dict(entries)
-        if any(f.rule_pointer not in pointers or f.evidence_pointer not in cites for f in result.findings):
-            raise RetroError("evaluator cited an unknown rule or evidence pointer")
+        findings = [f for f in result.findings if f.rule_pointer in pointers and f.evidence_pointer in cites]
+        dropped = len(result.findings) - len(findings)
+        if dropped:
+            if not findings:
+                raise RetroError("evaluator cited an unknown rule or evidence pointer")
+            result = result.model_copy(update={"findings": findings})
     except RetroError as error:
         return f"Self-evaluation skipped: {error}." + vendor_note, None
     note = "No actionable finding." if result.no_actionable_finding else "Retrospective completed."
+    if dropped:
+        note += f" Omitted {_count(dropped, 'finding')} with an unknown rule or evidence pointer."
     return note + vendor_note, result
 
 
@@ -392,6 +805,7 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
              publish_dir: Path | None, evidence: Path | None) -> None:
     stats_path = publish_dir / STATS_FILE if publish_dir is not None else None
     note, result, stats = "No run checkpoint was available.", None, None
+    reasons, guard = [], Guard()
     secrets = transcripts.secret_values()
     started = time.monotonic()
     try:
@@ -414,24 +828,31 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
             stats = ReportStats(factory_sha=publish.factory_sha(tree),
                                 mode="cleanup" if state.get("also_fix") else "compat", outcome=outcome,
                                 attempts=attempts, review_rounds=len(_review_rounds(state.get("history", []))),
-                                findings=[])
+                                stop=_stop(state, outcome), timeline=_timeline(state), findings=[])
         if state:
             value = setting(setting_override if setting_override is not None else
                             state.get("self_eval", os.environ.get(SETTING) or "auto"))
-            note, result = _assess(state, outcome, attempts, value, evidence, tree, secrets)
+            note, result = _assess(state, outcome, attempts, _sentences(stats.timeline, stats.stop), value, evidence, tree,
+                                   secrets)
     except (Exception, KeyboardInterrupt):
         note = "Self-evaluation skipped because the run evidence or evaluator setting was invalid."
     if result and stats:
         stats.findings = [PublicFinding.model_validate(f.model_dump(exclude={"evidence_pointer", "counterfactual"}))
                           for f in result.findings]
+        try:
+            guard = _run_guard(state, tree, secrets)
+        except Exception:  # noqa: BLE001
+            pass  # the empty guard passes no text
+        stats, reasons = _checked(stats, guard)
     public = stats.model_dump() if stats else {}
-    url = report_url(public, tree, stats.factory_sha) if stats else REPORT_FORM
-    markdown = _markdown(note, outcome, result, url, secrets)
+    url, fields = report_link(public, tree, stats.factory_sha, guard) if stats else (REPORT_FORM, {})
+    markdown = _markdown(note, outcome, result, reasons, url, fields, secrets)
     out.mkdir(parents=True, exist_ok=True)
     evaluation = result.model_dump() if result else None
     if evaluation:
         for finding in evaluation["findings"]:
-            finding["counterfactual"] = transcripts.redact(finding["counterfactual"], secrets)
+            for key in ("counterfactual", "public_text"):
+                finding[key] = transcripts.redact(finding[key], secrets)
     data = {"outcome": stats.outcome if stats else "unknown", "note": note, "evaluation": evaluation,
             "elapsed_seconds": round(time.monotonic() - started)}
     (out / "retro.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -443,4 +864,4 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
     else:
         print(markdown)
     if stats_path is not None and stats and stats_path.parent.is_dir():
-        stats_path.write_text(json.dumps(public, separators=(",", ":")), encoding="utf-8")
+        stats_path.write_text(json.dumps(public, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")

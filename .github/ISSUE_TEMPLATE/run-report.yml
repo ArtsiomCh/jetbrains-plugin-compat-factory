@@ -4,7 +4,7 @@ labels: [run-report]
 body:
   - type: markdown
     attributes:
-      value: This report is public. Review the prefilled fields and describe the factory behaviour without identifying a private plugin or sharing run logs.
+      value: This report is public. Opening a prefilled link has already sent its text to GitHub, but nothing is published until you submit. Review the prefilled fields, edit or delete anything you don't want public, and describe the factory behaviour without identifying a private plugin or sharing run logs.
   - type: input
     id: factory_sha
     attributes:
@@ -34,7 +34,7 @@ body:
     id: details
     attributes:
       label: What happened?
-      description: Describe the factory behaviour you expected and what happened instead.
+      description: May be prefilled with the run's timeline and an AI-written explanation of each finding. Check both, then add the factory behaviour you expected and what happened instead.
   - type: checkboxes
     id: privacy
     attributes:
