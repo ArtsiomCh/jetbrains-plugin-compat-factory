@@ -16,6 +16,13 @@ def no_gh_target(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_ci_run(monkeypatch):
+    """GitHub sets these on CI, and a PR's provenance records them; tests of that set their own."""
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    monkeypatch.delenv("GITHUB_RUN_ATTEMPT", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def no_real_agents(monkeypatch, tmp_path_factory):
     """A test that misses a patch must not start the real claude or codex: one left on the old
     agents.sh patch ran `claude -p` on the maintainer's login until killed (2026-11-27). The stub's
