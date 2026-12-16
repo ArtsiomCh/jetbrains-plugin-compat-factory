@@ -37,7 +37,8 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
 from factory import prep, publish, selfeval, transcripts
-from factory.agents import SAME_VENDOR_REVIEW_NOTE, ci_reviewer_specs, parse_spec, reviewer_spec, same_vendor_review
+from factory.agents import (SAME_VENDOR_REVIEW_NOTE, agent_spec, ci_reviewer_specs, parse_spec, reviewer_spec,
+                            same_vendor_review)
 from factory.graph import build_graph, transient
 from factory.nodes import detect_target, worktree_path
 from factory.repo_ops import (CLEANUP_KINDS, TRANSCRIPTS_ENV, SetupError, check_origin, default_branch, has_blocking,
@@ -377,14 +378,18 @@ def main() -> int:
                 os.environ.update(ci_reviewer_specs(codex == "true", os.environ))
     # A malformed tier can otherwise fail only after the coder has made commits.
     reviewer_vars = ("FACTORY_REVIEWER", "FACTORY_REVIEWER_FALLBACK", "FACTORY_REVIEWER_DEEP")
-    for var in ("FACTORY_AGENT_FALLBACK", *reviewer_vars):
+    for var in ("FACTORY_AGENT_FALLBACK", "FACTORY_AGENT_RETRY", *reviewer_vars):
         spec = os.environ.get(var)
-        if not spec or (var == "FACTORY_REVIEWER" and spec == "none"):
+        if not spec or (var == "FACTORY_AGENT_RETRY" and os.environ.get("FACTORY_AGENT_CMD")) \
+                or (var == "FACTORY_REVIEWER" and spec == "none"):  # a custom coder ignores the retry spec
             continue
         try:
             vendor, _, _ = parse_spec(spec)
         except ValueError as e:
             ap.error(f"{var}: {e}")
+        if var == "FACTORY_AGENT_RETRY" and vendor != agent_spec().partition(":")[0]:
+            # same_vendor_review and the reviewer tiers assume one coder vendor.
+            ap.error(f"{var} must name the same CLI as FACTORY_AGENT ({agent_spec()}), got {spec}")
         if codex is not None and codex != "true" and var in reviewer_vars and vendor == "codex":
             ap.error(f"{var} requires Codex on CI. Set CODEX_AUTH_JSON or change {var}.")
     if codex is not None and same_vendor_review(reviewer_spec()):

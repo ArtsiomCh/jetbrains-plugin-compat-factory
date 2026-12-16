@@ -32,6 +32,7 @@ def no_real_agents(monkeypatch, tmp_path_factory):
     marker = tmp_path_factory.mktemp("agent-stub") / "reached"
     monkeypatch.setenv("AGENT_STUB_MARKER", str(marker))
     monkeypatch.setenv("PATH", f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.delenv("FACTORY_AGENT_RETRY", raising=False)  # a developer's would change fix's spec
     yield
     if marker.exists():
         pytest.fail(f"the test started the {marker.read_text().strip()} CLI stub; patch the agent call")

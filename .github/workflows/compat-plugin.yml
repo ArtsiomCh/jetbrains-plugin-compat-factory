@@ -454,7 +454,10 @@ jobs:
         env:
           # Not for verify_only, which runs no agent: the build's runner needn't hold it.
           CLAUDE_CODE_OAUTH_TOKEN: ${{ !inputs.verify_only && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
-          FACTORY_AGENT: claude:opus:high
+          FACTORY_AGENT: claude:opus:medium
+          # The coder's spec for an attempt after a failed build or verify, or a revise (a rejected review
+          # doesn't count); the first attempt always runs on FACTORY_AGENT (factory/nodes.py coder_spec).
+          FACTORY_AGENT_RETRY: claude:opus:high
           FACTORY_CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex }}
           FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
           FACTORY_REVIEWER: ${{ vars.FACTORY_REVIEWER }}
@@ -485,7 +488,7 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # As in the factory step: the retrospective discloses a shared vendor.
-          FACTORY_AGENT: claude:opus:high
+          FACTORY_AGENT: claude:opus:medium
           FACTORY_CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex }}
           FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
           FACTORY_TRANSCRIPTS: ${{ runner.temp }}/coder-transcripts

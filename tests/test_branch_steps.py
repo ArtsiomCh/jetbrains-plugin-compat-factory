@@ -597,11 +597,115 @@ def test_coder_quota_picks_the_model_or_skips_the_attempt(branch_worktree, monke
                for h in update["history"])
 
 
-def test_message_recovery_at_the_usage_limit_ends_the_fixing(branch_worktree, monkeypatch):
+@pytest.fixture
+def retry_coder(monkeypatch):
+    """CI's coder: medium first, high after a failed verify or a revise; never the developer's own FACTORY_* settings."""
+    monkeypatch.setenv("FACTORY_AGENT", "claude:opus:medium")
+    monkeypatch.setenv("FACTORY_AGENT_RETRY", "claude:opus:high")
+    monkeypatch.delenv("FACTORY_AGENT_FALLBACK", raising=False)
+    monkeypatch.delenv("FACTORY_AGENT_CMD", raising=False)
+    monkeypatch.delenv("FACTORY_QUOTA_THRESHOLD", raising=False)  # the log names the default
+
+
+BUILD = [{"kind": "build", "text": "compile failed", "source": "gradle"}]
+CLEAN = {"build_ok": True, "problems": []}
+REJECTED = {"verdict": "request_changes", "concerns": ["A.kt:1 wrong"], "summary": "", "model_reviewed": True}
+LEFT = {"kind": "deprecated", "text": "x", "source": "s"}
+
+
+@pytest.mark.parametrize("state, expected", [
+    ({"attempts": 0, "build_ok": False, "problems": BUILD}, "claude:opus:medium"),  # a failing baseline
+    ({"attempts": 1, "build_ok": False, "problems": []}, "claude:opus:high"),  # a failed verify
+    ({"attempts": 1, "build_ok": True, "problems": [{"kind": "compatibility", "text": "x", "source": "s"}]},
+     "claude:opus:high"),
+    ({"attempts": 1, **CLEAN, "review": REJECTED, "reviewed_sha": "abc123", "verified_sha": "abc123"},
+     "claude:opus:medium"),  # a rejection raises nothing
+    ({"attempts": 1, **CLEAN, "decision": {"action": "revise", "note": "n"}}, "claude:opus:high"),
+    ({"attempts": 1, "build_ok": True, "problems": [LEFT], "also_fix": ["deprecated"]},
+     "claude:opus:medium"),  # a cleanup round: usages left is progress
+    ({"attempts": 2, **CLEAN}, "claude:opus:medium"),
+])
+def test_the_retry_spec_follows_a_failed_verify_or_a_revise(retry_coder, state, expected):
+    assert nodes.coder_spec(state) == expected
+
+
+def test_without_the_setting_every_attempt_runs_the_coder(retry_coder, monkeypatch):
+    monkeypatch.delenv("FACTORY_AGENT_RETRY")
+    assert nodes.coder_spec({"attempts": 1, "build_ok": False, "problems": BUILD,
+                             "decision": {"action": "revise", "note": "n"}}) == "claude:opus:medium"
+
+
+def _spec_seen(monkeypatch, write="x\n\ny"):
+    seen = {}
+    agent = _agent(write)
+    monkeypatch.setattr(nodes, "run_coding_agent", lambda *a, spec=None, **k: seen.update(spec=spec) or agent(*a, **k))
+    return seen
+
+
+def test_the_first_attempt_runs_the_coder_though_the_baseline_fails(branch_worktree, monkeypatch, retry_coder):
+    state, wt = branch_worktree
+    seen = _spec_seen(monkeypatch)
+    update = nodes.fix({**state, "build_ok": False, "problems": BUILD})
+    assert seen["spec"] == "claude:opus:medium"
+    assert "Claude quota before agent attempt 1: unknown; coder claude:opus:medium" in update["history"]
+
+
+def test_a_failed_verify_runs_the_retry_spec_and_the_log_says_so(branch_worktree, monkeypatch, retry_coder):
+    state, wt = branch_worktree
+    seen = _spec_seen(monkeypatch)
+    update = nodes.fix({**state, "attempts": 1, "build_ok": False, "problems": BUILD})
+    assert seen["spec"] == "claude:opus:high" and update["attempts"] == 2
+    assert "Claude quota before agent attempt 2: unknown; coder claude:opus:high (retry spec)" \
+        in update["history"]
+
+
+def test_the_retry_spec_reaches_the_coders_command_line(branch_worktree, monkeypatch, retry_coder):
+    state, wt = branch_worktree
+    cmds = []
+    monkeypatch.setattr(agents, "run", lambda cmd, **k: cmds.append(cmd) or (0, "", ""))
+    nodes.fix({**state, "attempts": 1, "build_ok": False, "problems": BUILD})
+    assert cmds[0][cmds[0].index("--model") + 1:cmds[0].index("--effort") + 2] == ["opus", "--effort", "high"]
+
+
+def test_the_quota_fallback_replaces_the_retry_spec(branch_worktree, monkeypatch, retry_coder):
+    state, wt = branch_worktree
+    monkeypatch.setenv("FACTORY_AGENT_FALLBACK", "claude:sonnet:high")
+    monkeypatch.setattr(quota, "claude_quota", lambda: quota.Quota(80, False, "5h 80%"))
+    seen = _spec_seen(monkeypatch)
+    update = nodes.fix({**state, "attempts": 1, "build_ok": False, "problems": BUILD})
+    assert seen["spec"] == "claude:sonnet:high"
+    assert ("Claude quota before agent attempt 2: 5h 80%; coder claude:sonnet:high instead of claude:opus:high "
+            "(at 75% of a window)") in update["history"]
+    monkeypatch.setattr(quota, "claude_quota", lambda: quota.Quota(100, True, "5h 100%, at the limit"))
+    monkeypatch.setattr(nodes, "run_coding_agent", lambda *a, **k: pytest.fail("no attempt at the limit"))
+    update = nodes.fix({**state, "attempts": 1, "build_ok": False, "problems": BUILD})
+    assert "attempts" not in update and update["agent_unavailable"] == "claude usage limit: 5h 100%, at the limit"
+    assert "Agent attempt 2: not started, claude is at its usage limit" in update["history"]
+
+
+@pytest.mark.parametrize("after, spec, attempts", [
+    # review -> fix: a rejected review with a clean verify stays on the coder, in a compat run...
+    ({"attempts": 1, **CLEAN, "review": REJECTED}, "claude:opus:medium", 2),
+    # ... and in a cleanup round
+    ({"attempts": 2, "build_ok": True, "problems": [LEFT], "also_fix": ["deprecated"], "review": REJECTED},
+     "claude:opus:medium", 3),
+    ({"attempts": 2, "build_ok": False, "problems": BUILD, "review": REJECTED}, "claude:opus:high", 3),
+    ({"attempts": 1, **CLEAN, "decision": {"action": "revise", "note": "n"}}, "claude:opus:high", 2),
+])
+def test_the_spec_after_a_rejection_or_a_revise(branch_worktree, monkeypatch, retry_coder, after, spec, attempts):
+    state, wt = branch_worktree
+    seen = _spec_seen(monkeypatch)
+    update = nodes.fix({**state, **after})
+    assert seen["spec"] == spec and update["attempts"] == attempts
+
+
+def test_message_recovery_at_the_usage_limit_ends_the_fixing(branch_worktree, monkeypatch, retry_coder):
     state, wt = branch_worktree
     monkeypatch.setattr(nodes, "run_coding_agent", _agent(None, session="s"))
-    monkeypatch.setattr(nodes, "recover_commit_message", lambda w, s, diff, spec: ("", True))
-    update = nodes.fix(state)
+    recovery_specs = []
+    monkeypatch.setattr(nodes, "recover_commit_message", lambda w, s, diff, spec: recovery_specs.append(spec) or ("", True))
+    update = nodes.fix({**state, "attempts": 1, "build_ok": False, "problems": BUILD})
+    assert recovery_specs == ["claude:opus:high"]
     assert update["agent_unavailable"] == "claude usage limit" and update["work_to_ship"] is False
 
 

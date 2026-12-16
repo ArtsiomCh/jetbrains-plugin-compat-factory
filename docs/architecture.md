@@ -58,9 +58,12 @@ in `gradle.properties` and commits that.
 
 **The fix loop.** `verify` runs `./gradlew buildPlugin test verifyPlugin` (or `verify_cmd`) with the target
 in `compatFactoryTargetIde`, parses the verifier reports into `problems`, and for a cleanup run counts the
-goal usages (`goal_baseline`, `goal_prev`, `goal_count`). `fix` reads the coder's quota, downloads platform
-sources, builds the prompt (`agents.build_fix_prompt`) and runs the coder (`agents.run_coding_agent`). It
-then reads the message, notes and leftovers files the coder wrote, and commits one attempt or discards it.
+goal usages (`goal_baseline`, `goal_prev`, `goal_count`). `fix` calls `coder_spec`, which uses the state
+and the `FACTORY_AGENT` and `FACTORY_AGENT_RETRY` settings without side effects. It selects
+`FACTORY_AGENT_RETRY` when configured and an earlier attempt exists, after a failed build or verify or
+a revise. Otherwise it selects `FACTORY_AGENT`. `fix` reads the coder's quota, downloads platform sources,
+builds the prompt (`agents.build_fix_prompt`) and runs the coder (`agents.run_coding_agent`).
+It then reads the message, notes and leftovers files the coder wrote, and commits one attempt or discards it.
 `review` runs the guards and, unless they fail, a model review (`agents.review_diff`): a full review or a
 focused re-review (`_previous_review`), once, on the model `_pick_reviewer` chose from the quota and the
 coder's `deep-review:` question. The routes loop until the review approves, attempts run out, or the review loop stalls.

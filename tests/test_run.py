@@ -120,6 +120,40 @@ def test_start_writes_the_status_and_pr_to_the_step_output(monkeypatch, tmp_path
     assert out.read_text() == expected
 
 
+@pytest.mark.parametrize("retry, error", [
+    ("gemini:pro:high", "FACTORY_AGENT_RETRY: Unknown agent"),
+    ("codex:gpt-6.2-sol:high", "FACTORY_AGENT_RETRY must name the same CLI as FACTORY_AGENT"),
+])
+def test_a_malformed_retry_spec_or_one_of_another_coder_fails_at_the_start(monkeypatch, capsys, retry, error):
+    monkeypatch.delenv("FACTORY_AGENT_CMD", raising=False)
+    monkeypatch.setenv("FACTORY_AGENT", "claude:opus:medium")
+    monkeypatch.setenv("FACTORY_AGENT_RETRY", retry)
+    monkeypatch.setattr(sys, "argv", ["run.py", "start", "--repo", ".", "--target-build", "263.1"])
+    with pytest.raises(SystemExit) as e:
+        run.main()
+    assert e.value.code == 2 and error in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("custom, retry", [
+    (False, "claude:opus:high"),
+    (True, "codex:gpt-6.2-sol:high"),  # another CLI
+    (True, "gemini:pro:high"),  # malformed as well: a custom coder never runs it
+])
+def test_a_retry_spec_of_the_coders_cli_passes_and_a_custom_coder_skips_the_check(monkeypatch, tmp_path, custom,
+                                                                                 retry):
+    monkeypatch.setenv("FACTORY_AGENT", "claude:opus:medium")
+    if custom:
+        monkeypatch.setenv("FACTORY_AGENT_CMD", "my-agent --task {prompt}")
+    else:
+        monkeypatch.delenv("FACTORY_AGENT_CMD", raising=False)
+    monkeypatch.setenv("FACTORY_AGENT_RETRY", retry)
+    monkeypatch.setattr(run, "detect_target", lambda inp: {
+        "status": "running", "target_build": "263.1", "target_version": "2026.3", "history": []})
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "github_output"))
+    monkeypatch.setattr(sys, "argv", ["run.py", "detect", "--repo", "."])
+    assert run.main() == 0
+
+
 def test_detect_doesnt_retry_a_setup_error(monkeypatch):
     calls = []
     monkeypatch.setattr(run, "detect_target", lambda inp: calls.append(1) or (_ for _ in ()).throw(SetupError("no gh")))

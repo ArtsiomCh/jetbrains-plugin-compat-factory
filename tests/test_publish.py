@@ -156,7 +156,7 @@ def from_prep(monkeypatch, tmp_path, intent, *extra):
 
 @pytest.mark.parametrize(("codex", "verify_only", "main", "deep", "logged"), [
     ("false", False, "claude:opus:high", "claude:opus:xhigh", True),
-    ("true", False, "codex:gpt-6.2-sol:high", "codex:gpt-6.2-astra:medium", False),
+    ("true", False, "codex:gpt-6.2-sol:medium", "codex:gpt-6.2-astra:medium", False),
     ("", True, "", "", False),
 ])
 def test_start_from_prep_configures_ci_reviewer(monkeypatch, tmp_path, capsys, codex, verify_only, main, deep, logged):

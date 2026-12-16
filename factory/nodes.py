@@ -448,6 +448,19 @@ def platform_sources(state) -> dict:
             "history": [f"Platform sources: {found}", *notes]}
 
 
+def coder_spec(state) -> str:
+    """Use FACTORY_AGENT before quota fallback. Switch to FACTORY_AGENT_RETRY when set and an
+    earlier attempt exists, if the last verify found a failed build or a blocking problem, or
+    the maintainer chose revise. A cleanup round after a clean verify is progress."""
+    retry = os.environ.get("FACTORY_AGENT_RETRY")
+    if not retry or not state.get("attempts"):
+        return agent_spec()
+    if (state.get("build_ok") is False or has_blocking(state.get("problems") or [])
+            or (state.get("decision") or {}).get("action") == "revise"):
+        return retry
+    return agent_spec()
+
+
 def fix(state):
     attempt = state.get("attempts", 0) + 1
     msg_file = new_commit_msg_file()
@@ -456,10 +469,13 @@ def fix(state):
     after = MESSAGE_TIMEOUT + budget.VERIFY + budget.REVIEW + budget.PUBLISH  # what an attempt leaves room for
     if not budget.enough(budget.MIN_ATTEMPT + after):  # before the probe and the download spend more
         return _out_of_time(state, f"before agent attempt {attempt}")
+    chosen = coder_spec(state)
     if not os.environ.get("FACTORY_AGENT_CMD"):  # a custom coder's quota is its own business
-        cli = parse_spec(agent_spec())[0]
-        reading = quota.read(agent_spec(), "coder")
-        spec, note = quota.choose(agent_spec(), os.environ.get("FACTORY_AGENT_FALLBACK"), reading)
+        cli = parse_spec(chosen)[0]
+        reading = quota.read(chosen, "coder")
+        spec, note = quota.choose(chosen, os.environ.get("FACTORY_AGENT_FALLBACK"), reading)
+        if chosen != agent_spec() and spec == chosen:  # the retry spec itself, not the quota fallback in its place
+            note += " (retry spec)"
         history.append(f"{cli.capitalize()} quota before agent attempt {attempt}: {reading.text}; coder {note}")
         if reading.limited:
             # A call would only fail. Not an attempt: none was launched, and a resumed run gets the

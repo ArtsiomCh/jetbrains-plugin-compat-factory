@@ -15,7 +15,7 @@ def test_parse_spec():
 
 
 @pytest.mark.parametrize(("available", "main", "deep", "fallback"), [
-    (True, "codex:gpt-6.2-sol:high", "codex:gpt-6.2-astra:medium", "codex:gpt-6-luna:high"),
+    (True, "codex:gpt-6.2-sol:medium", "codex:gpt-6.2-astra:medium", "codex:gpt-6-luna:high"),
     (False, "claude:opus:high", "claude:opus:xhigh", "claude:sonnet:high"),
 ])
 def test_ci_reviewer_defaults(available, main, deep, fallback):

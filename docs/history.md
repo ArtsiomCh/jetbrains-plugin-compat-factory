@@ -26,6 +26,11 @@ the 2026-12-02 cutover.
 
 ## Log
 
+### 2026-12-16: The coder starts at medium effort and retries higher; the main Codex reviewer is medium.
+Why: on CI every coder attempt ran `claude:opus:high`, so a two-line API swap got the effort of a hard migration, and the main Codex review ran `codex:gpt-6.2-sol:high` over a small diff alike. For the retry rule: in hub run 49784420744 the build and tests passed after attempt 1; attempts 2-4, at high effort, answered only review concerns, and the reviewer still had 4 at the end, so effort didn't settle them.
+What: on CI the coder starts at `claude:opus:medium`. An attempt after a failed build or verify, or the maintainer's revise, runs on the new `FACTORY_AGENT_RETRY` (`claude:opus:high`); a review that requested changes raises nothing, and that attempt stays on `FACTORY_AGENT`. The first attempt always runs on `FACTORY_AGENT`, though the baseline build fails, and a cleanup round after a clean verify (usages are still left) is progress, not a failure: it stays on `FACTORY_AGENT`. `nodes.coder_spec` uses the state and the `FACTORY_AGENT` and `FACTORY_AGENT_RETRY` settings without side effects. The quota reading and `FACTORY_AGENT_FALLBACK` then work on the chosen spec, and `FACTORY_AGENT_CMD` ignores both. The log line before an attempt names the spec it runs on and says when it is the retry spec (never "instead of", which the retrospective reads as a quota fallback). `run.py` refuses a malformed retry spec, or one naming another CLI than `FACTORY_AGENT`, at startup; a custom coder skips that check. The main Codex reviewer tier defaults to `codex:gpt-6.2-sol:medium`. Unchanged: the deep and fallback tiers, the Claude-only tiers, the self-evaluation models, the attempt and turn limits. Not measured yet; the risk is that the lower effort costs more attempts, so compare attempts and tokens per PR with earlier runs.
+This departs from the earlier [rule requiring an A/B replay before lowering coder effort](open-items.md#ideas).
+
 ### 2026-12-14: Friction triggers a run retrospective.
 
 Attempts, review concerns and stops can reveal gaps in the factory's rules even when the run never opens

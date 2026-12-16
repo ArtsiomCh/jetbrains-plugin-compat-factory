@@ -241,6 +241,12 @@ def test_retro_runs_after_compute_and_keeps_its_private_output_out_of_publish():
     assert notify["env"]["FACTORY_SELF_EVAL"] == "${{ vars.FACTORY_SELF_EVAL }}"
 
 
+def test_the_coder_starts_at_medium_and_raises_its_effort_only_after_a_failed_verify_or_a_revise():
+    factory = next(s for s in steps("compute") if s.get("id") == "factory")
+    assert factory["env"]["FACTORY_AGENT"] == "claude:opus:medium"
+    assert factory["env"]["FACTORY_AGENT_RETRY"] == "claude:opus:high"
+
+
 def test_plugins_run_one_at_a_time_and_only_when_enabled():
     assert HUB["concurrency"] == {"group": "compat-factory-hub", "cancel-in-progress": False}
     assert HUB["jobs"]["plugins"]["if"] == "vars.FACTORY_HUB_ENABLED == 'true'"

@@ -836,7 +836,7 @@ SAME_VENDOR_REVIEW_NOTE = "reviewer: same vendor as the coder"
 
 def ci_reviewer_specs(codex_available: bool, overrides: Mapping[str, str]) -> dict[str, str]:
     if codex_available:
-        main, deep, fallback = "codex:gpt-6.2-sol:high", "codex:gpt-6.2-astra:medium", "codex:gpt-6-luna:high"
+        main, deep, fallback = "codex:gpt-6.2-sol:medium", "codex:gpt-6.2-astra:medium", "codex:gpt-6-luna:high"
     else:
         main, deep, fallback = "claude:opus:high", "claude:opus:xhigh", "claude:sonnet:high"
     defaults = {"FACTORY_REVIEWER": main, "FACTORY_REVIEWER_DEEP": deep, "FACTORY_REVIEWER_FALLBACK": fallback}

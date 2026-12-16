@@ -160,9 +160,21 @@ clone of intellij-community (larger and slower).
   next (so a wrap-up starts from complete changes); search before reading and read line ranges (each turn
   re-sends the whole context); check with `./gradlew test` and run `verifyPlugin` once before finishing a
   verifier fix. The factory verifies again after every attempt.
+- **Effort follows the try:** an attempt runs on `FACTORY_AGENT`, or on `FACTORY_AGENT_RETRY` when
+  that is set and an earlier attempt exists. The retry spec applies if the last verify found a failed
+  build or a blocking problem, or the maintainer chose revise. A request for changes in review keeps
+  the attempt on `FACTORY_AGENT` after a clean verify. The first attempt always runs on `FACTORY_AGENT`,
+  even if the baseline build fails. When usages targeted for cleanup remain after a clean verify,
+  the next cleanup round stays on `FACTORY_AGENT`. The quota fallback below replaces either spec at its
+  threshold.
+  `FACTORY_AGENT_CMD` ignores both. On CI, `FACTORY_AGENT` is `claude:opus:medium` and
+  `FACTORY_AGENT_RETRY` is `claude:opus:high`. With the retry setting unset, every attempt runs on
+  `FACTORY_AGENT`, as in a local run. The log line before an attempt names the spec it runs on. The retry
+  spec must name the coder's CLI because `same_vendor_review` and the reviewer tiers assume one
+  (`run.py` refuses another at startup).
 
 History: [commit messages][h-1122-messages], [unfinished attempts][h-1127-scope], [wrap-up][h-1128],
-[notes][h-1130].
+[notes][h-1130], [effort follows the try][h-1216-effort].
 
 ## Review
 
@@ -210,7 +222,7 @@ History: [commit messages][h-1122-messages], [unfinished attempts][h-1127-scope]
   coder's unchecked claim, last in the prompt, so a focused re-review may read outside the changed files to
   settle it. An attempt that writes no question, or whose edits are discarded, clears the last one; it isn't
   kept in a paused PR. Full or focused depends on the branch, as above, never on the model.
-- **CI reviewer defaults:** with a Codex login, the main, deep and fallback tiers are `codex:gpt-6.2-sol:high`,
+- **CI reviewer defaults:** with a Codex login, the main, deep and fallback tiers are `codex:gpt-6.2-sol:medium`,
   `codex:gpt-6.2-astra:medium` and `codex:gpt-6-luna:high`. With only a Claude login, they are
   `claude:opus:high`, `claude:opus:xhigh` and `claude:sonnet:high`. A non-empty hub repository variable
   `FACTORY_REVIEWER`, `FACTORY_REVIEWER_DEEP` or `FACTORY_REVIEWER_FALLBACK` overrides its tier.
@@ -263,8 +275,9 @@ History: [normal PRs][h-1120-prs].
   from retrying the build.
 - **Quota back pressure:** before each coder attempt and model review the factory reads that CLI's quota
   ([quota.py](../factory/quota.py)). At the limit the call isn't made. A failed reading changes nothing.
-  - **Coder:** `FACTORY_AGENT_FALLBACK` at `FACTORY_QUOTA_THRESHOLD` percent (default 75) of either window.
-    No pace rule: a weaker coder can take more attempts and spend what the switch saved.
+  - **Coder:** the attempt's spec, `FACTORY_AGENT` or `FACTORY_AGENT_RETRY` ([Coder attempts](#coder-attempts)),
+    with `FACTORY_AGENT_FALLBACK` at `FACTORY_QUOTA_THRESHOLD` percent (default 75) of either window. No pace
+    rule: a weaker coder can take more attempts and spend what the switch saved.
   - **Reviewer** (`reviewer_tier`), using the main reviewer's subscription windows.
     `FACTORY_REVIEWER_FALLBACK` at 95% of either window. The
     deep model only while the 5-hour window is under 85%, the weekly one under 90% and no more than
@@ -272,7 +285,8 @@ History: [normal PRs][h-1120-prs].
     or reset time allows no deep review; a missing 5-hour window leaves the weekly one to decide. The main
     model otherwise.
 
-History: [unavailable AI][h-1129-unavailable], [pace][h-1130], [reviewer tiers][h-1202-tiers].
+History: [unavailable AI][h-1129-unavailable], [pace][h-1130], [reviewer tiers][h-1202-tiers],
+[effort follows the try][h-1216-effort].
 
 ## Pause and resume (CI)
 
@@ -567,6 +581,7 @@ mode and target build, plus the publishing workflow run's id and attempt on GitH
 the PR replaces the marker when it updates the body for the push. A marker that can't be built is
 left out, and the publish log says why.
 
+[h-1216-effort]: history.md#2026-12-16-the-coder-starts-at-medium-effort-and-retries-higher-the-main-codex-reviewer-is-medium
 [h-1211-build]: history.md#2026-12-11-build-and-tool-directories-stay-out-of-commits-a-branch-that-adds-files-there-is-rejected
 [h-1203-template]: history.md#2026-12-03-the-workflow-template-is-deleted-the-docs-describe-only-the-hub
 [h-1202-tiers]: history.md#2026-12-02-the-coder-picks-the-reviews-depth-sol-by-default-astra-for-an-open-question-luna-near-a-limit
