@@ -301,7 +301,8 @@ def test_no_old_mark_without_an_older_branch_or_reports(tmp_path, ides, worktree
 
 
 def test_cleanup_retry_may_revert_a_replacement():
-    concerns = {"review": {"concerns": ["A.kt:3 reruns the processor"]}}
+    concerns = {"review": {"concerns": [{"n": 1, "reviewer": "codex:x", "kind": "correctness",
+                                         "text": "A.kt:3 reruns the processor"}]}}
     usages = [{"kind": "deprecated", "text": "use A", "source": "s"}]
     revert = "revert that call site and leave the usage"
     assert revert in build_fix_prompt({"problems": usages, "also_fix": ["deprecated"], **concerns})

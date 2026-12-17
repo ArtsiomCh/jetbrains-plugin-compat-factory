@@ -85,10 +85,12 @@ A manual run can also remove non-blocking verifier kinds (`also_fix=deprecated`,
 - **Old usages:** a usage that the oldest verified IDE reports too isn't new on the target. Both prompts mark
   it: replace it only with a drop-in that changes nothing callers rely on, else leave it. Marked, not
   filtered, so goal counts, resume and no-progress logic stay the same.
-- **Reverted usages** are listed (marked replaced) so a revert can be given a reason. A revert raises the
-  count, so the run goes to review, not another attempt. If every removed usage is reverted, the count is
-  back at the baseline and the run ends without a PR, dropping any other fixes on the branch: only real
-  progress ships.
+- **Removal rounds end at the review:** attempts remove usages until the review round; after it (and after
+  a maintainer's revise) an attempt answers concerns or repairs the verify, and removes no more.
+- **Reverted usages** are listed (marked replaced) so a revert can be given a reason. Before the round a
+  revert raises the count, so the run goes to review, not another attempt. If every removed usage is
+  reverted, before or by the round's answer, the count is back at the baseline and the run ends without a
+  PR, dropping any other fixes on the branch: only real progress ships.
 - **No overwrites:** besides one hub run at a time ([CI setup](#ci-setup)), the push checks again for
   an open cleanup PR at another commit, so two cleanup runs can't overwrite each other's PR.
 - **No PR:** `nothing_to_fix` (exit 0) or `goal_not_met` (exit 1); neither pushes anything.
@@ -152,6 +154,9 @@ clone of intellij-community (larger and slower).
   required, checked before the factory cuts a long subject or adds its `Factory-Attempt` trailer. If either
   is missing, the built-in claude coder's session is resumed once with no tools and asked for the message;
   otherwise, or for another coder, the edits are discarded. Each attempt stays its own commit, so a reviewer-driven reversal stays visible.
+- **Launched and charged:** every attempt started counts as launched (`attempts`); `max_fix_attempts` limits
+  the charged ones (`charged_attempts`). An attempt a usage limit stopped, whose edits were discarded, isn't
+  charged: the limit wasn't the coder's failure, and the resumed run gets the attempt back.
 - **Working notes:** each attempt keeps notes (platform facts with file:line, callers traced, approaches that
   failed) in a fresh `.factory-notes-<hex>.md`, read and deleted before staging. The next attempt gets them,
   marked unchecked. Why: every attempt started cold and read the same files again. Not kept in a paused PR,
@@ -178,6 +183,9 @@ History: [commit messages][h-1122-messages], [unfinished attempts][h-1127-scope]
 
 ## Review
 
+A run has one review round, after the coder and the verify loop are clean, then one attempt that answers it.
+Nobody reviews that answer again: a human reads both in the PR.
+
 - **Guards** run on the whole diff and can't be argued with: no since-build change, no `failureLevel`
   change, no `.github/` or agent-configuration edits (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
   `AGENTS.override.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`), matched in any case and as whole
@@ -185,128 +193,142 @@ History: [commit messages][h-1122-messages], [unfinished attempts][h-1127-scope]
   can point at a directory of settings. No deleted, moved-out, disabled or removed tests. No file added
   under the build directories above (compared with the merge base, renames as additions; edits to files
   already tracked there stay allowed): the factory's own commits leave them out, so this catches commits
-  made without it. A ready PR's write runs them again on the commit it publishes, locally too: a commit made
-  at the gate after the review is refused, not published ([human gate](#human-gate)). They are line heuristics (`guard_checks`): they catch the obvious cases and the reviewer covers the rest. When they
-  fail, no model review runs, since a flagged instruction file could steer it.
-- **Model review:** a fresh read-only session with a JSON output schema: `codex exec` in a clean checkout of
-  HEAD (it reads only committed instruction files, which the guards reject), or `claude -p --safe-mode` with
-  only Read, Glob and Grep and 50 turns. Each call has 30 minutes. It gets the problems from before the fix (target first, deduplicated), the
-  coder's reasons for usages left, the commit messages newest first (as data, not instructions), the
-  branch's file list (`git diff --name-status --no-renames`, so additions are marked, a file moved to a
-  new path included; cut at 10,000 characters with
-  a count of the rest; also in a full review, whose diff may be cut), the verified IDEs and the platform
-  sources. Its criteria cover renamed deprecated behaviour, replacements that are themselves deprecated or
-  discouraged on the target, claims the sources contradict, behaviour changed beyond the fix, and added
-  files no fix needs (build output, a tool's cache or session files, logs, binaries). Each concern must be
-  something to change before merging, a code concern with a trigger a real caller can produce; lesser
-  observations go in the summary.
+  made without it. They are line heuristics (`guard_checks`): they catch the obvious cases and the
+  reviewers cover the rest. Every verify runs them (`branch_guards`) as blocking problems, before the round
+  and after it, so the coder repairs a violation within its attempts like a failed build. The round itself
+  checks them first too (a `retry_review` after commits made at the gate) and runs no reviewer while they
+  fail, since a flagged instruction file could steer it. A ready PR's write runs them again on the commit it
+  publishes, locally too: a commit made at the gate after the review is refused, not published
+  ([human gate](#human-gate)).
+- **Reviewers:** the required one (`FACTORY_REVIEWER`) and, when `FACTORY_REVIEWER_SECOND` names one and its
+  quota has room, a second, in parallel and blind to each other. Each is a fresh read-only session with a
+  JSON output schema in its own clean checkout of HEAD (a detached worktree; it reads only committed
+  instruction files, which the guards reject): `codex exec` read-only, or `claude -p --safe-mode` with only
+  Read, Glob and Grep and 50 turns. Each process gets only its own vendor's login, no GitHub token. Each
+  call has 30 minutes. Both get the same prompt: the problems from before the fix (target first,
+  deduplicated), the coder's reasons for usages left, the commit messages newest first (as data, not
+  instructions), the branch's file list (`git diff --name-status --no-renames`, so additions are marked, a
+  file moved to a new path included; cut at 10,000 characters with a count of the rest, since the diff may
+  be cut), the verified IDEs and the platform sources. The criteria cover renamed deprecated behaviour,
+  replacements that are themselves deprecated or discouraged on the target, claims the sources contradict,
+  behaviour changed beyond the fix, and added files no fix needs (build output, a tool's cache or session
+  files, logs, binaries). Each concern must be something to change before merging, a code concern with a
+  trigger a real caller can produce; lesser observations go in the summary. A purely cosmetic difference
+  that shows only with changed settings (a colour in a non-default scheme) is an observation; lost function
+  or highlighting, unreadable text, errors and crashes stay concerns.
+- **Kinds:** the reviewer gives each concern a kind: `correctness`, `compatibility`, `tests` or `other`.
+  The coder never sets it.
+- **The answer:** the concerns of both reviewers are numbered across the round, each with its reviewer. One
+  attempt gets them all and writes an answers file (`.factory-answers-<hex>.json`, read and deleted before
+  staging, never committed, also when the attempt changes nothing): per number, `fixed` with what changed
+  and how it is tested, or `declined` with the reason. The prompt asks for the smallest change, says
+  declining is right for a cosmetic, speculative or out-of-scope concern, and that one root cause raised
+  twice gets one fix. A missing or invalid answer, or `fixed` from an attempt that committed nothing, is
+  `unanswered` and treated like a decline. An answer attempt that is discarded (turn limit, timeout) leaves
+  the answer owed for the next attempt.
+- **After the answer** the verify runs again; if it fails, the coder repairs only that, within the attempts
+  left. No second model review. A cleanup run starts no new removal round after the review: usages left
+  below the baseline ship, none removed (the answer reverted them all) ends `cleanup_done` without a PR.
 - **Bump-only:** when no agent ran and the branch's whole change is exactly the factory's version bump, the
-  guards decide alone.
-- **Nothing new, same verdict:** when neither HEAD nor the leftover reasons changed since the last review,
-  its verdict stands. A second look at the same diff could approve what the first rejected.
-- **Focused re-reviews:** after a model review that requested changes, the next gets those concerns, the
-  concerns of re-reviews since the last full one, the branch's file list, the diff since the reviewed commit
-  and the branch's whole change to the files that diff touches. It repeats each unresolved concern, judges
-  what the changes since break, and summarises the whole branch, since the PR shows only the last summary.
-  One exception to its scope: an added file in the branch's list that no fix needs is a concern even if
-  an earlier review saw it.
-  In a cleanup run it rechecks every leftover reason, since the coder may have changed any. A full review instead: the first one, after an approval, after a guard-only
-  rejection, when the reviewed commit left the branch or a merge came in, or when the diffs would exceed
-  60,000 characters.
-- **One review per round, its model picked first:** `FACTORY_REVIEWER` unless the
-  latest attempt's coder left an open question. That is a `deep-review:` line in its notes naming a specific
-  interaction it couldn't settle from the code and that could make the change wrong; size alone doesn't
-  qualify. The coder knows what it couldn't settle, so it picks the depth before the one review, as a caller
-  picks a model before asking; a second review confirming the first would duplicate it. With a question, `FACTORY_REVIEWER_DEEP` reviews when the
-  limits allow it (see quota back pressure below). The question goes to whichever model reviews, as the
-  coder's unchecked claim, last in the prompt, so a focused re-review may read outside the changed files to
-  settle it. An attempt that writes no question, or whose edits are discarded, clears the last one; it isn't
-  kept in a paused PR. Full or focused depends on the branch, as above, never on the model.
-- **CI reviewer defaults:** with a Codex login, the main, deep and fallback tiers are `codex:gpt-6.2-sol:medium`,
-  `codex:gpt-6.2-astra:medium` and `codex:gpt-6-luna:high`. With only a Claude login, they are
-  `claude:opus:high`, `claude:opus:xhigh` and `claude:sonnet:high`. A non-empty hub repository variable
-  `FACTORY_REVIEWER`, `FACTORY_REVIEWER_DEEP` or `FACTORY_REVIEWER_FALLBACK` overrides its tier.
-  Agent runs reject an invalid reviewer spec or a Codex tier without the login at startup.
-  A Claude reviewer still uses a separate read-only session. The PR body discloses a completed model
-  review that shares the coder's vendor.
-- **Diff cap:** a full review sees the first 60,000 characters of the diff (`MAX_DIFF_CHARS`); a larger PR
+  guards decide alone. `FACTORY_REVIEWER=none` does the same for every run.
+- **Second reviewer skipped:** over 50% of its 5-hour or weekly window (`quota.SECOND_MAX`: on CI it shares
+  the coder's subscription), at its usage limit, or when its call fails. The run goes on with the required
+  reviewer; the log and the PR say it was skipped and why.
+- **CI reviewer defaults:** with a Codex login, the required reviewer is `codex:gpt-6.2-sol:medium`, its quota
+  fallback `codex:gpt-6-luna:high`, and the second `claude:opus:medium`. With only a Claude login, the required
+  one is `claude:opus:high`, its fallback `claude:sonnet:high`, and there is no second (`none`): it would share
+  the coder's vendor and subscription. A non-empty hub repository variable `FACTORY_REVIEWER`,
+  `FACTORY_REVIEWER_FALLBACK` or `FACTORY_REVIEWER_SECOND` overrides its default. Agent runs reject an
+  invalid spec or a Codex reviewer without the login at startup. Locally the second reviewer is off unless
+  set. The PR body marks each completed review that shares the coder's vendor.
+- **The PR body** lists each reviewer with its verdict and summary, a skipped one and why, every concern with
+  its reviewer, kind and answer, and the commits made after the review as not seen by a reviewer.
+- **Held drafts:** on CI the finished PR opens ready, unless a `correctness` or `compatibility` concern was
+  declined or left unanswered. Then it is a draft whose first lines say why (outcome `held_as_draft`, not
+  an escalation). A run that isn't clean within its attempts still escalates.
+- **Diff cap:** the reviewers see the first 60,000 characters of the diff (`MAX_DIFF_CHARS`); a larger PR
   has no full-diff model review before the maintainer's.
 
 Not done: Codex's automatic GitHub PR review as the second vendor (it lacked the sources and verifier
-evidence and missed a real problem; removed).
+evidence and missed a real problem; removed). An automatic second look after the answer: it is the loop the
+one round replaced ([one round][h-1217-round]).
 
-History: [platform intent][h-1122-intent], [no Codex PR review][h-1126], [re-review][h-1127-rereview],
-[bump-only][h-1127-usage], [cheaper re-reviewer][h-1130], [reviewer tiers][h-1202-tiers].
+History: [platform intent][h-1122-intent], [no Codex PR review][h-1126], [bump-only][h-1127-usage],
+[reviewer tiers][h-1202-tiers], [one round, two reviewers][h-1217-round].
 
 ## Bounded loops
 
-`max_fix_attempts` (default 5) covers build failures and review concerns alike; then the run escalates as a
-draft PR. A review loop that stops converging escalates earlier: when the last two re-reviews raised no fewer
-concerns than the review before each (`routes.stalled`), more rounds only buy new concerns. Counts, not
-concern identity, since a reviewer rewords what it repeats. A maintainer's revise and a full review start a
-new series. The coder is told to answer each concern with the smallest change: rewritten code is reviewed
-again as new code.
+`max_fix_attempts` (default 5) covers build failures, guard violations and the review's answer alike; then
+the run escalates as a draft PR. Only charged attempts count: one a usage limit stopped and whose edits
+were discarded isn't, so the resumed run gets it back. The review itself is one round, so it can't loop.
 
-History: [5 attempts][h-1129-time], [stall rule][h-1130].
+History: [5 attempts][h-1129-time], [one round][h-1217-round].
 
 ## Human gate
 
 Locally, `human_gate` calls `interrupt()`: the run is checkpointed in SQLite and resumed later with
-`approve`, `revise` (with a note), `reject` or `retry_review`. In CI (`--auto-gate`) there is no interrupt:
-an approved change opens a PR ready for review, and merging it is the gate. Escalations are drafts titled
-`[needs human]`. An `approve` overrides the model's concerns, not the guards: a ready PR whose commit
-fails them (one the maintainer made at the gate) is refused, as CI's checked publishing refuses it. The
-refusal writes nothing and goes back to a new, checkpointed gate that shows why (`publish_refused`); that
-`run.py` call exits 2 with `status=publish_refused`. The next `resume` is answered as any gate: `approve`
-checks the guards again on the new HEAD, and `reject`, `revise` and `retry_review` work as usual. Under
-`--auto-gate` there is no gate to go back to: the refusal ends the run.
+`approve`, `revise` (with a note), `reject` or `retry_review`. The gate shows the same review list as the PR
+body, and why CI would hold the PR as a draft. `revise` runs one attempt on the note, the verify,
+and comes back to the gate without a review; a cleanup starts no new removal round. `retry_review` runs a
+new review round, whose concerns get a new answer. In CI (`--auto-gate`) there is no interrupt: a finished
+change opens a PR, ready or held as a draft ([Review](#review)), and merging it is the gate. Escalations are
+drafts titled `[needs human]`. An `approve` overrides the reviewers' concerns, not the guards: a ready PR
+whose commit fails them (one the maintainer made at the gate) is refused, as CI's checked publishing refuses
+it. The refusal writes nothing and goes back to a new, checkpointed gate that shows why (`publish_refused`);
+that `run.py` call exits 2 with `status=publish_refused`. The next `resume` is answered as any gate:
+`approve` checks the guards again on the new HEAD, and `reject`, `revise` and `retry_review` work as usual.
+Under `--auto-gate` there is no gate to go back to: the refusal ends the run.
 
-History: [normal PRs][h-1120-prs].
+History: [normal PRs][h-1120-prs], [one round][h-1217-round].
 
 ## An unavailable AI never loses the work
 
-- **Reviewer:** any failure of the call or its verdict is caught in `review` and retried once (not a usage
-  limit or a login error). Then the run escalates as a draft, pauses at a usage limit on CI, or stops at the
-  gate locally. It never goes to `fix`, since nothing would check the result. The last review that ran stays
-  for the next re-review. The login available at CI setup determines the default reviewer vendor for the
-  run. A Codex usage limit still pauses the run with Codex as its reviewer.
+- **Required reviewer:** any failure of the call or its verdict is caught in `review` and retried once (not
+  a usage limit or a login error). Then the run escalates as a draft, pauses at a usage limit on CI, or stops
+  at the gate locally; a second reviewer's review of that round is set aside. It never goes to `fix`, since
+  nothing would check the result. An earlier round's record (before a `retry_review`) stays for the PR. The
+  login available at CI setup determines the default reviewer vendor for the run.
+- **Second reviewer:** never stops the run: skipped as above.
 - **Coder:** a usage limit ends the attempts; the routes ship what the branch has. A branch holding only the
   factory's bump ends `agent_unavailable` with no PR or tag, since a bump-only draft would stop scheduled runs
-  from retrying the build.
-- **Quota back pressure:** before each coder attempt and model review the factory reads that CLI's quota
+  from retrying the build. On CI an attempt the limit stopped without a new commit pauses at once, without a
+  verify that would only check the last commit again.
+- **Quota back pressure:** before each coder attempt and review the factory reads that CLI's quota
   ([quota.py](../factory/quota.py)). At the limit the call isn't made. A failed reading changes nothing.
   - **Coder:** the attempt's spec, `FACTORY_AGENT` or `FACTORY_AGENT_RETRY` ([Coder attempts](#coder-attempts)),
     with `FACTORY_AGENT_FALLBACK` at `FACTORY_QUOTA_THRESHOLD` percent (default 75) of either window. No pace
     rule: a weaker coder can take more attempts and spend what the switch saved.
-  - **Reviewer** (`reviewer_tier`), using the main reviewer's subscription windows.
-    `FACTORY_REVIEWER_FALLBACK` at 95% of either window. The
-    deep model only while the 5-hour window is under 85%, the weekly one under 90% and no more than
-    `FACTORY_QUOTA_PACE_SLACK` points (default 10) ahead of the week's even spend. An unknown weekly window
-    or reset time allows no deep review; a missing 5-hour window leaves the weekly one to decide. The main
-    model otherwise.
+  - **Required reviewer** (`reviewer_tier`), on its subscription's windows: `FACTORY_REVIEWER_FALLBACK` at
+    95% of either window, the main spec otherwise.
+  - **Second reviewer** (`second_room`): skipped over 50% of either window.
 
-History: [unavailable AI][h-1129-unavailable], [pace][h-1130], [reviewer tiers][h-1202-tiers],
-[effort follows the try][h-1216-effort].
+History: [unavailable AI][h-1129-unavailable], [reviewer tiers][h-1202-tiers],
+[effort follows the try][h-1216-effort], [one round][h-1217-round].
 
 ## Pause and resume (CI)
 
-On a CI run, a confirmed usage limit with work on the branch (a reviewer at its limit, or a coder at its
-limit with attempts left), or a phase the job has no time for, goes to `pause`: a draft labelled
+On a CI run, a confirmed usage limit with work on the branch (a required reviewer at its limit, or a coder at
+its limit with attempts left), or a phase the job has no time for, goes to `pause`: a draft labelled
 `compat-factory-paused` with a readable note and a hidden state block ([pause.py](../factory/pause.py)):
-target, attempts used, goal baseline, last review, leftover reasons, the AI and its reset time, the first
-pause time and the pushed head. Code isn't in the block: it comes from the branch and is verified and
-reviewed again.
+target, attempts launched and charged, goal baseline, the review round (its commit, reviews, concerns and
+answers, if it ran), leftover reasons, the AI and its reset time, the first pause time and the pushed head.
+Code isn't in the block: it comes from the branch and is verified again. A block written before the round
+field carries none and charges every launched attempt. When the block exceeds its size budget, `pause.render`
+trims review, concern and answer prose (keeping numbers, kinds and statuses) before dropping the round.
 - **Pick-up:** with no new build to check, a nightly run (`--paused due`) takes the oldest paused draft whose
   reset has passed; a manual run without inputs (`--paused any`) takes one at once. The run starts from the
   PR head, merges a moved base in (merged, not rebased, so reviewed commits keep their hashes), verifies, and
-  follows the normal routes with the attempts left. The trigger is the nightly run, not the reset time: the
-  coder's subscription is kept free in the day.
+  follows the normal routes with the attempts left: a round that ran is continued (its owed answer, the
+  verify, publishing), not run again. It runs again when the block has none, when its commit isn't on the
+  branch, or when a base merge came in since, which the round never saw. When a resumed run starts at an
+  older head after an interrupted push, carried answers are dropped so the round's answer is owed again. The trigger is the nightly run,
+  not the reset time: the coder's subscription is kept free in the day.
 - **Publishing a resumed PR** records the commit about to be pushed and this run's progress in the block
-  first, pushes with a lease on the head it started from, then updates title and body, marks it ready, and
-  removes the label last. A run that dies before marking it ready leaves the PR resumable, its push
-  recognised and its attempts counted; one that dies after leaves a finished PR whose label the maintainer
-  removes. When `gh pr ready` fails, the run comments asking the maintainer to mark it ready. A finished PR
-  keeps its hidden block (no run picks an unlabelled PR).
+  first, pushes with a lease on the head it started from, then updates title and body, marks it ready (or
+  leaves a held draft a draft), and removes the label last. A run that dies before marking it ready leaves
+  the PR resumable, its push recognised and its attempts counted; one that dies after leaves a finished PR
+  whose label the maintainer removes. When `gh pr ready` fails, the run comments asking the maintainer to
+  mark it ready. A finished PR keeps its hidden block (no run picks an unlabelled PR).
 - **Hand-over** (a comment that mentions the owner, then the label removed): a merge conflict, a head the
   factory didn't push, a PR retargeted to another base, an unreadable block, more than 7 days paused, or a
   resumed run that would end without a PR. Only while the PR is still an open, labelled draft at the head the
@@ -319,9 +341,10 @@ reviewed again.
   comment (it still gets the comment), or between the final update and the label removal.
 
 Not done: restoring the SQLite checkpoint (it holds the old runner's paths), a branch without a PR (the next
-run overwrites it), authenticating the block (a hand edit can change timing or PR text, not code).
+run overwrites it), authenticating the block (a hand edit can change timing, PR text or the round's record,
+not code).
 
-History: [pause][h-1129-pause].
+History: [pause][h-1129-pause], [one round][h-1217-round].
 
 ## CI job time
 
@@ -412,10 +435,13 @@ git.
 - **Guards:** no push touching `.github/` or agent configuration, drafts included. All guards for a PR marked
   ready.
 - **Pause blocks** are rewritten with prepare's target, the pushed commit, and the first pause's time
-  (prepare's for a pause continued, the publisher's clock for a first one). They carry no review state:
-  the next run would keep a "current" verdict, or re-review only what changed since a rejection, so a
-  resumed run reviews its whole branch. Attempts can't go below what prepare restored. No PR text may hold
-  another state marker, since removing one block can join text into another.
+  (prepare's for a pause continued, the publisher's clock for a first one). A review round in the block
+  is kept but marked untrusted: the compute job wrote it, and nothing here proves a reviewer did. The
+  resumed run continues from it, and its PR says the round's record came back through the block. Dropping
+  it instead would make every resumed branch reviewed twice, the loop the one round replaced, and a forged
+  round can only claim what a tampered run could publish itself (the guards still run, and the merge stays
+  the maintainer's). Launched and charged attempts can't go below what prepare restored. No PR text may
+  hold another state marker, since removing one block can join text into another.
 - **Limits:** title and texts within GitHub's limits, and a title without control characters. The log line
   and label text are the publisher's own, the body goes to gh on stdin (a failed command's line is in its
   error), a refusal prints as one line, and gh's repository comes from the record (`GH_REPO`).
@@ -535,30 +561,32 @@ History: [template][h-1120-template], [Windows][h-1120-windows], [detect first][
 
 Each coder attempt logs its turns, minutes, tokens per model and a tool count; each review its tokens (and
 for Codex its command count); each verify its minutes. Usage goes on a history entry's second line, so the
-PR body's log shows only the outcome. The coder's session transcripts, discarded attempts' edits and the
-Codex reviewer's event streams go to a `coder-transcripts-*` artifact per plugin for 7 days, known secret values
-redacted ([operations](operations.md#see-what-the-coder-and-the-reviewer-did-on-ci)).
+PR body's log shows only the outcome. The coder's session transcripts, discarded attempts' edits, the
+Codex reviewers' event streams and the Claude reviewers' sessions (`review-<attempt>-<required|second>/`)
+go to a `coder-transcripts-*` artifact per plugin for 7 days, known secret values redacted ([operations](operations.md#see-what-the-coder-and-the-reviewer-did-on-ci)).
 
 History: [usage][h-1127-usage], [transcripts][h-1128].
 
 ## Self-evaluation
 
 A retrospective looks for factory behaviour that caused avoidable friction. It runs after two or more
-fix attempts in this run, an escalation, fallback, stall, budget stop, pause, failure, review concerns,
-or a maintainer revision. Only this run's review rounds count: a resume's restored review and
-concern counts belong to the paused run. A clean run records that it was skipped without calling an
+fix attempts in this run, an escalation, fallback, a failed second reviewer, budget stop, pause, failure,
+review concerns, a held draft, or a maintainer
+revision. Only this run's review rounds count: a resume's restored round belongs to the paused run. A clean run records that it was skipped without calling an
 evaluator. Verify-only and a cancelled factory step skip the retrospective, and a missing checkpoint
 leaves a note without a model call. A paused result is partial, and a CI resume evaluates its own
 history and new attempts.
 
 The nodes record the run's facts as they go, in the state's `timeline`: each attempt's coder spec, result,
 changed lines (its own and the whole branch's) and the quota read before it; each verify's blocking problem
-count; each review's reviewer, verdict, concerns and quota. An attempt can have several reviews. The
-retrospective adds why the run stopped, one of a fixed set of reasons taken from the state fields that
-routed it there. A checkpoint from before the timeline evaluates without it.
+count; each reviewer's role, verdict, concerns and quota (a skipped second reviewer too); and the answer
+attempt's fixed, declined and unanswered counts. A round has one or two reviews; a `retry_review` adds
+another round. The retrospective adds why the run stopped, one of a fixed set of reasons taken from the
+state fields that routed it there (`held_concerns` for a held draft). A checkpoint
+from before the timeline evaluates without it.
 
-The evaluator gets the timeline and every review's concerns, each up to 1000 characters and evenly shortened
-when together they pass 24,000, then bounded excerpts from the checkpoint history and available transcripts,
+The evaluator gets the timeline and every review's concerns with the answers they got, each up to 1000
+characters and evenly shortened when together they pass 24,000, then bounded excerpts from the checkpoint history and available transcripts,
 plus factory rule excerpts. The prompt asks first whether an earlier attempt was good enough to ship, whether
 the concerns behind later attempts affected users with default settings, and whether the change kept
 growing. It treats run evidence as untrusted data and runs with stripped GitHub
@@ -620,6 +648,7 @@ mode and target build, plus the publishing workflow run's id and attempt on GitH
 the PR replaces the marker when it updates the body for the push. A marker that can't be built is
 left out, and the publish log says why.
 
+[h-1217-round]: history.md#2026-12-17-one-review-round-with-two-reviewers-replaces-the-review-loop
 [h-1216-effort]: history.md#2026-12-16-the-coder-starts-at-medium-effort-and-retries-higher-the-main-codex-reviewer-is-medium
 [h-1211-build]: history.md#2026-12-11-build-and-tool-directories-stay-out-of-commits-a-branch-that-adds-files-there-is-rejected
 [h-1203-template]: history.md#2026-12-03-the-workflow-template-is-deleted-the-docs-describe-only-the-hub
@@ -635,7 +664,6 @@ left out, and the publish log says why.
 [h-1129-unavailable]: history.md#2026-11-29-an-unavailable-ai-never-loses-the-runs-work-quota-readings-switch-to-cheaper-models
 [h-1128]: history.md#2026-11-28-a-capped-attempt-is-resumed-once-to-finish-the-cap-is-160-turns-the-coders-transcripts-are-kept
 [h-1127-notify]: history.md#2026-11-27-a-new-pr-gets-a-comment-from-github-actionsbot-that-mentions-the-repo-owner
-[h-1127-rereview]: history.md#2026-11-27-a-re-review-gets-the-previous-concerns-and-what-changed-since-not-the-whole-branch
 [h-1127-usage]: history.md#2026-11-27-runs-log-their-token-usage-the-coder-leaves-the-final-verify-to-the-factory-a-bump-only-change-gets-no-model-review
 [h-1127-scope]: history.md#2026-11-27-runs-stay-on-the-task-they-were-started-for-every-commit-says-what-and-why
 [h-1126]: history.md#2026-11-26-no-codex-github-review-of-the-factorys-pr

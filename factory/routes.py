@@ -6,26 +6,45 @@ from .repo_ops import goal_texts, has_blocking, reason_for
 # 3 ran out on a deprecated cleanup with real concerns left (2026-11-29); the job's
 # time guard (budget.py) keeps 5 within its 6 hours by pausing what doesn't fit.
 DEFAULT_MAX_FIX_ATTEMPTS = 5
+# Chosen by the reviewer (agents.Concern), never the coder. One of the first two declined or unanswered
+# holds the PR as a draft (nodes.held_reason).
+CONCERN_KINDS = ("correctness", "compatibility", "tests", "other")
+HOLDING_KINDS = CONCERN_KINDS[:2]
+ANSWER_STATUSES = ("fixed", "declined", "unanswered")
 
 
-STALL_REVIEWS = 3
+def round_done(state) -> bool:
+    """The run's one review round ran (nodes.review); a retry_review clears it for a new one."""
+    return bool(state.get("review"))
 
 
-def stalled(state) -> str:
-    """The reviews stopped converging: the last two re-reviews raised no fewer concerns than the review
-    before each. A cleanup's reviews (2026-11-28..30) raised 3, 3, 3, 4 as the coder rewrote the same
-    searcher each round, mostly new concerns each time, and used all 5 attempts and as many Astra reviews.
-    Counts, not concern identity: a reviewer rewords what it repeats. Returns the counts for the
-    maintainer ("3, 3, 3"), "" while the reviews converge."""
-    counts = state.get("concern_counts") or []
-    last = counts[-STALL_REVIEWS:]
-    if len(last) == STALL_REVIEWS and all(b >= a for a, b in zip(last, last[1:])):
-        return ", ".join(map(str, last))
-    return ""
+def owes_answer(state) -> bool:
+    """The round raised concerns, and no attempt has answered them yet (nodes.fix)."""
+    return bool((state.get("review") or {}).get("concerns")) and state.get("answers") is None
+
+
+def removal_round(state) -> bool:
+    """A cleanup still removes usages: not after the review round, nor after a maintainer's revise."""
+    return not round_done(state) and not state.get("revised")
+
+
+def answer_of(state, n: int) -> dict:
+    """{"status": fixed | declined | unanswered, "text"} for concern n."""
+    return (state.get("answers") or {}).get(str(n)) or {"status": "unanswered", "text": ""}
+
+
+def open_concerns(state) -> list[dict]:
+    """The round's correctness and compatibility concerns that weren't fixed."""
+    return [c for c in (state.get("review") or {}).get("concerns") or []
+            if c.get("kind") in HOLDING_KINDS and answer_of(state, c["n"])["status"] != "fixed"]
 
 
 def _within_budget(state) -> bool:
-    return state.get("attempts", 0) < state.get("max_fix_attempts", DEFAULT_MAX_FIX_ATTEMPTS)
+    """Charged attempts: one a usage limit stopped and whose edits were discarded isn't (nodes.fix). A state
+    without the count (an old checkpoint or pause block) charges every launched attempt."""
+    charged = state.get("charged_attempts")
+    return (state.get("attempts", 0) if charged is None else charged) < state.get("max_fix_attempts",
+                                                                                 DEFAULT_MAX_FIX_ATTEMPTS)
 
 
 def attempts_left(state) -> bool:
@@ -48,7 +67,7 @@ def _time_up(state) -> str | None:
 
 def _can_pause(state) -> bool:
     """CI only (an interactive run has a human at the gate), and only for a usage limit, which resets:
-    a reviewer that couldn't run, or a coder with attempts left for the resumed run."""
+    a required reviewer that couldn't run, or a coder with attempts left for the resumed run."""
     if not state.get("auto_gate"):
         return False
     if state.get("review_unavailable"):
@@ -60,6 +79,12 @@ def _ends(state, node: str) -> str:
     """A resumed run that would end without a PR (its draft exists) hands the draft over instead, so no
     labelled draft is left behind."""
     return "hand_over" if state.get("resume") else node
+
+
+def _finish(state) -> str:
+    """No interactive gate on CI: merging the PR is the maintainer's gate (nodes.open_pr decides ready or a
+    held draft)."""
+    return "open_pr" if state.get("auto_gate") else "human_gate"
 
 
 def after_detect(state) -> str:
@@ -74,12 +99,29 @@ def after_prepare(state) -> str:
 
 
 def after_fix(state) -> str:
-    """The coder at its usage limit with nothing worth a PR (nodes._work_to_ship): no verify, no draft."""
+    """The coder at its usage limit: nothing worth a PR (nodes._work_to_ship) ends without a draft, and an
+    attempt that left no new commit pauses at once (CI), since a verify would only check the last one again."""
     if stop := _time_up(state):
         return stop
-    if state.get("agent_unavailable") and not state.get("work_to_ship"):
-        return _ends(state, "agent_unavailable")
+    if state.get("agent_unavailable"):
+        if not state.get("work_to_ship"):
+            return _ends(state, "agent_unavailable")
+        if state.get("attempt_result") != "committed" and _can_pause(state):
+            return "pause"
     return "verify"
+
+
+def _after_round(state) -> str:
+    """After the review round: one attempt answers its concerns, then only repairs follow (after_verify). No
+    second round and, in a cleanup, no new removal round: usages left below the baseline ship."""
+    if owes_answer(state):
+        if attempts_left(state):
+            return "fix"
+        if _can_pause(state):
+            return "pause"
+    if state.get("also_fix") and state.get("goal_count", 0) >= state.get("goal_baseline", 0):
+        return _ends(state, "cleanup_done")
+    return _finish(state)
 
 
 def _after_clean_cleanup_verify(state) -> str:
@@ -104,6 +146,8 @@ def after_verify(state) -> str:
         return stop
     problems = state.get("problems", [])
     if state.get("build_ok") and not has_blocking(problems):
+        if not removal_round(state):
+            return _after_round(state)
         if state.get("also_fix"):
             return _after_clean_cleanup_verify(state)
         return "review" if state.get("has_changes", True) else _ends(state, "no_changes")
@@ -119,21 +163,17 @@ def after_verify(state) -> str:
 def after_review(state) -> str:
     if stop := _time_up(state):
         return stop
+    if has_blocking(state.get("problems", [])):
+        # Guards the review found (a retry_review after commits made at the gate): verify's to repair.
+        if attempts_left(state):
+            return "fix"
+        return "escalate" if state.get("auto_gate") else "human_gate"
     if state.get("review_unavailable"):
         # Never fix: nothing would check the result. The maintainer can retry_review at the gate.
         if not state.get("auto_gate"):
             return "human_gate"
         return "pause" if _can_pause(state) else "escalate"
-    review = state.get("review") or {}
-    # A stalled loop goes to the maintainer like spent attempts: more rounds only buy new concerns.
-    if review.get("verdict") == "request_changes" and attempts_left(state) and not stalled(state):
-        return "fix"
-    if state.get("auto_gate"):
-        # No interactive gate: merging the PR is the maintainer's gate.
-        if review.get("verdict") == "approve":
-            return "open_pr"
-        return "pause" if _can_pause(state) else "escalate"
-    return "human_gate"
+    return _after_round(state)
 
 
 def after_gate(state) -> str:

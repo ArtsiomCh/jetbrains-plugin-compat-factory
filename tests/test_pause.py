@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from factory import nodes, pause, publish, quota, routes
+from factory import nodes, pause, publish, quota, repo_ops, routes
 from factory.repo_ops import sh
 
 SHA_A, SHA_B, SHA_C = "a" * 40, "b" * 40, "c" * 40
@@ -13,12 +13,18 @@ NOW = 1_800_000_000.0
 RUN = "e" * 32  # the run's id, in its write's done marker
 
 
+CONCERN = {"n": 1, "reviewer": "codex:sol", "kind": "correctness", "text": "A.kt:1 -->x"}
+ROUND = {"sha": SHA_B, "reviews": [{"reviewer": "codex:sol", "role": "required", "verdict": "request_changes",
+                                    "summary": "s"}],
+         "concerns": [CONCERN], "skipped": "claude:opus: 5h 60% used, over 50%", "guards_only": "", "trusted": True,
+         "answers": None}
+
+
 def block(**over) -> pause.Paused:
-    p = pause.Paused(build="263.1", version="2026.3", channel="release", also_fix=[], attempts=1, role="reviewer",
-                     cli="codex", reason="codex is at its usage limit", resets_at=NOW - 60, paused_at=NOW - 3600,
-                     head=SHA_A, review={"verdict": "request_changes", "summary": "s", "concerns": ["A.kt:1 -->x"],
-                                         "model_reviewed": True}, reviewed_sha=SHA_B,
-                     leftover_reasons={"use B": "none on 233"}, concern_counts=[3, 3])
+    p = pause.Paused(build="263.1", version="2026.3", channel="release", also_fix=[], attempts=2, role="coder",
+                     cli="claude", reason="claude usage limit", resets_at=NOW - 60, paused_at=NOW - 3600,
+                     head=SHA_A, round=json.loads(json.dumps(ROUND)), charged=1,
+                     leftover_reasons={"use B": "none on 233"})
     for k, v in over.items():
         setattr(p, k, v)
     return p
@@ -35,13 +41,22 @@ def test_the_block_round_trips_and_survives_a_comment_end():
     body = body_with(p)
     assert "-->x" not in body.split("<!--", 1)[1].rsplit("-->", 1)[0]  # the concern can't end the comment
     assert pause.parse(body) == p
-    assert pause.parse(pause.with_block(body, pause.render(block(attempts=2)))).attempts == 2  # replaced, not added
+    assert pause.parse(pause.with_block(body, pause.render(block(attempts=3)))).attempts == 3  # replaced, not added
     assert pause.with_block(body, None) == "Paused: ..."
 
 
+def _bad_round(**over):
+    return {"round": {**ROUND, **over}}
+
+
 @pytest.mark.parametrize("bad", [{"build": "x"}, {"attempts": "2"}, {"also_fix": ["nonsense"]}, {"head": "short"},
-                                 {"role": "pm"}, {"review": {"verdict": "maybe"}}, {"leftover_reasons": {"a": 1}},
-                                 {"concern_counts": [1, "2"]}, {"concern_counts": [-1]}])
+                                 {"role": "pm"}, {"leftover_reasons": {"a": 1}}, {"charged": 3}, {"charged": -1},
+                                 {"charged": "1"}, _bad_round(sha="short"), _bad_round(trusted="yes"),
+                                 _bad_round(concerns=[{**CONCERN, "kind": "style"}]),
+                                 _bad_round(concerns=[{**CONCERN, "n": 2}]),
+                                 _bad_round(reviews=[{**ROUND["reviews"][0], "role": "deep"}]),
+                                 _bad_round(answers={"1": {"status": "maybe", "text": ""}}),
+                                 _bad_round(answers={"9": {"status": "fixed", "text": ""}})])
 def test_a_bad_block_is_refused(bad):
     data = {**json.loads(pause.render(block())[len("<!-- compat-factory-state "):-len(" -->")]), **bad}
     with pytest.raises(ValueError):  # as hand-edited: render itself only writes valid blocks
@@ -55,17 +70,44 @@ def test_a_long_body_is_cut_but_keeps_its_block():
     assert len(body) <= pause.MAX_BODY + 50 and pause.parse(body) == block()
 
 
-def test_restore_keys_the_review_as_the_review_node_does():
-    paused = block(review_current=True)
-    paused.review["reviewer"] = "claude:opus:xhigh"
+@pytest.mark.parametrize("answers", [None, {"1": {"status": "declined", "text": "speculative"}}])
+def test_restore_brings_back_the_round_and_what_it_owes(answers):
+    """Paused after the round (owing its answer) or after the answer (verify and publish left)."""
+    paused = block(round={**ROUND, "answers": answers})
     restored = pause.restore(pause.parse(body_with(paused)))
-    assert restored["attempts"] == 1 and restored["review"]["verdict"] == "request_changes"
-    assert restored["review"]["reviewer"] == "claude:opus:xhigh" and restored["review"]["model_reviewed"] is True
-    assert restored["concern_counts"] == [3, 3]  # the stall rule holds across the pause
+    assert (restored["attempts"], restored["charged_attempts"]) == (2, 1)
+    assert restored["reviewed_sha"] == SHA_B and restored["review"]["concerns"] == [CONCERN]
+    assert restored["answers"] == answers and restored["review_trusted"] is True
+    assert routes.round_done(restored) and routes.owes_answer(restored) is (answers is None)
+    assert "guards_only" not in restored["review"]
+
+
+def test_an_older_block_reviews_again_and_charges_every_attempt():
     old = json.loads(pause.render(block())[len("<!-- compat-factory-state "):-len(" -->")])
-    del old["concern_counts"]  # a block written before the field
-    assert pause.parse(f"<!-- compat-factory-state {json.dumps(old)} -->").concern_counts == []
-    assert restored["reviewed"] == SHA_B + json.dumps({"use B": "none on 233"}, sort_keys=True)
+    for key in ("round", "charged"):
+        del old[key]  # a block written before the fields
+    old.update(review={"verdict": "approve", "concerns": [], "summary": "s"}, reviewed_sha=SHA_B,
+               concern_counts=[3, 3])  # the old review fields: ignored
+    restored = pause.restore(pause.parse(f"<!-- compat-factory-state {json.dumps(old)} -->"))
+    assert restored["charged_attempts"] == restored["attempts"] == 2
+    assert "review" not in restored and not routes.round_done(restored)
+
+
+def test_from_state_keeps_the_round_with_its_answers():
+    state = {"target_build": "263.1", "target_version": "2026.3", "attempts": 3, "charged_attempts": 2,
+             "review": {k: v for k, v in ROUND.items() if k not in ("sha", "trusted", "answers")},
+             "reviewed_sha": SHA_B, "answers": {"1": {"status": "fixed", "text": "guarded"}}, "review_trusted": False,
+             "start_problems": [{"kind": "compatibility", "text": "gone", "source": "s"},
+                                {"kind": "deprecated", "text": "not asked for", "source": "s"}],
+             "goal_count": 3}
+    p = pause.from_state(state, role="coder", cli="claude", reason="r", resets_at=None, paused_at=NOW, head=SHA_A)
+    assert p.charged == 2 and p.round["sha"] == SHA_B and p.round["trusted"] is False
+    assert [q["text"] for q in p.start_problems] == ["gone"]
+    restored = pause.restore(pause.parse(body_with(p)))
+    assert restored["answers"] == {"1": {"status": "fixed", "text": "guarded"}} and restored["review_trusted"] is False
+    assert restored["goal_count"] == 3 and restored["start_problems"][0]["text"] == "gone"
+    assert pause.from_state({**state, "review": {}}, role="coder", cli="claude", reason="r", resets_at=None,
+                            paused_at=NOW, head=SHA_A).round is None  # no round yet: the resumed run reviews
 
 
 # ---------------------------------------------------------------- routes
@@ -75,13 +117,25 @@ def test_only_ci_usage_limits_pause():
              "attempts": 1, "build_ok": False, "problems": [{"kind": "compatibility", "text": "x", "source": "s"}]}
     assert routes.after_verify(coder) == "pause"
     assert routes.after_verify({**coder, "attempts": 5}) == "escalate"  # no attempts left to resume with
+    assert routes.after_verify({**coder, "attempts": 5, "charged_attempts": 4}) == "pause"  # one wasn't charged
     assert routes.after_verify({**coder, "auto_gate": False}) == "escalate"
     reviewer = {"auto_gate": True, "review_unavailable": "x", "reviewer_limit": {"cli": "codex"}}
     assert routes.after_review(reviewer) == "pause"
     assert routes.after_review({**reviewer, "reviewer_limit": None}) == "escalate"  # a login or a bad verdict
-    rejected = {"auto_gate": True, "review": {"verdict": "request_changes"}, **coder, "build_ok": True}
-    assert routes.after_review(rejected) == "pause"
-    assert routes.after_review({**rejected, "review": {"verdict": "approve"}}) == "open_pr"
+    raised = {"auto_gate": True, **coder, "build_ok": True, "problems": [],
+              "review": {"concerns": [{"n": 1, "reviewer": "r", "kind": "tests", "text": "t"}]}}
+    assert routes.after_review(raised) == "pause"  # the answer is owed: the resumed run gives it
+    assert routes.after_review({**raised, "review": {"concerns": []}}) == "open_pr"
+
+
+def test_a_coder_stopped_at_its_limit_on_the_last_attempt_pauses_uncharged():
+    """The usage limit stopped attempt 5 and its edits were discarded: not charged, so the resumed run gets
+    it back; no new commit, so no verify first."""
+    state = {"auto_gate": True, "agent_unavailable": "claude usage limit", "coder_limit": {"cli": "claude"},
+             "work_to_ship": True, "attempts": 5, "charged_attempts": 4, "attempt_result": "unfinished"}
+    assert routes.after_fix(state) == "pause"
+    assert routes.after_fix({**state, "charged_attempts": 5}) == "verify"  # charged: nothing to resume with
+    assert routes.after_fix({**state, "attempt_result": "committed"}) == "verify"
 
 
 def test_a_resumed_run_never_ends_without_its_draft():
@@ -125,7 +179,8 @@ def test_a_due_paused_pr_resumes_with_its_state(picking):
     prs.extend([pr(5, block(resets_at=NOW + 600)), pr(6, draft=False), pr(7)])
     update = nodes.detect_target(state)
     assert update["status"] == "running" and update["resume"] == {"number": 7, "url": prs[2]["url"], "head": SHA_A}
-    assert update["branch"] == "compat/263.1" and update["attempts"] == 1 and update["resume_heads"] == [SHA_A]
+    assert update["branch"] == "compat/263.1" and update["attempts"] == 2 and update["resume_heads"] == [SHA_A]
+    assert update["charged_attempts"] == 1 and update["reviewed_sha"] == SHA_B
     assert "PR 5" not in str(update)  # its limit hasn't reset
     assert nodes.detect_target({**state, "resume_mode": "any"})["resume"]["number"] == 5  # a manual run: at once
     assert nodes.detect_target({**state, "resume_mode": ""})["status"] == "already_handled"  # not asked to
@@ -220,6 +275,31 @@ def test_someone_elses_push_hands_over_but_a_recorded_one_resumes(paused_branch)
     assert "hand_over" not in update and update["resume"]["head"] == pushed
 
 
+def test_a_resume_keeps_a_round_that_still_covers_the_branch(paused_branch):
+    state, checkout, head = paused_branch
+    reviewed = {**state, "review": {"concerns": []}, "reviewed_sha": head, "answers": {}}
+    update = nodes.prepare_worktree(reviewed)
+    assert "review" not in update and "base_merged" not in update
+
+
+def test_a_base_merged_in_since_the_round_runs_it_again(paused_branch):
+    state, checkout, head = paused_branch
+    (checkout / "B.kt").write_text("val b = 2\n")
+    git(checkout, "commit", "-qam", "upstream")
+    git(checkout, "push", "-q", "origin", "main")
+    update = nodes.prepare_worktree({**state, "review": {"concerns": []}, "reviewed_sha": head, "answers": {}})
+    assert update["base_merged"] and update["review"] == {} and update["answers"] is None
+    assert "The review round runs again: the review round saw the branch before main was merged in" in update["history"]
+    assert not routes.round_done({**state, **update})
+
+
+def test_a_round_of_a_commit_off_the_branch_runs_again(paused_branch):
+    state, checkout, head = paused_branch
+    update = nodes.prepare_worktree({**state, "review": {"concerns": []}, "reviewed_sha": SHA_C, "answers": {}})
+    assert update["review"] == {} and update["reviewed_sha"] == ""
+    assert any("isn't on the branch" in h for h in update["history"])
+
+
 # ---------------------------------------------------------------- publishing
 
 @pytest.fixture
@@ -239,8 +319,8 @@ def paused_state(**over):
     state = {"worktree": ".", "branch": "compat/263.1", "base_branch": "main", "target_build": "263.1",
              "target_version": "2026.3", "auto_gate": True, "attempts": 1, "history": [], "run_id": RUN,
              "review_unavailable": "codex is at its usage limit", "reviewer_limit": {"cli": "codex", "resets_at": NOW},
-             "review": {"verdict": "request_changes", "concerns": ["c"], "summary": "s", "model_reviewed": True},
-             "reviewed_sha": SHA_B}
+             "review": {k: v for k, v in ROUND.items() if k not in ("sha", "trusted", "answers")},
+             "reviewed_sha": SHA_B, "answers": None}
     return {**state, **over}
 
 
@@ -311,7 +391,7 @@ def test_the_recorded_progress_survives_a_crash_after_the_push(gh, monkeypatch):
     nodes.open_pr(state)
     recorded = pause.parse(gh[0][2]["body"])
     assert (recorded.head, recorded.pending_head, recorded.attempts) == (SHA_A, SHA_C, 2)  # this run's attempts
-    assert (recorded.role, recorded.paused_at) == ("reviewer", NOW - 3600)  # the pause it came from
+    assert (recorded.role, recorded.paused_at) == ("coder", NOW - 3600)  # the pause it came from, the first one
 
 
 @pytest.mark.parametrize("node, over", [
@@ -331,7 +411,8 @@ def test_a_recorded_resumed_write_does_what_the_node_would(gh, monkeypatch, tmp_
     state = paused_state(resume={"number": 9, "url": "u", "head": SHA_A}, attempts=2, also_fix=["deprecated"],
                          branch="compat-cleanup/263.1", leftover_reasons={"use <A>": "kept: no successor on 233, é"},
                          start_problems=[{"kind": "deprecated", "text": "use <A>", "source": "s"}],
-                         goal_baseline=3, goal_count=2, goal_prev=None, concern_counts=[3, 2], **over)
+                         goal_baseline=3, goal_count=2, goal_prev=None, charged_attempts=1,
+                         answers={"1": {"status": "declined", "text": "not <ours>"}}, **over)
     direct = getattr(nodes, node)(state)
     calls, gh[:], pushed = list(gh), [], list(pushes)
     pushes.clear()
@@ -439,27 +520,61 @@ def test_a_hand_over_of_a_pr_that_changed_hands_writes_nothing(gh, paused_pr, ch
 
 
 def test_the_block_stays_within_its_budget():
+    many = [{**CONCERN, "n": n, "text": "e" * 2000} for n in range(1, 51)]
     huge = block(leftover_reasons={f"use {i}": "r" * 2000 for i in range(200)},
-                 earlier_concerns=["e" * 2000] * 50, start_problems=[{"kind": "deprecated", "text": "t" * 300,
-                                                                      "source": "s"}] * 60)
+                 round={**ROUND, "concerns": many, "answers": {str(n): {"status": "declined", "text": "d" * 2000}
+                                                               for n in range(1, 51)}},
+                 start_problems=[{"kind": "deprecated", "text": "t" * 300, "source": "s"}] * 60)
     rendered = pause.render(huge)
     assert len(rendered) <= pause.BLOCK_BUDGET
     p = pause.parse(f"x\n\n{rendered}")
-    assert p.head == SHA_A and p.attempts == 1 and p.earlier_concerns == [] and p.start_problems == []
+    # The round goes before the reasons: without it the resumed run only reviews again.
+    assert p.head == SHA_A and p.attempts == 2 and p.round is None and p.start_problems == []
 
 
-def test_a_review_of_other_reasons_isnt_kept():
-    state = {"target_build": "263.1", "target_version": "2026.3", "attempts": 1, "leftover_reasons": {"u": "new"},
-             "review": {"verdict": "request_changes", "concerns": ["c"]}, "reviewed_sha": SHA_B,
-             "reviewed": SHA_B + json.dumps({"u": "old"}, sort_keys=True),
-             "start_problems": [{"kind": "compatibility", "text": "gone", "source": "s"},
-                                {"kind": "deprecated", "text": "not asked for", "source": "s"}],
-             "goal_count": 3}
-    p = pause.from_state(state, role="reviewer", cli="codex", reason="r", resets_at=None, paused_at=NOW, head=SHA_A)
-    assert not p.review_current and [q["text"] for q in p.start_problems] == ["gone"]
-    restored = pause.restore(p)
-    assert "reviewed" not in restored and restored["review"]["verdict"] == "request_changes"
-    assert restored["goal_count"] == 3 and restored["start_problems"][0]["text"] == "gone"
+def test_no_concern_is_dropped_alone():
+    """Concern 51 holds the draft: the block keeps it, or drops the whole round (reviewed again)."""
+    many = [{**CONCERN, "n": n, "kind": "other", "text": "e"} for n in range(1, 52)]
+    many[50]["kind"] = "correctness"
+    answers = {str(n): {"status": "declined", "text": "d"} for n in range(1, 51)}
+    restored = pause.restore(pause.parse(body_with(block(round={**ROUND, "concerns": many, "answers": answers}))))
+    assert [c["n"] for c in routes.open_concerns(restored)] == [51]
+    huge = [{**CONCERN, "n": n} for n in range(1, 1001)]
+    assert pause.parse(body_with(block(round={**ROUND, "concerns": huge}))).round is None
+
+
+def test_a_large_round_is_shortened_before_it_is_dropped():
+    many = [{**CONCERN, "n": n, "text": "e" * 1400} for n in range(1, 13)]
+    answers = {str(n): {"status": "declined", "text": "d" * 1000} for n in range(1, 13)}
+    rendered = pause.render(block(round={**ROUND, "concerns": many, "answers": answers}))
+    assert len(rendered) <= pause.BLOCK_BUDGET
+    restored = pause.restore(pause.parse(rendered))
+    assert len(restored["review"]["concerns"]) == len(restored["answers"]) == 12
+    assert len(restored["review"]["concerns"][0]["text"]) == 600
+    assert [c["n"] for c in routes.open_concerns(restored)] == list(range(1, 13))
+
+
+def test_an_interrupted_push_leaves_its_answers_owed(gh, paused_branch, monkeypatch):
+    """Publish writes the body, answers included, before the push: a run that dies between them must not
+    take those answers for the old head."""
+    state, checkout, head = paused_branch
+
+    def no_push(cmd, **k):
+        raise RuntimeError("push failed")
+
+    monkeypatch.setattr(publish, "sh", no_push)
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: pr(9, block(head=head), head=head))
+    with pytest.raises(RuntimeError, match="push failed"):
+        nodes.open_pr(paused_state(resume={"number": 9, "url": "u", "head": head}, review_unavailable="",
+                                   reviewer_limit=None, reviewed_sha=head,
+                                   answers={"1": {"status": "fixed", "text": "unpushed"}}))
+    body = gh[0][2]["body"]
+    assert pause.parse(body).round["answers"]["1"]["text"] == "unpushed"
+    monkeypatch.setattr(nodes, "head_sha", repo_ops.head_sha)  # gh's fake
+    resumed = {**state, **nodes._resume_update(pr(9, body=body, head=head), "main", NOW, any_time=False)}
+    resumed.update(nodes.prepare_worktree(resumed))
+    assert "hand_over" not in resumed and resumed["reviewed_sha"] == head and resumed["review"]["concerns"]
+    assert resumed["answers"] is None and routes.owes_answer(resumed)
 
 
 def test_a_resume_on_the_counted_commit_keeps_that_comparison(paused_branch):

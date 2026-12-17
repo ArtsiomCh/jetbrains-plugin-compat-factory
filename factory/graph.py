@@ -6,6 +6,7 @@ prepare_worktree -> hand_over (a paused draft someone pushed to, or whose base c
 verify  -> review | no_changes (clean, nothing committed) | fix (problems, attempts left)
            | escalate (out of attempts) | cleanup_done (also_fix: nothing to fix, or no progress)
            | pause (CI: the coder at its usage limit) | hand_over (a resumed run ending without a PR)
+           | open_pr (CI) / human_gate (local) once the review round is done or after a revise
 fix     -> verify | agent_unavailable (coder at its usage limit, nothing worth a PR)
 fix / verify / review -> pause | out_of_time (CI: not enough of the job's 6 hours left for the next phase)
 review  -> human_gate | fix (reviewer/guard concerns) | open_pr / escalate / pause (auto_gate;
@@ -65,7 +66,8 @@ def build_graph() -> StateGraph:
     g.add_conditional_edges("prepare_worktree", routes.after_prepare, ["bump_versions", "hand_over"])
     g.add_edge("bump_versions", "verify")
     g.add_conditional_edges("verify", routes.after_verify, ["review", "no_changes", "fix", "escalate", "cleanup_done",
-                                                            "pause", "hand_over", "out_of_time"])
+                                                            "pause", "hand_over", "out_of_time", "open_pr",
+                                                            "human_gate"])
     g.add_conditional_edges("fix", routes.after_fix, ["verify", "agent_unavailable", "hand_over", "pause", "out_of_time"])
     g.add_conditional_edges("review", routes.after_review, ["fix", "human_gate", "open_pr", "escalate", "pause",
                                                             "hand_over", "out_of_time"])

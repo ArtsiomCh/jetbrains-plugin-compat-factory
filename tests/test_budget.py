@@ -72,6 +72,7 @@ def test_a_verify_that_exits_124_itself_is_a_build_failure(monkeypatch, tmp_path
     monkeypatch.setattr(nodes, "sh", lambda cmd, timeout, **k: (TIMEOUT_RC, "my own timeout wrapper gave up"))
     monkeypatch.setattr(nodes, "head_sha", lambda wt: "h")
     monkeypatch.setattr(nodes, "commits_ahead", lambda wt, b: 1)
+    monkeypatch.setattr(nodes, "branch_guards", lambda wt, b: [])
     update = nodes.verify({"worktree": str(tmp_path), "verify_cmd": ["x"], "target_build": "263.1", "base_branch": "main"})
     assert "out_of_time" not in update and update["build_ok"] is False
 
@@ -101,12 +102,10 @@ def test_a_review_that_cant_finish_isnt_started(monkeypatch, tmp_path):
     monkeypatch.setattr(nodes, "_work_to_ship", lambda s: True)
     monkeypatch.setattr(nodes, "head_sha", lambda wt: "h")
     monkeypatch.setattr(nodes, "_is_factory_bump", lambda s, b: False)
-    monkeypatch.setattr(nodes, "_previous_review", lambda s, b: None)
-    monkeypatch.setattr(nodes, "sh", lambda cmd, **k: (0, "diff --git a/A.kt b/A.kt\n+val a = 2\n"))
-    monkeypatch.setattr(nodes, "sh_stdout", lambda cmd, **k: " A.kt | 2 +-")
-    monkeypatch.setattr(nodes, "added_paths", lambda wt, range_: [])
+    monkeypatch.setattr(nodes, "branch_guards", lambda wt, b: [])
+    monkeypatch.setattr(nodes.quota, "read", lambda spec, role="": nodes.quota.Quota())
     monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
-    monkeypatch.setattr(nodes, "review_diff", lambda *a, **k: pytest.fail("no review"))
+    monkeypatch.setattr(nodes, "run_reviewer", lambda *a, **k: pytest.fail("no review"))
     minutes_left(monkeypatch, 30)
     update = nodes.review({"worktree": str(tmp_path), "attempts": 1, "auto_gate": True})
     assert update["out_of_time"] and "review" not in update

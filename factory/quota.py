@@ -1,7 +1,7 @@
-"""Subscription quota readings for the coder's claude and the reviewer's codex, and the model switch
-they drive: the coder uses FACTORY_AGENT_FALLBACK at FACTORY_QUOTA_THRESHOLD percent of any window; the
-reviewer picks a tier (reviewer_tier). At the limit no call is made at all (the caller treats the AI as
-unavailable). A reading that fails is unknown and changes nothing. Neither probe spends a coding turn's
+"""Subscription quota readings for the coder and the reviewers, and the model switch they drive: the
+coder uses FACTORY_AGENT_FALLBACK at FACTORY_QUOTA_THRESHOLD percent of any window; the required reviewer
+its fallback near a limit (reviewer_tier); the second reviewer is skipped over SECOND_MAX (second_room).
+At the limit no call is made at all (the caller treats the AI as unavailable). A reading that fails is unknown and changes nothing. Neither probe spends a coding turn's
 worth of quota."""
 from __future__ import annotations
 
@@ -28,7 +28,6 @@ class _Window:
     used: float
     resets_at: float | None
     at_limit: bool
-    minutes: float | None = None  # the window's length
 
 
 @dataclass
@@ -37,8 +36,7 @@ class Quota:
     limited: bool = False      # a window is at its limit: a call would fail
     text: str = "unknown"      # for the run log, e.g. "5h 92%, 7d 40%"
     resets_at: float | None = None  # epoch seconds when every window at its limit has reset
-    long: tuple[tuple[str, _Window], ...] = ()  # the windows of a day or more, for the pace rule
-    windows: tuple[tuple[str, _Window], ...] = ()  # all of them, for reviewer_tier
+    windows: tuple[tuple[str, _Window], ...] = ()
 
 
 def _env_float(name: str, default: float) -> float:
@@ -55,30 +53,6 @@ def percentages(reading: Quota) -> dict[str, int]:
 
 def threshold() -> float:
     return _env_float("FACTORY_QUOTA_THRESHOLD", DEFAULT_THRESHOLD)
-
-
-# Points a long window's use may run ahead of an even spend over the window. The weekly window is the
-# one a night of attempts and reviews can empty for days; a 5-hour one refills before the next run.
-DEFAULT_PACE_SLACK = 10
-PACE_MIN_MINUTES = 24 * 60
-
-
-def pace_slack() -> float:
-    return _env_float("FACTORY_QUOTA_PACE_SLACK", DEFAULT_PACE_SLACK)
-
-
-def ahead_of_pace(reading: Quota, now: float | None = None) -> str:
-    """'7d 79% used at 53% of its window' for the first long window used faster than evenly by more
-    than pace_slack(); "" when none is (or its reset time is unknown)."""
-    now = time.time() if now is None else now
-    for name, w in reading.long:
-        if not w.resets_at or not w.minutes:
-            continue
-        length = w.minutes * 60
-        elapsed = 100 * (1 - min(max(w.resets_at - now, 0), length) / length)
-        if w.used > elapsed + pace_slack():
-            return f"{name} {w.used:.0f}% used at {elapsed:.0f}% of its window"
-    return ""
 
 
 def utc(epoch: float | None) -> str:
@@ -99,12 +73,10 @@ def _quota(windows: dict[str, _Window], limited: bool) -> Quota:
     text = ", ".join(f"{name} {w.used:.0f}%" for name, w in windows.items()) or "no windows reported"
     if limited:
         text += f", at the limit until {utc(resets)}"
-    long = tuple((name, w) for name, w in windows.items() if (w.minutes or 0) >= PACE_MIN_MINUTES)
-    return Quota(max((w.used for w in windows.values()), default=None), limited, text, resets, long,
-                 tuple(windows.items()))
+    return Quota(max((w.used for w in windows.values()), default=None), limited, text, resets, tuple(windows.items()))
 
 
-_CLAUDE_WINDOWS = {"five_hour": ("5h", 300), "seven_day": ("7d", 7 * 24 * 60)}
+_CLAUDE_WINDOWS = {"five_hour": "5h", "seven_day": "7d"}
 
 
 def parse_claude_probe(out: str) -> Quota:
@@ -123,11 +95,11 @@ def parse_claude_probe(out: str) -> Quota:
         return Quota()
     windows, limited = {}, info.get("status") == "rejected"
     unified = info.get("unifiedWindows")
-    for key, (name, minutes) in _CLAUDE_WINDOWS.items():
+    for key, name in _CLAUDE_WINDOWS.items():
         w = unified.get(key) if isinstance(unified, dict) else None
         if isinstance(w, dict) and isinstance(w.get("utilization"), (int, float)):
             at_limit = w.get("status") == "rejected"
-            windows[name] = _Window(w["utilization"] * 100, _epoch(w.get("resetsAt")), at_limit, minutes)
+            windows[name] = _Window(w["utilization"] * 100, _epoch(w.get("resetsAt")), at_limit)
             limited |= at_limit
     return _quota(windows, limited)
 
@@ -163,8 +135,7 @@ def parse_codex_limits(result: dict) -> Quota:
             mins = w.get("windowDurationMins")
             name = fallback if not isinstance(mins, int) else "5h" if mins == 300 else "7d" if mins == 10080 \
                 else f"{mins}min"
-            windows[name] = _Window(float(w["usedPercent"]), _epoch(w.get("resetsAt")), w["usedPercent"] >= 100,
-                                    float(mins) if isinstance(mins, (int, float)) and mins > 0 else None)
+            windows[name] = _Window(float(w["usedPercent"]), _epoch(w.get("resetsAt")), w["usedPercent"] >= 100)
     limited = (bool(limits.get("rateLimitReachedType")) or result.get("ordinaryUsageAllowed") is False
                or any(w.at_limit for w in windows.values()))
     return _quota(windows, limited)
@@ -273,29 +244,29 @@ def choose(spec: str, fallback: str | None, reading: Quota) -> tuple[str, str]:
     return spec, spec
 
 
-# Reserve capacity on the reviewer's subscription for later runs and interactive use.
-DEEP_SHORT_CAP = 85
-DEEP_LONG_CAP = 90
+# Reserve capacity on the required reviewer's subscription for later runs and interactive use.
 FALLBACK_AT = 95
 
 
-def reviewer_tier(reading: Quota, now: float | None = None) -> tuple[str, str]:
-    """("deep" | "main" | "fallback", why). The caller makes no call at all when reading.limited."""
+def reviewer_tier(reading: Quota) -> tuple[str, str]:
+    """The required reviewer's ("main" | "fallback", why). The caller makes no call at all when
+    reading.limited."""
     if reading.used is None:
         return "main", "limits unknown"
     for name, w in reading.windows:
         if w.used >= FALLBACK_AT:
             return "fallback", f"{name} at {w.used:.0f}%"
-    short = next((w for _, w in reading.windows if w.minutes and w.minutes < PACE_MIN_MINUTES), None)
-    if short and short.used >= DEEP_SHORT_CAP:
-        return "main", f"5h at {short.used:.0f}% (deep only below {DEEP_SHORT_CAP}%)"
-    if not reading.long:
-        return "main", "weekly limit unknown"
-    name, weekly = reading.long[0]
-    if weekly.used >= DEEP_LONG_CAP:
-        return "main", f"{name} at {weekly.used:.0f}% (deep only below {DEEP_LONG_CAP}%)"
-    if not weekly.resets_at or not weekly.minutes:
-        return "main", f"{name} reset time unknown"
-    if pace := ahead_of_pace(reading, now):
-        return "main", f"{pace}, ahead of pace"
-    return "deep", f"deep allowed: {reading.text}"
+    return "main", reading.text
+
+
+# The second reviewer shares the coder's subscription on CI (claude): over this, the coder needs the rest.
+SECOND_MAX = 50
+
+
+def second_room(reading: Quota) -> str:
+    """Why the second reviewer is skipped ("" when it runs): a window over SECOND_MAX percent, or at its limit.
+    An unknown reading doesn't skip it."""
+    if reading.limited:
+        return f"at its usage limit ({reading.text})"
+    over = [f"{name} {w.used:.0f}%" for name, w in reading.windows if w.used > SECOND_MAX]
+    return f"{', '.join(over)} used, over {SECOND_MAX}%" if over else ""

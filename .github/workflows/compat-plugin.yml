@@ -315,7 +315,7 @@ jobs:
       && (needs.codex-login.result == 'success' || (inputs.verify_only && needs.codex-login.result == 'skipped')) }}
     runs-on: ubuntu-latest
     # Fix loop: up to 6 verifies (2-12 min), 5 agent attempts (70 min each at most, wrap-up included)
-    # and their reviews; what doesn't fit is paused (the job clock below). GitHub's cap.
+    # and one review round; what doesn't fit is paused (the job clock below). GitHub's cap.
     timeout-minutes: 360
     # No GitHub access at all; the prepared run comes as an artifact.
     permissions: {}
@@ -460,17 +460,19 @@ jobs:
           FACTORY_AGENT_RETRY: claude:opus:high
           FACTORY_CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex }}
           FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
+          # Empty: the defaults for the logins there are (factory/agents.py ci_reviewer_specs). The second
+          # reviewer ("none" turns it off) shares the coder's subscription and is skipped over half of a window.
           FACTORY_REVIEWER: ${{ vars.FACTORY_REVIEWER }}
-          FACTORY_REVIEWER_DEEP: ${{ vars.FACTORY_REVIEWER_DEEP }}
           FACTORY_REVIEWER_FALLBACK: ${{ vars.FACTORY_REVIEWER_FALLBACK }}
+          FACTORY_REVIEWER_SECOND: ${{ vars.FACTORY_REVIEWER_SECOND }}
           # Used instead once a subscription window is at FACTORY_QUOTA_THRESHOLD percent (default
           # 75), read before each attempt (factory/quota.py).
           FACTORY_AGENT_FALLBACK: claude:sonnet:high
           # The coder's session transcripts and the reviewer's event streams, known secret values
           # redacted (factory/transcripts.py).
           FACTORY_TRANSCRIPTS: ${{ runner.temp }}/coder-transcripts
-          # A test switch, normally unset: FACTORY_FAKE_LIMIT=reviewer (or coder:2) makes one quota
-          # reading report that AI's limit, to try a pause (docs/operations.md).
+          # A test switch, normally unset: FACTORY_FAKE_LIMIT=reviewer (or coder:2, or second) makes one
+          # quota reading report that AI's limit, to try a pause or a skipped second reviewer (docs/operations.md).
           FACTORY_FAKE_LIMIT: ${{ vars.FACTORY_FAKE_LIMIT }}
         run: |
           git config --global user.name  "compat-factory"

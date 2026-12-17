@@ -16,24 +16,26 @@ flowchart TD
     D --> W[prepare_worktree]
     W -->|resumed PR pushed to, or base conflicts| HO
     W --> B[bump_versions] --> V[verify]
-    V -->|clean, changes| R[review]
+    V -->|clean, changes, no round yet| R[review]
     V -->|clean, nothing committed| NC([no_changes])
     V -->|cleanup: no progress| CD([cleanup_done])
-    V -->|problems, attempts left| F[fix]
+    V -->|problems or guards, attempts left; or the round's answer owed| F[fix]
+    V -->|clean after the round: local| G{{human_gate}}
+    V -->|clean after the round: CI| P([open_pr])
     V -->|unverified target, or out of attempts| E([escalate])
     F --> V
     F -->|coder at its limit, nothing to ship| AU([agent_unavailable])
-    R -->|concerns, attempts left, not stalled| F
-    R -->|local| G{{human_gate}}
-    R -->|CI, approved| P([open_pr])
-    R -->|CI, rejected, stalled or reviewer failed| E
+    R -->|concerns to answer, or guards, attempts left| F
+    R -->|local| G
+    R -->|CI: ready, or held as a draft| P
+    R -->|CI: reviewer failed, or guards and out of attempts| E
     G -->|approve| P
-    G -->|revise + note| F
-    G -->|retry_review| R
+    G -->|revise + note: fix, verify, back here| F
+    G -->|retry_review: a new round| R
     G -->|reject| DONE
     P -->|local: the guards refuse the ready PR's commit| G
     V & R -.->|CI: usage limit or job time, work on the branch| PA([pause])
-    F -.->|CI: job time, work on the branch| PA
+    F -.->|CI: job time, or usage limit without a new commit| PA
     V & F & R -.->|job time, nothing worth a PR| OT([out_of_time])
     V & F & R -.->|resumed run ending without a PR| HO
 ```
@@ -63,16 +65,26 @@ and the `FACTORY_AGENT` and `FACTORY_AGENT_RETRY` settings without side effects.
 `FACTORY_AGENT_RETRY` when configured and an earlier attempt exists, after a failed build or verify or
 a revise. Otherwise it selects `FACTORY_AGENT`. `fix` reads the coder's quota, downloads platform sources,
 builds the prompt (`agents.build_fix_prompt`) and runs the coder (`agents.run_coding_agent`).
-It then reads the message, notes and leftovers files the coder wrote, and commits one attempt or discards it.
-`review` runs the guards and, unless they fail, a model review (`agents.review_diff`): a full review or a
-focused re-review (`_previous_review`), once, on the model `_pick_reviewer` chose from the quota and the
-coder's `deep-review:` question. The routes loop until the review approves, attempts run out, or the review loop stalls.
+It then reads the message, notes, leftovers and answers files the coder wrote, and commits one attempt or
+discards it; it counts the attempt launched, and charged unless a usage limit stopped it and its edits were
+discarded. `verify` adds the guards' findings (`branch_guards`) as blocking problems, so the loop repairs them
+too.
 
-**Gate and publish.** Locally, `human_gate` interrupts with the diffstat and the review; `run.py resume`
-answers it. On CI (`auto_gate`) an approval goes straight to `open_pr`. A local ready PR whose commit
-fails the guards goes from `open_pr` back to `human_gate`, unpublished. `open_pr` and `escalate` push the
-branch with a lease and open a PR (escalations as drafts); the body comes from `_pr_body` (review, usages
-removed and left, the factory log). `no_changes` pushes the `compat-checked/<build>` tag on CI. Each of
+**The review round.** Once the loop is clean, `review` checks the guards again and runs one round: the
+required reviewer (`_pick_reviewer`: `FACTORY_REVIEWER`, or its fallback near a quota limit) and, when
+`_pick_second` finds room in its quota, `FACTORY_REVIEWER_SECOND`, in parallel threads
+(`agents.run_reviewer`), each in its own clean checkout. It numbers the concerns across both reviews and
+keeps the round in `review` and `reviewed_sha`. The routes then send one attempt to answer it
+(`routes.owes_answer`; `fix` stores `answers`), verify again, repair within the attempts left, and finish:
+`open_pr` on CI, `human_gate` locally. `routes.removal_round` ends a cleanup's removal attempts at the round.
+
+**Gate and publish.** Locally, `human_gate` interrupts with the diffstat, the round's list (`_review_lines`)
+and why CI would hold the PR (`held_reason`); `run.py resume` answers it. On CI (`auto_gate`) a
+finished run goes straight to `open_pr`, which opens it ready or, with a `held_reason`, as a draft
+(`held_as_draft`). A local ready PR whose commit fails the guards goes from `open_pr` back to `human_gate`,
+unpublished. `open_pr` and `escalate` push the branch with a lease and open a PR (escalations as drafts); the
+body comes from `_pr_body` (the round with each concern's reviewer, kind and answer, the commits after it,
+usages removed and left, the factory log). `no_changes` pushes the `compat-checked/<build>` tag on CI. Each of
 these nodes, `pause` and `hand_over` describe their GitHub write as a `publish.Intent`, which `_publish`
 carries out ([publish.py](../factory/publish.py)) or, in a run continued from `prepare` with `--intent`, records for `run.py publish`.
 A run can also be split at the other end: `run.py prepare` runs the graph up to `bump_versions` and leaves
@@ -83,13 +95,14 @@ a record and a bundle, and `start --from-prep` seeds a new thread with that stat
 **Reviewer setup on CI.** On agent runs, `codex-login` runs independently of `prepare`. It checks the
 `factory-github` secret, restores and copies a configured login, and reports whether Codex is available.
 Once both jobs succeed and there is work, `compute` validates the flag before setup. `start --from-prep`
-uses it to choose reviewer defaults and validates the hub's tier overrides. The completed model review's
-spec survives pause and resume and lets `_pr_body` disclose a same-vendor review.
+uses it to choose reviewer defaults (`ci_reviewer_specs`) and validates the hub's overrides. Each review
+keeps its reviewer's spec, which survives pause and resume and lets `_pr_body` mark a same-vendor review.
 
 **Pause and resume.** When a usage limit or the job's clock stops work that is worth keeping, `pause` opens
 (or updates) a draft labelled `compat-factory-paused` whose body ends in a hidden state block
 ([pause.py](../factory/pause.py)). A later run's `detect_target` restores the run state from that block,
-`prepare_worktree` checks the head is the factory's last push, and the normal flow continues. Publishing a
+`prepare_worktree` checks the head is the factory's last push and drops the restored round when its commit
+left the branch or a base merge came in (`_drop_round`), and the normal flow continues. Publishing a
 resumed PR goes through `publish._publish_resumed`, ordered so a crash at any step leaves it resumable. A resumed
 draft the factory can't continue goes to `hand_over`.
 
@@ -106,7 +119,7 @@ The publisher renders the PR's provenance from the prepared base, pushed commit 
 | File | Responsibility | Side effects |
 |---|---|---|
 | [graph.py](../factory/graph.py) | Wires nodes and edges; retry policies for network-bound nodes | none |
-| [routes.py](../factory/routes.py) | Edge routing as pure functions of state; attempt budget, stall rule | none |
+| [routes.py](../factory/routes.py) | Edge routing as pure functions of state; attempt budget, the round's answer and held concerns | none |
 | [state.py](../factory/state.py) | `FactoryState`: inputs, working state, `history` (append-only) | none |
 | [nodes.py](../factory/nodes.py) | The graph's nodes, in flow order; PR bodies, titles and the publish intents | git, gh, Gradle, agents |
 | [prep.py](../factory/prep.py) | A run split after `prepare_worktree`: the record and bundle `prepare` writes, the repository `start --from-prep` rebuilds | git, disk |
@@ -114,7 +127,7 @@ The publisher renders the PR's provenance from the prepared base, pushed commit 
 | [agents.py](../factory/agents.py) | Coder and reviewer CLI commands, prompt assembly, commit-message handling, the review verdict | runs `claude` / `codex` |
 | [prompts/](../factory/prompts/) | The prompts' long sections as text files ([prompts.md](prompts.md)) | none |
 | [repo_ops.py](../factory/repo_ops.py) | Deterministic helpers: version bump, verifier report parsing, guards, git and gh wrappers, `untrusted_env` | git, gh |
-| [quota.py](../factory/quota.py) | Reads each CLI's usage windows; the coder's fallback switch and the reviewer's tier (deep, main, fallback) | one Haiku turn (claude), app-server call (codex) |
+| [quota.py](../factory/quota.py) | Reads each CLI's usage windows; the coder's fallback switch, the required reviewer's tier (main, fallback), the second reviewer's room | one Haiku turn (claude), app-server call (codex) |
 | [budget.py](../factory/budget.py) | The CI job's remaining time and per-phase reserves | none |
 | [pause.py](../factory/pause.py) | The paused PR's state block: render, parse, restore, eligibility | none |
 | [platform_sources.py](../factory/platform_sources.py) | Downloads and caches IntelliJ sources per branch, read-only | network, disk cache |
@@ -134,8 +147,9 @@ The publisher renders the PR's provenance from the prepared base, pushed commit 
 The coder isn't asked to commit; a coder that does (Codex's `--full-auto`, a custom one) has its commits
 folded back into staged changes. It writes, in the worktree root, files the factory reads and deletes before
 staging: the commit message (`.factory-commit-msg-<hex>`) and working notes (`.factory-notes-<hex>.md`),
-named per call so a tracked or stale file is never read, and in a cleanup run the reasons for usages it
-leaves (`.cleanup-leftovers.json`, a fixed name, read only when the prompt asked for it).
+named per call so a tracked or stale file is never read, the answers to the review round
+(`.factory-answers-<hex>.json`, only in the attempt that owes them), and in a cleanup run the reasons for
+usages it leaves (`.cleanup-leftovers.json`, a fixed name, read only when the prompt asked for it).
 
 ## Tests
 
@@ -146,7 +160,7 @@ faked.
 | Test file | Covers |
 |---|---|
 | test_repo_ops.py | bump, verifier parsing, routes |
-| test_branch_steps.py | verify, fix and review on a real branch |
+| test_branch_steps.py | verify, fix and the review round on a real branch: both reviewers, the answer, held drafts |
 | test_cleanup.py | `--also-fix` runs end to end, their prompts |
 | test_agents_codex.py | agent commands, reviewer prompts and verdicts |
 | test_prompt_golden.py | every prompt, byte for byte against tests/golden/ |

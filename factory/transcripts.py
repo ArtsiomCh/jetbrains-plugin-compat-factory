@@ -1,5 +1,5 @@
-"""The coder's Claude session transcripts and the Codex reviewer's event streams: copied for the
-workflow's artifact, and summarised in the run log. The factory starts each coder session with its own
+"""The coder's Claude session transcripts and the reviewers' (a Codex reviewer's event stream, a Claude one's
+session): copied for the workflow's artifact, and summarised in the run log. The factory starts each coder session with its own
 --session-id, so it finds the files even after a timeout. Best effort throughout: a missing or odd transcript never fails an attempt."""
 from __future__ import annotations
 
@@ -171,9 +171,18 @@ def _command_summary(events: str) -> str:
     return f"{n} command{'s' if n != 1 else ''}, {chars:,} chars of output" if n else ""
 
 
-def keep_review(attempt: int, events: str) -> str:
-    """The Codex reviewer's event stream (it runs --ephemeral: nothing else is left of it), secrets
-    redacted, as $FACTORY_TRANSCRIPTS/review-<attempt>[-<n>]/codex-events.jsonl: what it read, to tune
+def _review_dir(out: str, attempt: int, role: str) -> Path:
+    """review-<attempt>-<role>[-<n>]: per reviewer, as both of a round run at once; n for a repeated round
+    of the same attempt (retry_review)."""
+    n = 1
+    while (dest := Path(out) / (f"review-{attempt}-{role}" + (f"-{n}" if n > 1 else ""))).exists():
+        n += 1
+    return dest
+
+
+def keep_review(attempt: int, events: str, role: str) -> str:
+    """A Codex reviewer's event stream (it runs --ephemeral: nothing else is left of it), secrets
+    redacted, as $FACTORY_TRANSCRIPTS/review-<attempt>-<role>[-<n>]/codex-events.jsonl: what it read, to tune
     its prompt. Returns the command summary for the log. Best effort, like keep."""
     try:
         summary = _command_summary(events)
@@ -191,9 +200,7 @@ def keep_review(attempt: int, events: str) -> str:
         events = "".join(f"{line}\n" for line in lines)
         for s in secret_values():
             events = events.replace(s, REDACTED)
-        n = 1
-        while (dest := Path(out) / (f"review-{attempt}" + (f"-{n}" if n > 1 else "")) / REVIEW_EVENTS).exists():
-            n += 1  # a retried or repeated review of the same attempt
+        dest = _review_dir(out, attempt, role) / REVIEW_EVENTS
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(events, encoding="utf-8", newline="")
         return summary
@@ -202,8 +209,17 @@ def keep_review(attempt: int, events: str) -> str:
 
 
 def keep(session: str, attempt: int) -> str:
-    """Copies the session's transcripts, secrets redacted, to $FACTORY_TRANSCRIPTS/attempt-<N>/, and
+    """Copies the coder session's transcripts, secrets redacted, to $FACTORY_TRANSCRIPTS/attempt-<N>/, and
     returns the main transcript's tool summary ("" when there is none)."""
+    return _keep_session(session, lambda out: Path(out) / f"attempt-{attempt}")
+
+
+def keep_review_session(attempt: int, session: str, role: str) -> str:
+    """A Claude reviewer's session, as keep does the coder's, to review-<attempt>-<role>[-<n>]/."""
+    return _keep_session(session, lambda out: _review_dir(out, attempt, role))
+
+
+def _keep_session(session: str, dest) -> str:
     if not _SESSION_ID.fullmatch(session):
         return ""
     try:
@@ -211,9 +227,9 @@ def keep(session: str, attempt: int) -> str:
         if not files:
             return ""
         if out := os.environ.get(TRANSCRIPTS_ENV):
-            secrets = secret_values()
+            secrets, root = secret_values(), dest(out)
             for f in files:
-                _copy_redacted(f, Path(out) / f"attempt-{attempt}" / f.relative_to(files[0].parent), secrets)
+                _copy_redacted(f, root / f.relative_to(files[0].parent), secrets)
         return tool_summary(files[0])
     except (OSError, ValueError, TypeError, AttributeError):
         return ""

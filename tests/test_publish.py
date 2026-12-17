@@ -47,7 +47,10 @@ def test_a_recorded_write_carries_no_credential(head, monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     path = tmp_path / "intent.json"
     nodes.escalate(state(intent_file=str(path), run_id="a" * 32, history=[f"Agent said {token}"],
-                         review={"verdict": "request_changes", "summary": token, "concerns": [token]}))
+                         review={"reviews": [{"reviewer": "codex:x", "role": "required", "verdict": "request_changes",
+                                              "summary": token}], "skipped": "",
+                                 "concerns": [{"n": 1, "reviewer": "codex:x", "kind": "other", "text": token}]},
+                         answers={"1": {"status": "declined", "text": token}}))
     text = path.read_text(encoding="utf-8")
     assert token not in text and "[REDACTED]" in text
 
@@ -61,7 +64,9 @@ def test_a_resumed_write_carries_no_credential_and_its_block_still_parses(head, 
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     path = tmp_path / "intent.json"
     nodes.escalate(state(intent_file=str(path), run_id="a" * 32, resume={"number": 9, "url": "u", "head": SHA},
-                         also_fix=["deprecated"], earlier_concerns=[f"see <{token}>"],
+                         also_fix=["deprecated"], reviewed_sha=SHA,
+                         review={"reviews": [], "skipped": "", "concerns": [
+                             {"n": 1, "reviewer": "codex:x", "kind": "other", "text": f"see <{token}>"}]},
                          leftover_reasons={"use A": "x" * 190 + token}, history=[f"said {key}"]))
     text = path.read_text(encoding="utf-8")
     assert token not in text and "k" * 30 not in text
@@ -72,6 +77,7 @@ def test_a_resumed_write_carries_no_credential_and_its_block_still_parses(head, 
                              attempts=1, role="time", cli="", reason="", resets_at=None, paused_at=1.0, head=SHA)
     block = publish._progress_block(intent, prior, SHA)
     assert token[:20] not in block and pause_mod.parse(block).leftover_reasons
+    assert pause_mod.parse(block).round["concerns"][0]["text"].startswith("see <")
 
 
 def test_a_first_pause_block_survives_redaction(head, monkeypatch, tmp_path):
@@ -154,12 +160,13 @@ def from_prep(monkeypatch, tmp_path, intent, *extra):
                                       "--repo", str(tmp_path / "w"), "--auto-gate", "--intent", str(intent), *extra])
 
 
-@pytest.mark.parametrize(("codex", "verify_only", "main", "deep", "logged"), [
-    ("false", False, "claude:opus:high", "claude:opus:xhigh", True),
-    ("true", False, "codex:gpt-6.2-sol:medium", "codex:gpt-6.2-astra:medium", False),
+@pytest.mark.parametrize(("codex", "verify_only", "main", "second", "logged"), [
+    ("false", False, "claude:opus:high", "none", True),
+    ("true", False, "codex:gpt-6.2-sol:medium", "claude:opus:medium", False),
     ("", True, "", "", False),
 ])
-def test_start_from_prep_configures_ci_reviewer(monkeypatch, tmp_path, capsys, codex, verify_only, main, deep, logged):
+def test_start_from_prep_configures_ci_reviewer(monkeypatch, tmp_path, capsys, codex, verify_only, main, second,
+                                                logged):
     from_prep(monkeypatch, tmp_path, tmp_path / "intent.json")
     monkeypatch.setattr(run.prep, "read", lambda d: {"verify_only": verify_only})
     monkeypatch.setattr(run, "seed", lambda *a: None)
@@ -168,11 +175,11 @@ def test_start_from_prep_configures_ci_reviewer(monkeypatch, tmp_path, capsys, c
     monkeypatch.setenv("FACTORY_AGENT", "claude:opus:high")
     monkeypatch.setenv("FACTORY_CODEX_AVAILABLE", codex)
     monkeypatch.setenv("FACTORY_REVIEWER", "")
-    monkeypatch.setenv("FACTORY_REVIEWER_DEEP", "")
+    monkeypatch.setenv("FACTORY_REVIEWER_SECOND", "")
     monkeypatch.setenv("FACTORY_REVIEWER_FALLBACK", "claude:sonnet:medium")
     assert run.main() == 0
     assert os.environ["FACTORY_REVIEWER"] == main
-    assert os.environ["FACTORY_REVIEWER_DEEP"] == deep
+    assert os.environ["FACTORY_REVIEWER_SECOND"] == second
     assert os.environ["FACTORY_REVIEWER_FALLBACK"] == "claude:sonnet:medium"
     assert ("reviewer: same vendor as the coder\n" in capsys.readouterr().out) is logged
 
@@ -180,9 +187,10 @@ def test_start_from_prep_configures_ci_reviewer(monkeypatch, tmp_path, capsys, c
 @pytest.mark.parametrize(("available", "tier", "spec", "error"), [
     ("true", "FACTORY_REVIEWER", "cluade:opus", "Unknown agent"),
     ("false", "FACTORY_REVIEWER", "codex", "Set CODEX_AUTH_JSON"),
-    ("false", "FACTORY_REVIEWER_DEEP", "codex:gpt-6.2-astra:medium", "Set CODEX_AUTH_JSON"),
+    ("false", "FACTORY_REVIEWER_SECOND", "codex:gpt-6.2-sol:medium", "Set CODEX_AUTH_JSON"),
     ("false", "FACTORY_REVIEWER_FALLBACK", "codex:gpt-6-luna:high", "Set CODEX_AUTH_JSON"),
     ("false", "FACTORY_REVIEWER", "none", None),
+    ("true", "FACTORY_REVIEWER_SECOND", "none", None),
 ])
 def test_start_from_prep_validates_reviewer_tiers(monkeypatch, tmp_path, capsys, available, tier, spec, error):
     from_prep(monkeypatch, tmp_path, tmp_path / "intent.json")
@@ -191,7 +199,7 @@ def test_start_from_prep_validates_reviewer_tiers(monkeypatch, tmp_path, capsys,
     monkeypatch.setattr(run, "seed", lambda *a: seeded.append(True))
     monkeypatch.setattr(run, "drive", lambda *a, **k: "already_handled")
     monkeypatch.setenv("FACTORY_CODEX_AVAILABLE", available)
-    for var in ("FACTORY_REVIEWER", "FACTORY_REVIEWER_DEEP", "FACTORY_REVIEWER_FALLBACK"):
+    for var in ("FACTORY_REVIEWER", "FACTORY_REVIEWER_SECOND", "FACTORY_REVIEWER_FALLBACK"):
         monkeypatch.setenv(var, spec if var == tier else "")
     if error:
         with pytest.raises(SystemExit, match="2"):

@@ -3,12 +3,13 @@ budget or tool behaviour that plausibly caused avoidable friction. A difficult p
 worked as intended is not a finding. Return no_actionable_finding with an empty findings list if no factory
 change is supported. Do not judge the eventual merge or try to fix the plugin.
 
-Start from the whole run, not its last error. The timeline lists every attempt, check and review in order,
-with the size of the change, and the review entries hold the concerns that caused the next attempt. Ask:
-- Was an earlier attempt already good enough to ship, so that later attempts bought little?
-- Did the concerns behind the later attempts affect users with default settings, or only rare setups,
-  cosmetics or tests?
-- Did the change keep growing from attempt to attempt while the number of concerns did not fall?
+Start from the whole run, not its last error. The timeline lists every attempt and check in order, with the
+size of the change, then the one review round: one or two reviewers, each with its concerns, and the one
+attempt that answered them (fixed, declined or unanswered). Later attempts only repair the build. Ask:
+- Was an attempt before the review already good enough to ship, so that later attempts bought little?
+- Did the concerns affect users with default settings, or only rare setups, cosmetics or tests?
+- Did the answer grow the change beyond what the concerns needed, or decline a concern that needed a fix?
+- Did the two reviewers raise the same concern, or did one miss what the other found?
 If the answers show one main issue, make it the first finding, ahead of smaller ones such as a quota stop at
 the end. If the timeline is missing, use the history.
 

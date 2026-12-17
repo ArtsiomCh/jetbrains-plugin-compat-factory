@@ -51,6 +51,7 @@ class Intent:
     block: str | None = None  # resumed: the state block to leave; None ends the pause (the label goes)
     progress: dict = field(default_factory=dict)  # resumed: see progress()
     ready: bool = False
+    held: bool = False      # pr (a draft) or resumed (not ready): finished, held for a human (nodes.held_reason)
     comment: str = ""       # hand_over
     tag: str = ""
     attempts: int = 0
@@ -91,7 +92,8 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 _BRANCH = re.compile(r"compat(-cleanup)?/[0-9]+(\.[0-9]+)+")
 
 
-_TYPES = {"draft": bool, "cleanup": bool, "ready": bool, "number": int, "progress": dict, "attempts": int}
+_TYPES = {"draft": bool, "cleanup": bool, "ready": bool, "held": bool, "number": int, "progress": dict,
+          "attempts": int}
 
 
 def _invalid(i: Intent) -> str:
@@ -104,6 +106,9 @@ def _invalid(i: Intent) -> str:
         return f"unknown kind {i.kind!r}"
     if i.ready and i.block is not None:
         return "a PR marked ready keeps no pause block"
+    if i.held and not ((i.kind == "pr" and i.draft and not i.label)
+                       or (i.kind == "resumed" and not i.ready and i.block is None)):
+        return "only a finished draft is held for review"
     if i.kind != "hand_over" and not _SHA.fullmatch(i.sha):
         return f"a {i.kind} write needs the commit's full sha, not {i.sha!r}"
     if i.kind in ("pr", "resumed") and not _BRANCH.fullmatch(i.branch):
@@ -205,10 +210,11 @@ def _pr_body(i: Intent, block: str | None) -> str:
 def status(i: Intent) -> str:
     """From the write, not recorded with it: the workflow's notify step trusts it."""
     if i.kind == "pr":
-        return "paused" if i.label else "escalated" if i.draft else "pr_opened"
+        return ("paused" if i.label else "held_as_draft" if i.held else "escalated" if i.draft else "pr_opened")
     if i.kind == "resumed":
         # `is not None`, as execute: an empty block still keeps the label.
-        return "still_paused" if i.block is not None else "pr_opened" if i.ready else "escalated"
+        return ("still_paused" if i.block is not None else "pr_opened" if i.ready
+                else "held_as_draft" if i.held else "escalated")
     return {"hand_over": "handed_over", "tag": "already_compatible"}[i.kind]
 
 
@@ -433,22 +439,23 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
             raise Refused(f"label {i.label!r} on a {'draft' if i.draft else 'ready'} PR")
         body = pause_mod.with_block(i.body, _canonical(_block_of(i.body), record, sha) if i.label else None)
         attempts = pause_mod.parse(body).attempts if i.label else i.attempts
-        _keep_attempts(attempts, record)
-        out = Intent(kind="pr", **common, body=body, draft=i.draft, label=i.label, op=_run_id(record), attempts=attempts,
-                     label_text=LABEL_TEXT if i.label else "", cleanup=bool(state.get("also_fix")), done="")
+        _keep_attempts(attempts, record, pause_mod.parse(body).charged if i.label else None)
+        out = Intent(kind="pr", **common, body=body, draft=i.draft, held=i.held, label=i.label, op=_run_id(record),
+                     attempts=attempts, label_text=LABEL_TEXT if i.label else "", cleanup=bool(state.get("also_fix")),
+                     done="")
         return replace(out, done=f"{status(out)}: {{url}}"), record["branch_sha"]
     if set(i.progress) != _PROGRESS_KEYS:
         raise Refused("the progress has other fields than a pause block's")
-    progress = {**i.progress, **_target(record), **_UNREVIEWED}
+    progress = {**i.progress, **_target(record), "round": _untrusted(i.progress.get("round"))}
     try:  # renders and parses as the PR's block will, with any prior pause
         pause_mod.parse(pause_mod.render(pause_mod.Paused(**progress, role="time", cli="", reason="",
                                                           resets_at=None, paused_at=0, head=sha)))
     except Exception as e:  # anything a malformed field raises is a refusal, not a crash
         raise Refused(f"the progress isn't a valid pause block: {e!r}"[:500]) from e
-    _keep_attempts(progress["attempts"], record)
+    _keep_attempts(progress["attempts"], record, progress["charged"])
     block = _canonical(i.block, record, sha) if i.block is not None else None
     out = Intent(kind="resumed", **common, body=i.body, number=resume["number"], url=resume["url"],
-                 lease=resume["head"], block=block, progress=progress, ready=i.ready, op=_run_id(record),
+                 lease=resume["head"], block=block, progress=progress, ready=i.ready, held=i.held, op=_run_id(record),
                  attempts=progress["attempts"], done="")
     return replace(out, done=f"{status(out)}: {{url}}"), None
 
@@ -483,11 +490,12 @@ def _target(record: dict) -> dict:
             "channel": state.get("channel", "release"), "also_fix": list(state.get("also_fix") or [])}
 
 
-# No review state from an untrusted run: pause.restore hands a recorded review to the next run, which
-# keeps a "current" verdict without reviewing, and re-reviews only what changed since a rejection's
-# commit (nodes._previous_review). A forged rejection at the pushed head would leave nothing to review.
-# The cost: a resumed run reviews its whole branch again.
-_UNREVIEWED = {"review": None, "reviewed_sha": "", "review_current": False}
+def _untrusted(round_):
+    """The review round a pause block carries, marked as not vouched for: a run checked publishing can't trust
+    wrote it, and the next run continues from it without reviewing (pause.restore). That run's PR says so
+    (nodes._header_notes). Not dropped: a forged round could only claim what a tampered run can already
+    publish itself, and re-reviewing every resumed branch would bring back a second round."""
+    return {**round_, "trusted": False} if isinstance(round_, dict) else round_
 _MARKERS = ("compat-factory-state", "compat-factory-done", "compat-factory-ready", PROVENANCE)
 
 
@@ -500,10 +508,15 @@ def _run_id(record: dict) -> str:
     return op
 
 
-def _keep_attempts(attempts, record: dict) -> None:
-    """A resumed run starts with the attempts prepare restored; fewer would buy the next run more."""
-    if not (type(attempts) is int and attempts >= record["state"].get("attempts", 0)):
-        raise Refused(f"attempts {attempts!r} is below the {record['state'].get('attempts', 0)} the run started with")
+def _keep_attempts(attempts, record: dict, charged=None) -> None:
+    """A resumed run starts with the attempts prepare restored, launched and charged; fewer would buy the
+    next run more."""
+    state = record["state"]
+    if not (type(attempts) is int and attempts >= state.get("attempts", 0)):
+        raise Refused(f"attempts {attempts!r} is below the {state.get('attempts', 0)} the run started with")
+    floor = state.get("charged_attempts", state.get("attempts", 0))
+    if charged is not None and not (type(charged) is int and charged >= floor):
+        raise Refused(f"charged attempts {charged!r} is below the {floor} the run started with")
 
 
 def _block_of(body: str) -> str:
@@ -519,8 +532,8 @@ def _canonical(block: str, record: dict, head: str) -> str:
     texts."""
     try:
         p = pause_mod.parse(block)
-        _keep_attempts(p.attempts, record)
-        return pause_mod.render(replace(p, **_target(record), **_UNREVIEWED, head=head, pending_head="",
+        _keep_attempts(p.attempts, record, p.charged)
+        return pause_mod.render(replace(p, **_target(record), round=_untrusted(p.round), head=head, pending_head="",
                                         paused_at=record["state"].get("paused_at") or pause_mod.now()))
     except Refused:
         raise

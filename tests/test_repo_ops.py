@@ -129,18 +129,24 @@ def test_routes():
     unverified = {"build_ok": True, "problems": [{"kind": "unverified", "text": "", "source": ""}]}
     assert routes.after_verify(unverified) == "escalate"  # attempts left, but none spent on it
 
-    assert routes.after_review({"review": {"verdict": "request_changes"}, "attempts": 1}) == "fix"
-    assert routes.after_review({"review": {"verdict": "request_changes"}, "attempts": 5}) == "human_gate"
-    assert routes.after_review({"review": {"verdict": "approve"}, "auto_gate": True}) == "open_pr"
-    assert routes.after_review({"review": {"verdict": "request_changes"}, "attempts": 5,
-                                "auto_gate": True}) == "escalate"
-
-    rejected = {"review": {"verdict": "request_changes"}, "attempts": 3, "auto_gate": True}
-    for counts, route in [([3, 3, 3], "escalate"), ([3, 4, 5], "escalate"), ([3, 3, 2], "fix"),
-                          ([5, 3, 3], "fix"), ([3, 3], "fix"), ([9, 3, 3, 3], "escalate")]:
-        assert routes.after_review({**rejected, "concern_counts": counts}) == route, counts
-    assert routes.after_review({**rejected, "concern_counts": [3, 3, 3], "auto_gate": False}) == "human_gate"
-    assert routes.stalled({"concern_counts": [2, 2, 3]}) == "2, 2, 3"
+    concern = {"n": 1, "reviewer": "codex:x", "kind": "correctness", "text": "c"}
+    raised = {"review": {"reviews": [], "concerns": [concern]}, "attempts": 1, "answers": None}
+    assert routes.after_review(raised) == "fix"                         # one attempt answers the round
+    assert routes.after_review({**raised, "attempts": 5}) == "human_gate"  # none left: shown unanswered
+    assert routes.after_review({**raised, "attempts": 5, "auto_gate": True}) == "open_pr"  # held as a draft
+    approved = {"review": {"reviews": [], "concerns": []}, "auto_gate": True}
+    assert routes.after_review(approved) == "open_pr"
+    answered = {**raised, "answers": {"1": {"status": "declined", "text": "why"}}, "attempts": 2,
+                "build_ok": True, "problems": []}
+    assert routes.after_verify(answered) == "human_gate"                # no second round
+    assert routes.after_verify({**answered, "build_ok": False}) == "fix"  # the answer broke the build
+    assert routes.after_verify({**answered, "build_ok": False, "attempts": 5}) == "escalate"
+    assert routes.open_concerns(answered) == [concern]
+    assert routes.open_concerns({**answered, "answers": {"1": {"status": "fixed", "text": ""}}}) == []
+    assert routes.open_concerns({**raised, "review": {"concerns": [{**concern, "kind": "tests"}]}}) == []
+    # Charged attempts decide the budget; a state without them charges every launched one.
+    assert routes.attempts_left({"attempts": 5, "charged_attempts": 4})
+    assert not routes.attempts_left({"attempts": 5})
 
     assert routes.after_gate({"decision": {"action": "approve"}}) == "open_pr"
     assert routes.after_gate({"decision": {"action": "revise", "note": "x"}}) == "fix"

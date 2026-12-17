@@ -388,7 +388,8 @@ def test_a_first_pause_block_is_rewritten_from_the_prepared_run(plugin, monkeypa
     forged = pause.render(pause.Paused(
         build="999.1", version="2099.1", channel="eap", also_fix=[], attempts=2, role="time", cli="", reason="r",
         resets_at=None, paused_at=pause.now() + 10 ** 6, head="a" * 40, pending_head="b" * 40,
-        review={"verdict": "approve", "summary": "ok", "concerns": []}, reviewed_sha="a" * 40, review_current=True))
+        round={"sha": "a" * 40, "reviews": [], "concerns": [], "skipped": "", "guards_only": "", "trusted": True,
+               "answers": None}))
     intent, bundle, sha = forge(tmp_path, out, record, draft=True, label=pause.LABEL, label_text="anything",
                                 body=f"Paused.\n\n{forged}")
     assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
@@ -396,7 +397,8 @@ def test_a_first_pause_block_is_rewritten_from_the_prepared_run(plugin, monkeypa
     p = pause.parse(body)
     assert (p.build, p.version, p.channel, p.head, p.pending_head) == ("263.1", "2026.3", "release", sha, "")
     assert p.attempts == 2 and abs(p.paused_at - pause.now()) < 600
-    assert (p.review, p.reviewed_sha, p.review_current) == (None, "", False)  # the next run reviews afresh
+    # Kept, but marked as a round checked publishing can't vouch for: the resumed PR says so (nodes._header_notes).
+    assert p.round["sha"] == "a" * 40 and p.round["trusted"] is False
     assert ("label", pause.LABEL, publish.LABEL_TEXT) in updates
 
 

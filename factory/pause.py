@@ -1,8 +1,8 @@
 """A paused run: when an AI is at its usage limit, the work waits in a draft PR labelled LABEL, and the
 next nightly run picks it up (docs/design.md, "Pause and resume"). The PR body carries the state Git can't
 give back, as a hidden JSON block the factory writes. Only the maintainer can edit a private repo's
-PR body; a hand-edited block can change when the run resumes, its attempts left or the PR text, not
-the code, which comes from the branch and is verified and reviewed again."""
+PR body; a hand-edited block can change when the run resumes, its attempts left, the review round it
+continues from or the PR text, not the code, which comes from the branch and is verified again."""
 from __future__ import annotations
 
 import json
@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 
 from . import transcripts
 from .repo_ops import BLOCKING_KINDS, CLEANUP_KINDS, START_TEXT_CHARS
+from .routes import ANSWER_STATUSES, CONCERN_KINDS
 
 LABEL = "compat-factory-paused"
 # Longer, the run hands the PR over: a weekly limit, or a pause nobody resumes.
@@ -21,7 +22,7 @@ MAX_BODY = 65_000
 BLOCK = re.compile(r"\n*<!-- compat-factory-state (\{.*?\}) -->", re.S)
 _SHA = re.compile(r"[0-9a-f]{40}")
 _BUILD = re.compile(r"\d+(\.\d+)+")
-MAX_CONCERNS, MAX_TEXT, MAX_REASONS = 50, 2000, 200
+MAX_TEXT, MAX_REASONS = 2000, 200
 
 
 @dataclass
@@ -39,25 +40,18 @@ class Paused:
     head: str               # the commit the factory pushed
     pending_head: str = ""  # the commit a resumed run is about to push (a crash after the push)
     goal_baseline: int | None = None
-    goal_count: int | None = None  # at the last clean verify: the stall rule holds across the pause ...
+    goal_count: int | None = None  # at the last clean verify: the cleanup's no-progress rule holds across the pause ...
     goal_prev: int | None = None   # ... and the one before, for a resume on the same commit
     goal_sha: str = ""             # HEAD at that clean verify (nodes.goal_progress)
     leftover_reasons: dict[str, str] = field(default_factory=dict)
-    # The review that ran last, so a resumed run on an unchanged head keeps its verdict.
-    review: dict | None = None
-    reviewed_sha: str = ""
-    # The review saw these exact reasons too (nodes.review's key): a reasons-only change since needs
-    # a new review.
-    review_current: bool = False
-    earlier_concerns: list[str] = field(default_factory=list)
     # What the fixes answer (verify's first problems), for the resumed reviewer: the resumed run's
     # first verify comes after the fixes.
     start_problems: list[dict] = field(default_factory=list)
-    concern_counts: list[int] = field(default_factory=list)  # the stall rule holds across the pause
-
-
-def _cut(items: list, n: int) -> list[str]:
-    return [str(s)[:MAX_TEXT] for s in items[:n]]
+    charged: int | None = None  # attempts charged to the limit; None (an older block): all launched ones
+    # The run's review round, so the resumed run continues with its answer, verify or publish instead of
+    # reviewing again: {sha, reviews, concerns, skipped, trusted, answers}. None (an older block's review
+    # fields are ignored): the round runs again.
+    round: dict | None = None
 
 
 # The block's share of the body; the rest is the readable text, cut first.
@@ -70,32 +64,52 @@ def _encode(data: dict) -> str:
     return f"<!-- compat-factory-state {text} -->"
 
 
+def _round_data(r: dict) -> dict:
+    """The round's fields a resume needs, its texts cut. Every concern stays: a dropped one could be what
+    holds the PR as a draft (render drops the whole round instead)."""
+    concerns = [{"n": c.get("n"), "reviewer": str(c.get("reviewer", ""))[:200], "kind": c.get("kind"),
+                 "text": str(c.get("text", ""))[:MAX_TEXT]} for c in r.get("concerns") or []]
+    answers = r.get("answers")
+    return {"sha": r.get("sha", ""), "skipped": str(r.get("skipped", ""))[:MAX_TEXT], "trusted": r.get("trusted", True),
+            "guards_only": str(r.get("guards_only", ""))[:MAX_TEXT],
+            "reviews": [{"reviewer": str(v.get("reviewer", ""))[:200], "role": v.get("role"), "verdict": v.get("verdict"),
+                         "summary": str(v.get("summary", ""))[:MAX_TEXT]} for v in (r.get("reviews") or [])[:2]],
+            "concerns": concerns,
+            "answers": None if answers is None else {
+                k: {"status": a.get("status"), "text": str(a.get("text", ""))[:MAX_TEXT]}
+                for k, a in answers.items()}}
+
+
+def _cut_round(data: dict, size: int) -> None:
+    """The round's prose cut to `size`; numbers, kinds and answer statuses stay."""
+    if not (r := data["round"]):
+        return
+    for items, key in ((r["reviews"], "summary"), (r["concerns"], "text"), ((r["answers"] or {}).values(), "text")):
+        for item in items:
+            item[key] = item[key][:size]
+
+
 def render(p: Paused) -> str:
-    """Within BLOCK_BUDGET: what a resume can do without goes first, the review last (then the resumed
-    run reviews afresh)."""
+    """Within BLOCK_BUDGET: what a resume can do without goes first, the round last (then the resumed
+    run reviews again)."""
     # The texts agents and tools wrote, redacted before the cuts and the encoding below; the typed
     # fields (commits, counts) stay as they are, so the block still parses.
     secrets = transcripts.secret_values()
     p = replace(p, **{f: transcripts.redact_data(getattr(p, f), secrets)
-                      for f in ("reason", "review", "earlier_concerns", "leftover_reasons", "start_problems")})
+                      for f in ("reason", "round", "leftover_reasons", "start_problems")})
     data = asdict(p)
     data["reason"] = str(p.reason)[:MAX_TEXT]
-    if p.review:
-        data["review"] = {"verdict": p.review.get("verdict"), "summary": str(p.review.get("summary", ""))[:MAX_TEXT],
-                          "concerns": _cut(p.review.get("concerns") or [], MAX_CONCERNS),
-                          "model_reviewed": bool(p.review.get("model_reviewed"))}
-        if reviewer := p.review.get("reviewer"):
-            data["review"]["reviewer"] = reviewer[:MAX_TEXT]
-    data["earlier_concerns"] = _cut(p.earlier_concerns, MAX_CONCERNS)
+    if p.round:
+        data["round"] = _round_data(p.round)
     data["leftover_reasons"] = {str(k)[:MAX_TEXT]: str(v)[:MAX_TEXT]
                                 for k, v in list(p.leftover_reasons.items())[:MAX_REASONS]}
     data["start_problems"] = [{"kind": str(q.get("kind", "")), "text": str(q.get("text", ""))[:START_TEXT_CHARS],
                                "source": str(q.get("source", ""))[:200]} for q in p.start_problems[:60]]
     shrink = [
-        lambda d: d.update(earlier_concerns=[]),
         lambda d: d.update(start_problems=[]),
         lambda d: d.update(leftover_reasons={k[:300]: v[:300] for k, v in d["leftover_reasons"].items()}),
-        lambda d: d.update(review=None, reviewed_sha="", review_current=False),
+        *(lambda d, size=size: _cut_round(d, size) for size in (600, 200, 80)),
+        lambda d: d.update(round=None),
         lambda d: d.update(leftover_reasons={}),
     ]
     block = _encode(data)
@@ -115,6 +129,26 @@ def _str_list(value, name: str) -> list[str]:
 
 def _no_constant(name: str):
     raise ValueError(f"{name} isn't a number")
+
+
+def _valid_round(r) -> bool:
+    if r is None:
+        return True
+    if not isinstance(r, dict) or not isinstance(r.get("sha"), str) or not _SHA.fullmatch(r["sha"]):
+        return False
+    reviews, concerns, answers = r.get("reviews"), r.get("concerns"), r.get("answers")
+    numbers = [c.get("n") for c in concerns] if isinstance(concerns, list) and all(isinstance(c, dict) for c in concerns) else None
+    return (all(isinstance(r.get(k), str) for k in ("skipped", "guards_only")) and isinstance(r.get("trusted"), bool)
+            and isinstance(reviews, list) and len(reviews) <= 2 and all(
+                isinstance(v, dict) and v.get("role") in ("required", "second")
+                and v.get("verdict") in ("approve", "request_changes")
+                and isinstance(v.get("reviewer"), str) and isinstance(v.get("summary"), str) for v in reviews)
+            and numbers is not None and numbers == list(range(1, len(numbers) + 1)) and all(
+                c.get("kind") in CONCERN_KINDS and isinstance(c.get("text"), str) and isinstance(c.get("reviewer"), str)
+                for c in concerns)
+            and (answers is None or (isinstance(answers, dict) and all(
+                k in {str(n) for n in numbers} and isinstance(a, dict) and a.get("status") in ANSWER_STATUSES
+                and isinstance(a.get("text"), str) for k, a in answers.items()))))
 
 
 def parse(body: str) -> Paused:
@@ -151,20 +185,14 @@ def parse(body: str) -> Paused:
         (p.goal_count is None or (type(p.goal_count) is int and p.goal_count >= 0), "goal_count"),
         (p.goal_prev is None or (type(p.goal_prev) is int and p.goal_prev >= 0), "goal_prev"),
         (p.goal_sha == "" or (isinstance(p.goal_sha, str) and _SHA.fullmatch(p.goal_sha)), "goal_sha"),
-        (isinstance(p.review_current, bool), "review_current"),
         (isinstance(p.start_problems, list) and all(
             isinstance(q, dict) and all(isinstance(q.get(k), str) for k in ("kind", "text", "source"))
             for q in p.start_problems), "start_problems"),
         (isinstance(p.leftover_reasons, dict)
          and all(isinstance(k, str) and isinstance(v, str) for k, v in p.leftover_reasons.items()), "leftover_reasons"),
-        (p.review is None or (isinstance(p.review, dict) and p.review.get("verdict") in ("approve", "request_changes")
-                              and isinstance(p.review.get("summary", ""), str)
-                              and isinstance(p.review.get("reviewer", ""), str)
-                              and _str_list(p.review.get("concerns", []), "concerns") is not None), "review"),
-        (p.reviewed_sha == "" or (isinstance(p.reviewed_sha, str) and _SHA.fullmatch(p.reviewed_sha)), "reviewed_sha"),
-        (_str_list(p.earlier_concerns, "earlier_concerns") is not None, "earlier_concerns"),
-        (isinstance(p.concern_counts, list) and len(p.concern_counts) <= 20
-         and all(type(n) is int and n >= 0 for n in p.concern_counts), "concern_counts"),
+        (p.charged is None or (type(p.charged) is int and type(p.attempts) is int and 0 <= p.charged <= p.attempts),
+         "charged"),
+        (_valid_round(p.round), "round"),
     ]
     if bad := [name for ok, name in checks if not ok]:
         raise ValueError(f"bad state block field(s): {', '.join(bad)}")
@@ -194,38 +222,28 @@ def expired(p: Paused, now: float) -> bool:
 
 def restore(p: Paused) -> dict:
     """The graph state a resumed run starts from. The goal counts come back as they were; whether the
-    first verify keeps goal_prev waits for the worktree's head (nodes._prepare_resume, goal_progress)."""
-    reasons = p.leftover_reasons
-    update = {"attempts": p.attempts, "also_fix": p.also_fix, "channel": p.channel, "paused_at": p.paused_at,
-              "leftover_reasons": reasons, "earlier_concerns": p.earlier_concerns, "goal_sha": p.goal_sha,
-              "concern_counts": p.concern_counts}
+    first verify keeps goal_prev waits for the worktree's head (nodes._prepare_resume, goal_progress), and
+    whether the round still covers the branch, for its head and a base merge (nodes._prepare_resume)."""
+    update = {"attempts": p.attempts, "charged_attempts": p.attempts if p.charged is None else p.charged,
+              "also_fix": p.also_fix, "channel": p.channel, "paused_at": p.paused_at,
+              "leftover_reasons": p.leftover_reasons, "goal_sha": p.goal_sha}
     for key in ("goal_baseline", "goal_count", "goal_prev"):
         if getattr(p, key) is not None:
             update[key] = getattr(p, key)
     if p.start_problems:
         update["start_problems"] = p.start_problems
-    if p.review and p.reviewed_sha:
-        update.update(review=p.review, reviewed_sha=p.reviewed_sha)
-        if p.review_current:
-            # An unchanged head and reasons keep the verdict (request_changes -> fix); no question is
-            # carried through a pause.
-            update["reviewed"] = review_key(p.reviewed_sha, reasons)
+    if r := p.round:
+        update.update(review={k: r[k] for k in ("reviews", "concerns", "skipped", "guards_only") if r[k] or k != "guards_only"},
+                      reviewed_sha=r["sha"], answers=r["answers"], review_trusted=r["trusted"])
     return update
-
-
-def review_key(head: str, reasons: dict, question: str = "") -> str:
-    """What nodes.review compares to skip a review of unchanged inputs: the head, the coder's reasons for
-    usages it left and its open question. A string: tuples come back from a checkpoint as lists."""
-    return head + json.dumps(reasons, sort_keys=True) + question
 
 
 def from_state(state: dict, *, role: str, cli: str, reason: str, resets_at: float | None, paused_at: float,
                head: str, pending_head: str = "") -> Paused:
     """The block for the run's current progress."""
-    reasons = state.get("leftover_reasons") or {}
     review, sha = state.get("review") or None, state.get("reviewed_sha", "")
-    current = bool(review and sha and state.get("reviewed") == review_key(sha, reasons,
-                                                                          state.get("deep_review_question") or ""))
+    round_ = {**review, "sha": sha, "trusted": state.get("review_trusted", True),
+              "answers": state.get("answers")} if review and sha else None
     kinds = set(state.get("also_fix") or [])
     seen, answered = set(), []
     for q in state.get("start_problems") or []:  # what the reviewer is shown (agents._notices)
@@ -237,9 +255,8 @@ def from_state(state: dict, *, role: str, cli: str, reason: str, resets_at: floa
                   reason=reason, resets_at=resets_at, paused_at=paused_at, head=head, pending_head=pending_head,
                   goal_baseline=state.get("goal_baseline"), goal_count=state.get("goal_count"),
                   goal_prev=state.get("goal_prev"), goal_sha=state.get("goal_sha", ""),
-                  leftover_reasons=reasons, review=review, reviewed_sha=sha if review else "",
-                  review_current=current, earlier_concerns=state.get("earlier_concerns") or [],
-                  start_problems=answered, concern_counts=list(state.get("concern_counts") or [])[-20:])
+                  leftover_reasons=state.get("leftover_reasons") or {}, start_problems=answered,
+                  charged=state.get("charged_attempts", state.get("attempts", 0)), round=round_)
 
 
 def now() -> float:

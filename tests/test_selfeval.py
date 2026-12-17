@@ -125,19 +125,72 @@ def test_friction_gate(outcome, attempts, history, expected):
 
 
 @pytest.mark.parametrize("state", [
-    {"concern_counts": [0], "review": {"verdict": "approve", "concerns": []},
-     "history": ["Review of attempt 1 by codex:sol:high: approve (0 concerns)"]},
+    {"review": {"reviews": [], "concerns": []},
+     "history": ["Review round at attempt 1: 0 concerns from 2 reviewer(s)",
+                 "Review of attempt 1 by codex:sol:high (required): approve (0 concerns)",
+                 "Review of attempt 1 by claude:opus:medium (second): approve (0 concerns)"]},
     # Restored on a resume from the paused run's block: not this run's friction.
-    {"concern_counts": [2], "review": {"verdict": "request_changes", "concerns": ["earlier"]},
-     "history": ["Resuming paused PR https://github.com/o/r/pull/1 (the job ran out of time; 1 attempt(s) used)",
-                 "Review of attempt 2 by codex:sol:high: approve (0 concerns)"]},
+    {"review": {"reviews": [], "concerns": [{"n": 1, "reviewer": "r", "kind": "tests", "text": "earlier"}]},
+     "answers": {"1": {"status": "fixed", "text": "t"}},
+     "history": ["Resuming paused PR https://github.com/o/r/pull/1 (the job ran out of time; 1 attempt(s) used)"]},
+    # A second reviewer skipped over its quota is the design working, not friction.
+    {"history": ["Second reviewer claude:opus:medium skipped: 5h 60% used, over 50%",
+                 "Review of attempt 1 by codex:sol:high (required): approve (0 concerns)"]},
 ])
 def test_clean_review_and_restored_concerns_are_no_friction(state):
     assert not selfeval.has_friction(state, "pr_opened", 1)
 
 
+HELD = {"review": {"concerns": [{"n": 1, "reviewer": "r", "kind": "correctness", "text": "c"}]},
+        "answers": {"1": {"status": "declined", "text": "why"}}}
+
+
+def test_a_held_draft_is_friction():
+    assert selfeval.has_friction(HELD, "held_as_draft", 1)
+
+
+@pytest.mark.parametrize("line", [
+    "Second reviewer claude:opus:medium skipped: it failed (exit 1)",
+    "Review of attempt 2 by codex:sol:high (second): request_changes (1 concerns)",
+])
+def test_a_failed_second_reviewer_or_its_concerns_are_friction(line):
+    assert selfeval.has_friction({"history": [line]}, "pr_opened", 1)
+
+
+def test_review_rounds_count_rounds_not_reviewers():
+    history = ["Review round at attempt 1: 2 concerns from 2 reviewer(s)",
+               "Review of attempt 1 by codex:sol:high (required): request_changes (1 concerns)",
+               "Review of attempt 1 by claude:opus:medium (second): request_changes (1 concerns)"]
+    assert selfeval._review_rounds(history) == 1 and len(selfeval._reviews_run(history)) == 2
+
+
+def test_reviews_from_before_the_round_line_count_as_rounds():
+    history = ["Review of attempt 1: request_changes (2 concerns)", "Review of attempt 2: approve (0 concerns)"]
+    assert selfeval._review_rounds(history) == 2
+
+
+def test_review_rounds_counts_mixed_legacy_and_round_history():
+    history = [
+        "Review of attempt 1 by codex:sol:high: approve (0 concerns)",
+        "Maintainer: retry_review",
+        "Review round at attempt 1: 1 concerns from 2 reviewer(s)",
+        "Review of attempt 1 by codex:sol:high (required): request_changes (1 concerns)\n- [other] A.kt:1 x",
+        "Review of attempt 1 by claude:opus:medium (second): approve (0 concerns)",
+    ]
+    assert selfeval._review_rounds(history) == 2 and len(selfeval._reviews_run(history)) == 3
+
+
+def test_the_answers_share_the_concern_cap():
+    answers = {str(n): {"status": "declined", "text": "d" * 2000} for n in range(1, 49)}
+    resumed = selfeval._reviews({"answers": answers}, [])  # no review of this run's own
+    assert all(len(a) == len("declined: ") + 500 for a in resumed[0]["answers"].values())
+    both = selfeval._reviews({"timeline": [event("review", attempt=1, concerns=["c" * 2000] * 48)],
+                              "answers": answers}, [])
+    assert [len(c) for c in both[0]["concerns"]] == [250] * 48
+
+
 def window(used: float) -> quota.Quota:
-    return quota.Quota(used, False, windows=(("5h", quota._Window(used, None, False, 300)),))
+    return quota.Quota(used, False, windows=(("5h", quota._Window(used, None, False)),))
 
 
 def test_url_only_carries_form_fields():
@@ -256,7 +309,9 @@ def test_outputs_keep_model_prose_and_evidence_private(monkeypatch, tmp_path):
         return selfeval.Evaluation(no_actionable_finding=False, findings=[selfeval.Finding(**PRIVATE)])
 
     state = {"status": "paused", "agent_unavailable": "usage limit", "attempts": 5, "initial_attempts": 4,
-             "history": ["Review of attempt 5 by claude:opus:high: request_changes (1 concerns)\nprivate plugin"]}
+             "history": ["Review round at attempt 5: 1 concerns from 1 reviewer(s)",
+                         "Review of attempt 5 by claude:opus:high (required): request_changes (1 concerns)\n"
+                         "private plugin"]}
     out, stats_path = deliver(monkeypatch, tmp_path, state, evaluation=evaluate)
     stats = json.loads(stats_path.read_text(encoding="utf-8"))
     assert stats == {**STATS, "outcome": "paused", "attempts": 1, "stop": "coder_limit"}
@@ -500,14 +555,20 @@ def test_blank_lines_in_changed_blob_take_linear_time(monkeypatch, tmp_path):
 
 def test_timeline_is_typed_and_hides_a_custom_command():
     state = {"timeline": [event("verify", attempt=0, blocking=1), event(coder="run-my-agent --key abc"),
-                          event("review", concerns=["private one", "private two"]), {"event": "other"}, None,
+                          event("review", concerns=["private one", "private two"]),
+                          event("review", reviewer="claude:opus:medium", role="second", verdict="skipped", concerns=[],
+                                quota={"5h": 60}),
+                          {"event": "answer", "attempt": 2, "fixed": 1, "declined": 1, "unanswered": 0},
+                          {"event": "other"}, None,
                           event(attempt=2, result="unfinished", stopped="usage_limit", lines=[0, 0])]}
     events = selfeval._timeline(state)
-    assert [e.event for e in events] == ["verify", "attempt", "review", "attempt"]
+    assert [e.event for e in events] == ["verify", "attempt", "review", "review", "answer", "attempt"]
     text = "\n".join(selfeval._sentences(events, "coder_limit"))
     assert text == """The check before any new attempt found 1 blocking problem.
 Attempt 1 (custom; quota used before it: 5h 19%, 7d 13%) committed +43/-38 lines and the whole branch changed +43/-38.
-A review of attempt 1 (codex:gpt-6.2-sol:high; quota used before it: 5h 19%, 7d 13%) requested changes with 2 concerns.
+The required reviewer (codex:gpt-6.2-sol:high; quota used before it: 5h 19%, 7d 13%) of attempt 1 requested changes with 2 concerns.
+The second reviewer (claude:opus:medium; quota used before it: 5h 60%) was skipped in the review of attempt 1.
+Attempt 2 answered the review: 1 fixed, 1 declined, 0 unanswered.
 Attempt 2 (claude:opus:high; quota used before it: 5h 19%, 7d 13%) hit a usage limit, and its edits were discarded.
 The run stopped because the coder was at its usage limit."""
 
@@ -528,8 +589,8 @@ def test_model_specs_are_sanitised_in_compute_and_publish(spec, expected):
 @pytest.mark.parametrize("state, outcome, stop", [
     ({}, "pr_opened", "finished"), ({}, "failed", "error"), ({}, "goal_not_met", "no_progress"),
     ({"attempts": 5, "agent_unavailable": "usage limit"}, "escalated", "coder_limit"),
-    ({"attempts": 5}, "escalated", "attempts_used"), ({"attempts": 3, "concern_counts": [2, 2, 3]}, "escalated", "reviews_stalled"),
-    ({"attempts": 5, "concern_counts": [2, 2, 3]}, "escalated", "reviews_stalled"),
+    ({"attempts": 5}, "escalated", "attempts_used"),
+    (HELD, "held_as_draft", "held_concerns"),
     ({"review_unavailable": "x"}, "escalated", "reviewer_failed"),
     ({"review_unavailable": "x", "reviewer_limit": {"cli": "codex"}}, "paused", "reviewer_limit"),
     ({"out_of_time": True}, "paused", "job_time"),

@@ -10,7 +10,9 @@ DEADLINE_ENV = "FACTORY_JOB_DEADLINE"
 # What must be left after a phase. PUBLISH: push, PR, label, the notify step and the artifact upload.
 PUBLISH = 10 * 60
 VERIFY = 15 * 60   # a later verify took 2-12 min (2026-11-29); the first one, 10
-REVIEW = 30 * 60   # one reviewer call's timeout (agents._codex_review, _claude_review)
+# The review round: its reviewers run in parallel, each with this timeout (agents.REVIEW_TIMEOUT). Only
+# attempts before the round leave room for it; the answer and the repairs after it don't.
+REVIEW = 30 * 60
 MIN_ATTEMPT = 25 * 60  # less isn't worth starting: attempts took 12-16 min (2026-11-28/29), some longer
 MIN_VERIFY = 5 * 60
 

@@ -14,7 +14,7 @@
   python run.py publish --intent w.json --prep prep/ --bundle w.json.bundle --repo pub/plugin   # ... its write, checked
   python run.py retro --thread <id>   # evaluate a recorded run without continuing the graph
 
-Exit codes: 0 done (including a PR, a draft escalation, a pause, a hand-over or a recorded write), 1 goal_not_met (--also-fix removed
+Exit codes: 0 done (including a PR, a draft held for review or escalated, a pause, a hand-over or a recorded write), 1 goal_not_met (--also-fix removed
 nothing), agent_unavailable or out_of_time (the coder's usage limit or the CI job's time ran out
 with nothing worth a PR) or
 verify_problems (--verify-only found a failed build, blocking problems or no report for the
@@ -376,19 +376,19 @@ def main() -> int:
             codex = os.environ.get("FACTORY_CODEX_AVAILABLE")
             if codex is not None:
                 os.environ.update(ci_reviewer_specs(codex == "true", os.environ))
-    # A malformed tier can otherwise fail only after the coder has made commits.
-    reviewer_vars = ("FACTORY_REVIEWER", "FACTORY_REVIEWER_FALLBACK", "FACTORY_REVIEWER_DEEP")
+    # A malformed spec can otherwise fail only after the coder has made commits.
+    reviewer_vars = ("FACTORY_REVIEWER", "FACTORY_REVIEWER_FALLBACK", "FACTORY_REVIEWER_SECOND")
     for var in ("FACTORY_AGENT_FALLBACK", "FACTORY_AGENT_RETRY", *reviewer_vars):
         spec = os.environ.get(var)
         if not spec or (var == "FACTORY_AGENT_RETRY" and os.environ.get("FACTORY_AGENT_CMD")) \
-                or (var == "FACTORY_REVIEWER" and spec == "none"):  # a custom coder ignores the retry spec
-            continue
+                or (var in ("FACTORY_REVIEWER", "FACTORY_REVIEWER_SECOND") and spec == "none"):
+            continue  # a custom coder ignores the retry spec
         try:
             vendor, _, _ = parse_spec(spec)
         except ValueError as e:
             ap.error(f"{var}: {e}")
         if var == "FACTORY_AGENT_RETRY" and vendor != agent_spec().partition(":")[0]:
-            # same_vendor_review and the reviewer tiers assume one coder vendor.
+            # same_vendor_review assumes one coder vendor.
             ap.error(f"{var} must name the same CLI as FACTORY_AGENT ({agent_spec()}), got {spec}")
         if codex is not None and codex != "true" and var in reviewer_vars and vendor == "codex":
             ap.error(f"{var} requires Codex on CI. Set CODEX_AUTH_JSON or change {var}.")

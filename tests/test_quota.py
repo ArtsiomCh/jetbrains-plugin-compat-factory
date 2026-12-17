@@ -24,7 +24,8 @@ def test_claude_probe_reads_both_windows():
     out = "\n".join(['{"type":"system"}', json.dumps(CLAUDE_EVENT), "not json", '{"type":"result"}'])
     reading = quota.parse_claude_probe(out)
     assert (reading.used, reading.limited, reading.text) == (23.0, False, "5h 7%, 7d 23%")
-    assert [(name, w.used, w.resets_at, w.minutes) for name, w in reading.long] == [("7d", 23.0, 1796058000, 10080)]
+    assert [(name, round(w.used), w.resets_at) for name, w in reading.windows] == [("5h", 7, 1795952400),
+                                                                                    ("7d", 23, 1796058000)]
     rejected = json.loads(json.dumps(CLAUDE_EVENT))
     rejected["rate_limit_info"]["unifiedWindows"]["five_hour"].update(utilization=1.0, status="rejected")
     assert quota.parse_claude_probe(json.dumps(rejected)).limited
@@ -41,7 +42,8 @@ def test_a_failing_probe_is_unknown(monkeypatch):
 def test_codex_limits_read_both_windows():
     reading = quota.parse_codex_limits(CODEX_RESULT)
     assert (reading.used, reading.limited, reading.text) == (47.0, False, "5h 15%, 7d 47%")
-    assert [(name, w.used, w.resets_at, w.minutes) for name, w in reading.long] == [("7d", 47.0, 1796322095, 10080)]
+    assert [(name, w.used, w.resets_at) for name, w in reading.windows] == [("5h", 15.0, 1795969535),
+                                                                             ("7d", 47.0, 1796322095)]
     reached = {**CODEX_RESULT, "rateLimits": {**CODEX_RESULT["rateLimits"], "rateLimitReachedType": "primary"}}
     assert quota.parse_codex_limits(reached).limited
     assert quota.parse_codex_limits({**CODEX_RESULT, "ordinaryUsageAllowed": False}).limited
@@ -63,69 +65,47 @@ def test_choose_switches_at_the_threshold(monkeypatch, reading, fallback, thresh
     assert spec == expected and (expected in note)
 
 
-WEEK = 7 * 24 * 60
-
-
 NOW = 1_800_000_000
 
 
-def _weekly(used: float, elapsed_pct: float, short: float | None = None, now: float = NOW) -> Quota:
-    resets = now + (1 - elapsed_pct / 100) * WEEK * 60
-    weekly = ("7d", quota._Window(used, resets, False, WEEK))
-    windows = ((("5h", quota._Window(short, now + 3600, False, 300)),) if short is not None else ()) + (weekly,)
-    return Quota(max(w.used for _, w in windows), False, "test", long=(weekly,), windows=windows)
+def _reading(**used: float) -> Quota:
+    windows = tuple((name, quota._Window(u, NOW, u >= 100)) for name, u in used.items())
+    return Quota(max(used.values()), any(w.at_limit for _, w in windows), "test", windows=windows)
 
 
-@pytest.mark.parametrize("used, elapsed, short, slack, tier", [
-    (20, 15, 10, None, "deep"),
-    (26, 15, 10, None, "main"),       # 11 points ahead of an even spend
-    (25, 15, 10, None, "deep"),       # within the default 10
-    (40, 20, 10, "25", "deep"),
-    (20, 15, 85, None, "main"),       # the 5-hour window at its cap for the deep model
-    (20, 15, 84, None, "deep"),
-    (90, 95, 10, None, "main"),       # weekly at its cap, even behind the week's pace
-    (94, 99, 10, None, "main"),
-    (95, 99, 10, None, "fallback"),   # near a limit
-    (20, 15, 95, None, "fallback"),
-    (20, 15, None, None, "deep"),     # no 5-hour window reported: the weekly one decides
+@pytest.mark.parametrize("used, tier", [
+    ({"h5": 94, "d7": 90}, "main"),
+    ({"h5": 95, "d7": 10}, "fallback"),
+    ({"h5": 10, "d7": 96}, "fallback"),
 ])
-def test_reviewer_tier_follows_the_consult_skills_limits(monkeypatch, used, elapsed, short, slack, tier):
-    if slack:
-        monkeypatch.setenv("FACTORY_QUOTA_PACE_SLACK", slack)
-    assert quota.reviewer_tier(_weekly(used, elapsed, short), now=NOW)[0] == tier
+def test_the_required_reviewer_falls_back_near_a_limit(used, tier):
+    assert quota.reviewer_tier(_reading(**used))[0] == tier
 
 
 def test_reviewer_tier_falls_back_on_any_window_near_its_limit_even_of_unknown_length():
-    odd = Quota(96, False, "x", windows=(("x", quota._Window(96, None, False, None)),))
-    assert quota.reviewer_tier(odd, now=NOW) == ("fallback", "x at 96%")
+    odd = Quota(96, False, "x", windows=(("x", quota._Window(96, None, False)),))
+    assert quota.reviewer_tier(odd) == ("fallback", "x at 96%")
+    assert quota.reviewer_tier(Quota()) == ("main", "limits unknown")
+
+
+@pytest.mark.parametrize("used, skipped", [
+    ({"5h": 50, "7d": 12}, ""),
+    ({"5h": 51, "7d": 12}, "5h 51% used, over 50%"),
+    ({"5h": 3, "7d": 70}, "7d 70% used, over 50%"),
+])
+def test_the_second_reviewer_needs_half_of_each_window(used, skipped):
+    assert quota.second_room(_reading(**used)) == skipped
+
+
+def test_the_second_reviewer_runs_on_an_unknown_reading_and_not_at_a_limit():
+    assert quota.second_room(Quota()) == ""
+    assert quota.second_room(_reading(**{"5h": 100})).startswith("at its usage limit")
 
 
 def test_codex_limits_prefer_the_codex_bucket():
     window = lambda used: {"usedPercent": used, "windowDurationMins": 300, "resetsAt": NOW}
     result = {"rateLimits": {"primary": window(10)}, "rateLimitsByLimitId": {"codex": {"primary": window(97)}}}
     assert quota.parse_codex_limits(result).used == 97
-
-
-def test_reviewer_tier_without_a_readable_weekly_window_never_goes_deep():
-    assert quota.reviewer_tier(Quota()) == ("main", "limits unknown")
-    short_only = Quota(10, False, "5h 10%", windows=(("5h", quota._Window(10, NOW, False, 300)),))
-    assert quota.reviewer_tier(short_only, now=NOW) == ("main", "weekly limit unknown")
-    no_reset = Quota(10, False, "7d 10%", long=(("7d", w := quota._Window(10, None, False, WEEK)),),
-                     windows=(("7d", w),))
-    assert quota.reviewer_tier(no_reset, now=NOW) == ("main", "7d reset time unknown")
-
-
-def test_the_coder_isnt_paced():
-    assert quota.choose("claude:opus", "claude:sonnet", _weekly(60, 10, 10))[0] == "claude:opus"
-
-
-def test_pace_needs_a_reset_time_and_a_long_window():
-    no_reset = Quota(60, False, "7d 60%", long=(("7d", quota._Window(60, None, False, WEEK)),))
-    assert quota.ahead_of_pace(no_reset) == ""
-    # A 5-hour window isn't paced: it refills before the next nightly run.
-    out = json.dumps({**CLAUDE_EVENT, "rate_limit_info": {"unifiedWindows": {
-        "five_hour": {"utilization": 0.6, "resetsAt": 1_800_000_000 + 4 * 3600, "status": "allowed"}}}})
-    assert quota.parse_claude_probe(out).long == ()
 
 
 FAKE_APP_SERVER = """

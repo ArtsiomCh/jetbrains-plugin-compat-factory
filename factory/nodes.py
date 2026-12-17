@@ -7,28 +7,27 @@ import os
 import re
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from langgraph.types import interrupt
 
 from . import pause as pause_mod  # the `pause` node below would shadow the module
 from . import budget, publish, quota, routes, transcripts
-from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_DIFF_CHARS, MAX_NOTES_BYTES, MESSAGE_TIMEOUT,
-                     SAME_VENDOR_REVIEW_NOTE, USAGE_LIMIT,
-                     PreviousReview, agent_message, agent_spec,
-                     asks_for_cleanup, build_fix_prompt, build_wrap_up_prompt, file_list, goal_usages,
-                     is_usage_limit, new_commit_msg_file, new_notes_file, parse_spec, read_leftovers, read_message_file,
-                     recover_commit_message, review_diff, review_history, reviewer_spec, same_vendor_review, split_notes,
-                     run_coding_agent,
-                     summarize_agent_output, wrap_up_writes)
+from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_NOTES_BYTES, MESSAGE_TIMEOUT, SAME_VENDOR_REVIEW_NOTE,
+                     USAGE_LIMIT, agent_message, agent_spec, asks_for_cleanup, build_fix_prompt, build_wrap_up_prompt,
+                     concern_line, file_list, goal_usages, is_usage_limit, new_answers_file, new_commit_msg_file,
+                     new_notes_file, parse_spec, read_answers, read_leftovers, read_message_file, recover_commit_message,
+                     review_history, reviewer_spec, run_coding_agent, run_reviewer, same_vendor_review,
+                     second_reviewer_spec, summarize_agent_output, wrap_up_writes)
 from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
 from .publish import LABEL_TEXT, checked_tag
-from .repo_ops import (BLOCKING_KINDS, GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError,
-                       added_paths, build_scripts_changed, branch_prs, bump_gradle_properties, branch_of, build_tuple,
-                       changed_lines, check_origin, commit_all, commits_ahead, discard_changes, get_prop, goal_texts, guard_checks,
-                       handles_build, has_blocking, head_sha, ignored, labelled_prs, open_prs, reason_for,
-                       parse_verifier_reports, remote_ref_exists, sh, sh_stdout,
+from .repo_ops import (BLOCKING_KINDS, GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TIMEOUT_RC,
+                       TRANSCRIPTS_ENV, SetupError, branch_guards, build_scripts_changed, branch_prs, bump_gradle_properties,
+                       branch_of, build_tuple, changed_lines, check_origin, commit_all, commits_ahead, discard_changes,
+                       get_prop, goal_texts, handles_build, has_blocking, head_sha, ignored, labelled_prs,
+                       open_prs,reason_for, parse_verifier_reports, remote_ref_exists, sh, sh_stdout,
                        stage_all, tail, target_verified, untrusted_env, verified_builds, verified_ides)
 
 WORK_ROOT = Path(os.environ.get("FACTORY_WORK_ROOT", "/tmp/compat-factory"))
@@ -223,6 +222,13 @@ def _prepare_resume(state, repo: Path, wt: Path) -> dict:
               "keep_goal_prev": bool(state.get("goal_sha")) and head == state.get("goal_sha")}
     if head not in (state.get("resume_heads") or []):
         return {**update, "hand_over": f"its head {head[:7]} isn't the factory's last push; someone pushed to it"}
+    # The block's answers describe its newest head (pending_head, else head): publish records them before
+    # pushing, so after an interrupted push they are about commits the branch doesn't have.
+    if state.get("answers") is not None and head != state["resume_heads"][-1]:
+        update["answers"] = None
+        update["history"].append("The review's answer is owed again: the commits it describes weren't pushed")
+    if (sha := state.get("reviewed_sha")) and sh(["git", "merge-base", "--is-ancestor", sha, "HEAD"], cwd=wt)[0] != 0:
+        _drop_round(update, f"the review round's commit {sha[:7]} isn't on the branch")
     if sh(["git", "merge-base", "--is-ancestor", base, "HEAD"], cwd=wt)[0] != 0:
         # No hooks: the merge needs none, as in _codex_review's checkout.
         rc, out = sh(["git", "-c", "core.hooksPath=/dev/null", "merge", "--no-edit", "-m",
@@ -234,7 +240,15 @@ def _prepare_resume(state, repo: Path, wt: Path) -> dict:
             return {**update, "hand_over": f"merging {_base(state)} into it conflicts:\n{tail(out, 10)}"}
         update["base_merged"] = True
         update["history"].append(f"Merged {_base(state)} into {branch}")
+        if state.get("review") and "review" not in update:
+            _drop_round(update, f"the review round saw the branch before {_base(state)} was merged in")
     return update
+
+
+def _drop_round(update: dict, why: str) -> None:
+    """The resumed run reviews again: the round before the pause no longer covers the branch."""
+    update.update(review={}, reviewed_sha="", answers=None, review_trusted=True)
+    update["history"].append(f"The review round runs again: {why}")
 
 
 # ---------------------------------------------------------------- 3. deterministic bump
@@ -330,6 +344,8 @@ def verify(state):
                          f"{branch_of(state['target_build'])} build (verified: {seen}). Verify the "
                          f"compatFactoryTargetIde property ({target_ide(state)}) in pluginVerification ides "
                          "(docs/operations.md, \"Verify against your setup\")."})
+    # Here, not in the review: a violation is repaired like a failed build, before and after the review round.
+    problems += branch_guards(wt, f"origin/{_base(state)}")
 
     counts: dict[str, int] = {}
     for p in problems:
@@ -342,11 +358,11 @@ def verify(state):
               "has_changes": commits_ahead(wt, f"origin/{_base(state)}") > 0}
     # What the fixes answer, for the reviewer: the first verify, plus the first verifier notices when
     # the build failed before the verifier ran (a cleanup's deprecations only show up then).
-    start = state.get("start_problems")
+    start, found = state.get("start_problems"), [p for p in problems if p["kind"] != "guard"]
     if start is None:
-        update["start_problems"] = problems
+        update["start_problems"] = found
     elif (all(p["kind"] == "build" for p in start)
-          and (notices := [p for p in problems if p["kind"] != "build"])):
+          and (notices := [p for p in found if p["kind"] != "build"])):
         update["start_problems"] = start + notices
     if goal_kinds and rc == 0 and not has_blocking(problems):
         update.update(goal_progress(state, len(goal_texts(problems, goal_kinds)), update["verified_sha"]))
@@ -476,10 +492,12 @@ def _attempt_event(state, attempt: int, spec: str | None, reading: quota.Quota, 
 
 def fix(state):
     attempt = state.get("attempts", 0) + 1
+    charged = state.get("charged_attempts", state.get("attempts", 0))
     msg_file = new_commit_msg_file()
     wt = state["worktree"]
     history, spec, reading = [], None, quota.Quota()
-    after = MESSAGE_TIMEOUT + budget.VERIFY + budget.REVIEW + budget.PUBLISH  # what an attempt leaves room for
+    # What an attempt leaves room for: the review round only while it is still to come.
+    after = MESSAGE_TIMEOUT + budget.VERIFY + (0 if routes.round_done(state) else budget.REVIEW) + budget.PUBLISH
     if not budget.enough(budget.MIN_ATTEMPT + after):  # before the probe and the download spend more
         return _out_of_time(state, f"before agent attempt {attempt}")
     chosen = coder_spec(state)
@@ -494,7 +512,7 @@ def fix(state):
             # A call would only fail. Not an attempt: none was launched, and a resumed run gets the
             # rest of the budget. The maintainer's note stays for a later revise.
             history.append(f"Agent attempt {attempt}: not started, {cli} is at its usage limit")
-            return {"history": history, "work_to_ship": _work_to_ship(state),
+            return {"history": history, "work_to_ship": _work_to_ship(state), "attempt_result": "not_started",
                     "agent_unavailable": f"{cli} usage limit: {reading.text}",
                     "coder_limit": {"cli": cli, "resets_at": reading.resets_at}}
     sources = platform_sources(state)
@@ -511,13 +529,6 @@ def fix(state):
               "history": history, "agent_unavailable": "", "review_unavailable": "",
               "coder_limit": None, "reviewer_limit": None}
     update.update({k: v for k, v in sources.items() if k != "history"})
-    if (state.get("decision") or {}).get("action") == "revise":
-        # The maintainer chose another round: the stall rule counts from here.
-        update["concern_counts"] = []
-    if state.get("review_unavailable"):
-        # A revise after a failed review: the last review that ran judged an older commit, whose
-        # concerns the attempt since has answered. The maintainer's note leads instead.
-        state = {**state, "review": {}}
     # Again after the quota probe and the sources download: what's left now.
     timeout = budget.cap(AGENT_TIMEOUT, after)
     if timeout < budget.MIN_ATTEMPT:
@@ -527,16 +538,21 @@ def fix(state):
                 **{k: v for k, v in sources.items() if k != "history"}}
     start = head_sha(wt)
     notes_file = new_notes_file()
-    agent = run_coding_agent(wt, build_fix_prompt(state, msg_file, notes_file),
+    answering = routes.owes_answer(state)
+    answers_file = new_answers_file() if answering else ""
+    agent = run_coding_agent(wt, build_fix_prompt(state, msg_file, notes_file, answers_file),
                              read_dirs=list((state.get("platform_sources") or {}).values()),
-                             target_ide=target_ide(state), wrap_up=build_wrap_up_prompt(state, msg_file, notes_file),
-                             wrap_up_writes=wrap_up_writes(state, msg_file), spec=spec, timeout=timeout)
+                             target_ide=target_ide(state),
+                             wrap_up=build_wrap_up_prompt(state, msg_file, notes_file, answers_file),
+                             wrap_up_writes=wrap_up_writes(state, msg_file, answers_file), spec=spec, timeout=timeout)
     # A coder that commits itself (codex --full-auto, a custom one) goes through the same checks:
     # its commits become staged changes again.
     if head_sha(wt) != start:
         sh(["git", "reset", "-q", "--soft", start], cwd=wt, check=True)
-    # First: every path below stages or saves the worktree, and the notes must reach neither.
-    notes, question = split_notes(read_message_file(Path(wt) / notes_file, MAX_NOTES_BYTES))
+    # First: every path below stages or saves the worktree, and these files must reach neither.
+    notes = read_message_file(Path(wt) / notes_file, MAX_NOTES_BYTES).strip()
+    concerns = (state.get("review") or {}).get("concerns") or []
+    given = read_answers(Path(wt) / answers_file, len(concerns)) if answering else {}
     if agent.stopped == "timeout" and timeout < AGENT_TIMEOUT:
         # Cut short by the job's deadline, not the coder's own 70 minutes: time's, not an attempt (as a
         # verify cut short). Its edits are kept for the maintainer; the resumed run starts it afresh.
@@ -547,7 +563,7 @@ def fix(state):
         return {**out, "history": [*history, f"Agent attempt {attempt}: cut at the job's deadline, edits "
                                               f"discarded{saved}", *out["history"]],
                 "timeline": [_attempt_event(state, attempt, spec, reading, start, "unfinished", "job_time")],
-                **_notes_update(attempt, notes, discarded=True), "deep_review_question": "",
+                **_notes_update(attempt, notes, discarded=True),
                 **{k: v for k, v in sources.items() if k != "history"}}
     # Before staging, and only when the prompt asked for the file: a plugin could track one.
     reasons = (read_leftovers(Path(wt) / LEFTOVERS_FILE, goal_usages(state))
@@ -583,10 +599,16 @@ def fix(state):
             commit_all(wt, message)
             outcome, discarded = f"committed{wrapped}{recovered}: {message.splitlines()[0]}", False
             result = "committed"
+    # A usage limit's discarded attempt isn't the coder's failure: the resumed run gets it back (routes).
+    free = limited and discarded
+    if not free:
+        charged += 1
     event = _attempt_event(state, attempt, spec, reading, start, result, stopped)
-    update["timeline"] = [event]
+    update.update(timeline=[event], attempt_result=result, charged_attempts=charged)
     if result == "committed" and event["lines"]:
         outcome += " (+{}/-{})".format(*event["lines"])
+    if free:
+        outcome += "; not charged to the attempts"
     # After the wrap-up and the message recovery, which add to the same session.
     tools = transcripts.keep(agent.session, attempt)
     # Usage below the first line: the PR body's factory log takes only first lines.
@@ -604,10 +626,37 @@ def fix(state):
     if reasons:
         update["leftover_reasons"] = {**state.get("leftover_reasons", {}), **reasons}
     update.update(_notes_update(attempt, notes, discarded))
-    # Every attempt replaces it: an earlier attempt's question may be settled, and a discarded
-    # attempt's was about edits that are gone.
-    update["deep_review_question"] = "" if discarded else question
+    if answering and not discarded:
+        # A discarded attempt's answers were about edits that are gone: the answer stays owed.
+        answers = _answers(concerns, given, result == "committed")
+        update["answers"] = answers
+        update["timeline"].append({"event": "answer", "attempt": attempt,
+                                   **{k: sum(a["status"] == k for a in answers.values()) for k in routes.ANSWER_STATUSES}})
+        history.append(_answers_history(concerns, answers, attempt))
     return update
+
+
+def _answers(concerns: list[dict], given: dict[str, dict], committed: bool) -> dict[str, dict]:
+    """Every concern's answer; a missing or invalid one is unanswered, as is a fix claimed by an attempt that
+    committed nothing."""
+    answers = {}
+    for c in concerns:
+        a = given.get(str(c["n"]))
+        if a is None:
+            a = {"status": "unanswered", "text": ""}
+        elif a["status"] == "fixed" and not committed:
+            a = {"status": "unanswered", "text": f"claimed fixed, but the attempt committed nothing: {a['text']}"}
+        answers[str(c["n"])] = a
+    return answers
+
+
+def _answers_history(concerns: list[dict], answers: dict[str, dict], attempt: int) -> str:
+    counts = ", ".join(f"{sum(a['status'] == k for a in answers.values())} {k}" for k in routes.ANSWER_STATUSES)
+    lines = [f"Answers of attempt {attempt} to the review: {counts}"]
+    for c in concerns:
+        a = answers[str(c["n"])]
+        lines.append(f"- {c['n']}: {a['status']}" + (f": {a['text']}" if a["text"] else ""))
+    return "\n".join(lines)
 
 
 def _notes_update(attempt: int, notes: str, discarded: bool) -> dict:
@@ -665,30 +714,6 @@ def _is_factory_bump(state, base: str) -> bool:
     return expected != before and sh_stdout(["git", "show", "HEAD:gradle.properties"], cwd=wt) == expected
 
 
-def _previous_review(state, base: str) -> PreviousReview | None:
-    """The last review, when it requested changes on a commit HEAD still builds on: the re-review then
-    gets its concerns and what changed since, not the whole branch again. Otherwise (first review,
-    after an approval and a maintainer's revise, after a guard-only rejection no model saw, or a
-    branch rewritten under it) a full review."""
-    review, sha, wt = state.get("review") or {}, state.get("reviewed_sha"), state["worktree"]
-    if (review.get("verdict") != "request_changes" or not review.get("concerns") or not sha
-            or not review.get("model_reviewed")):
-        return None
-    if sh(["git", "merge-base", "--is-ancestor", sha, "HEAD"], cwd=wt)[0] != 0:
-        return None
-    # A merge brings the base's own commits into the range: they aren't the coder's changes.
-    if sh_stdout(["git", "rev-list", "--merges", f"{sha}..HEAD"], cwd=wt).strip():
-        return None
-    since = sh_stdout(["git", "diff", sha, "HEAD"], cwd=wt)
-    paths = sh_stdout(["git", "diff", "--name-only", sha, "HEAD"], cwd=wt).split()
-    touched = sh_stdout(["git", "diff", f"{base}...HEAD", "--", *paths], cwd=wt) if paths else ""
-    # Cut, a re-review would judge part of the changes and become the baseline for the next one.
-    if len(since) + len(touched) > MAX_DIFF_CHARS:
-        return None
-    return PreviousReview(concerns=review["concerns"], sha=sha, since=since, touched=touched,
-                          files=_branch_files(wt, base), earlier=state.get("earlier_concerns") or [])
-
-
 def _branch_files(wt: str, base: str) -> str:
     # Status letters, not --stat: the reviewer flags an added file no fix needs, not an edited one.
     # No renames: a file moved to debug.log is an A there, not an R100.
@@ -697,41 +722,34 @@ def _branch_files(wt: str, base: str) -> str:
 
 
 def review(state):
-    # The reviewer's inputs that can change: the commits, for --also-fix the coder's reasons for usages it
-    # left (a reason-only retry must reach it), and the coder's open question (an attempt that changed
-    # nothing but asked one gets it looked at).
-    head = head_sha(state["worktree"])
-    key = pause_mod.review_key(head, state.get("leftover_reasons") or {}, state.get("deep_review_question") or "")
-    attempt = state.get("attempts", 0)
-    if state.get("reviewed") == key and state.get("review"):
-        # Nothing new since: a second look could approve the diff the last one rejected.
-        return {"review_unavailable": "", "reviewer_limit": None,
-                "history": [f"Review of attempt {attempt}: nothing new since the last "
-                            f"review, its verdict ({state['review']['verdict']}) stands"]}
-    base = f"origin/{_base(state)}"
+    """The run's one review round (docs/design.md, "Review"): the required reviewer and, when configured and
+    its quota has room, a second one, in parallel and blind to each other. A retry_review runs a new round."""
+    wt, attempt = state["worktree"], state.get("attempts", 0)
+    head, base = head_sha(wt), f"origin/{_base(state)}"
+    if guards := branch_guards(wt, base):
+        # Commits made at the gate before a retry_review: verify's to repair (routes.after_review), and a
+        # flagged instruction file could steer a reviewer.
+        # No round and no revise left, so the repaired branch is reviewed (routes.removal_round).
+        return {"problems": [*state.get("problems", []), *guards], "review": {}, "reviewed_sha": "",
+                "answers": None, "revised": False,
+                "history": [f"Review of attempt {attempt}: not run, the guards reject the branch: "
+                            + "; ".join(g["text"] for g in guards)]}
     bump_only = not attempt and _is_factory_bump(state, base)
-    llm = reviewer_spec() != "none" and not bump_only
-    _, diff = sh(["git", "diff", f"{base}...HEAD"], cwd=state["worktree"])
-    added = added_paths(state["worktree"], f"{base}...HEAD")
-    # Newest first: a cut keeps the reasoning of the latest attempt, which answers the last review.
-    _, commits = sh(["git", "log", "--format=commit %h%n%B", f"{base}..HEAD"], cwd=state["worktree"])
-    previous = _previous_review(state, base)
-    # A full review gets the file list too: the diff may be cut, and a stray file is easy to miss in it.
-    files = previous.files if previous else _branch_files(state["worktree"], base)
-    notes, spec, reading = [], None, quota.Quota()
-    # Not when the guards reject the diff: no model is called, and the coder gets their concerns.
-    model_call = llm and not guard_checks(diff, added)
-    wanted = reviewer_spec()
-    if model_call and not budget.enough(budget.REVIEW + budget.PUBLISH):  # before the probe and the download
+    required = reviewer_spec()
+    if required == "none" or bump_only:
+        why = "only the factory's version bump" if bump_only else "model review off (FACTORY_REVIEWER=none)"
+        return _round(head, {"reviews": [], "concerns": [], "skipped": "", "guards_only": why},
+                      [f"Review round at attempt {attempt}: guards only, {why}"], [])
+    if not budget.enough(budget.REVIEW + budget.PUBLISH):  # before the probes and the download
         return _out_of_time(state, "before the review")
-    if model_call:
-        spec, reading = _pick_reviewer(state, notes)
-        if reading.limited:
-            cli = parse_spec(wanted)[0]
-            return _review_unavailable(attempt, notes, {}, f"{cli} is at its usage limit: {reading.text}",
-                                       {"cli": cli, "resets_at": reading.resets_at})
-    # Guard checks alone need no sources, nor a diff the guards reject.
-    sources = platform_sources(state) if model_call else {}
+    notes: list[str] = []
+    spec, reading = _pick_reviewer(notes)
+    if reading.limited:
+        cli = parse_spec(required)[0]
+        return _review_unavailable(attempt, notes, {}, f"{cli} is at its usage limit: {reading.text}",
+                                   {"cli": cli, "resets_at": reading.resets_at})
+    second, second_reading, skipped = _pick_second(notes)
+    sources = platform_sources(state)
     notes[:0] = sources.get("history", [])
     state = {**state, **sources}
 
@@ -739,81 +757,117 @@ def review(state):
         out = _out_of_time(state, where)
         return {**out, "history": [*notes, *out["history"]], **{k: v for k, v in sources.items() if k != "history"}}
 
-    if model_call and not budget.enough(budget.REVIEW + budget.PUBLISH):
+    if not budget.enough(budget.REVIEW + budget.PUBLISH):
         return no_time("before the review")
+    _, diff = sh(["git", "diff", f"{base}...HEAD"], cwd=wt)
+    # Newest first: a cut keeps the reasoning of the latest attempt.
+    _, commits = sh(["git", "log", "--format=commit %h%n%B", f"{base}..HEAD"], cwd=wt)
+    # The file list too: the diff may be cut, and a stray file is easy to miss in it.
+    files = _branch_files(wt, base)
 
-    def call(who: str | None):
-        return review_diff(diff, state, commits.strip(), bump_only=bump_only, previous=previous, reviewer=who,
-                           added=added, files=files)
+    def call(who: str, role: str) -> dict:
+        return run_reviewer(who, role, diff, state, commits.strip(), files)
 
-    try:
-        try:
-            result = call(spec)
-        except REVIEWER_FAILURES as e:
-            # Caught, not left to LangGraph's retry, whose last failure would crash the run with its commits.
-            if isinstance(e, SetupError) or is_usage_limit(str(e)):  # fails the same way again
-                raise
-            if not budget.enough(budget.REVIEW + budget.PUBLISH):
-                return no_time(f"before retrying the review ({_failure_reason(e)})")
-            time.sleep(REVIEW_RETRY_WAIT)
-            result = call(spec)
-    except REVIEWER_FAILURES as e:
-        limit = None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(_required_review, call, spec)
+        other = pool.submit(_second_review, call, second) if second else None
+        got, extra = first.result(), other.result() if other else None
+    if "no_time" in got:
+        return no_time(got["no_time"])
+    if "error" in got:
+        e, limit = got["error"], None
         if is_usage_limit(str(e)):  # only a usage limit pauses; a login or a bad verdict needs a human
-            cli = parse_spec(spec or wanted)[0]
-            limit = {"cli": cli, "resets_at": quota.read(spec or wanted).resets_at}
+            cli = parse_spec(spec)[0]
+            limit = {"cli": cli, "resets_at": quota.read(spec).resets_at}
+        if extra and "review" in extra:
+            notes.append(f"The second reviewer's review is set aside: {review_history(extra['review'], attempt)}")
         return _review_unavailable(attempt, notes, sources, f"the reviewer failed: {_failure_reason(e)}", limit)
-    if spec:
-        result["reviewer"] = spec
-        if (result.get("model_reviewed") and os.environ.get("FACTORY_CODEX_AVAILABLE")
-                and same_vendor_review(spec) and not same_vendor_review(wanted)):
-            notes.append(SAME_VENDOR_REVIEW_NOTE)
-    full = previous is None
-    counts = state.get("concern_counts") or []
-    if result["verdict"] == "approve":
-        counts = []
-    elif result.get("model_reviewed") and result["concerns"]:  # guard-only rejections aren't the reviewer's
-        # A full review starts a new series: it raises more than a focused one, which isn't a stall
-        # (a base merged in on resume, a re-review too large to focus).
-        counts = [*([] if full else counts), len(result["concerns"])]
-    update = {"review": result, "reviewed": key, "reviewed_sha": head, "review_unavailable": "",
-              "reviewer_limit": None, "concern_counts": counts,
-              # What the re-reviews since the last full review have asked for, so a later one checks
-              # the fixes weren't undone.
-              "earlier_concerns": [*previous.earlier, *previous.concerns] if previous and not full else [],
-              "history": [*notes, review_history(result, attempt)],
-              "timeline": [{"event": "review", "attempt": attempt, "verdict": result["verdict"],
-                            "reviewer": spec if spec and result.get("model_reviewed") else "guards",
-                            "concerns": result.get("concerns") or [], "quota": quota.percentages(reading)}]}
+    reviews, readings = [got["review"]], [reading]
+    if extra and "error" in extra:
+        skipped = f"{second}: it failed ({_failure_reason(extra['error'])})"
+        notes.append(f"Second reviewer {second} skipped: it failed ({_failure_reason(extra['error'])})")
+    elif extra:
+        reviews.append(extra["review"])
+        readings.append(second_reading)
+    if (os.environ.get("FACTORY_CODEX_AVAILABLE") and spec != required and same_vendor_review(spec)
+            and not same_vendor_review(required)):
+        notes.append(SAME_VENDOR_REVIEW_NOTE)
+    concerns = [{"n": n, "reviewer": r["reviewer"], "kind": c["kind"], "text": c["text"]}
+                for n, (r, c) in enumerate(((r, c) for r in reviews for c in r["concerns"]), 1)]
+    events = [{"event": "review", "attempt": attempt, "reviewer": r["reviewer"], "role": r["role"],
+               "verdict": r["verdict"], "concerns": [f"[{c['kind']}] {c['text']}" for c in r["concerns"]],
+               "quota": quota.percentages(q)} for r, q in zip(reviews, readings)]
+    if skipped:
+        events.append({"event": "review", "attempt": attempt, "reviewer": skipped.split(": ", 1)[0], "role": "second",
+                       "verdict": "skipped", "concerns": [], "quota": quota.percentages(second_reading)})
+    summary = (f"Review round at attempt {attempt}: {len(concerns)} concerns from {len(reviews)} reviewer(s)"
+               + (f"; second reviewer skipped ({skipped})" if skipped else ""))
+    result = {"reviews": [{k: r[k] for k in ("reviewer", "role", "verdict", "summary")} for r in reviews],
+              "concerns": concerns, "skipped": skipped}
+    update = _round(head, result, [*notes, summary, *(review_history(r, attempt) for r in reviews)], events)
     update.update({k: v for k, v in sources.items() if k != "history"})
     return update
 
 
-def _pick_reviewer(state, notes: list[str]) -> tuple[str, quota.Quota]:
-    """One review per round, its model chosen before it, as a caller picks a model before asking:
-    FACTORY_REVIEWER_DEEP when the latest attempt's coder named an open question and the limits allow
-    it, FACTORY_REVIEWER_FALLBACK near a limit, FACTORY_REVIEWER otherwise. Read with the main spec's
-    CLI: all three are meant to share it. The probe is logged in `notes`."""
+def _round(head: str, result: dict, history: list[str], events: list[dict]) -> dict:
+    """A finished round: its concerns owe one answer (routes.owes_answer); a new round ends a revise."""
+    return {"review": result, "reviewed_sha": head, "review_trusted": True, "answers": None, "revised": False,
+            "review_unavailable": "", "reviewer_limit": None, "history": history, "timeline": events}
+
+
+def _required_review(call, spec: str) -> dict:
+    """{"review"}, {"error"} or {"no_time": where}. Retried once, in this thread, not by LangGraph, whose last
+    failure would crash the run with its commits; not a usage limit or a login, which fail the same way again."""
+    try:
+        try:
+            return {"review": call(spec, "required")}
+        except REVIEWER_FAILURES as e:
+            if isinstance(e, SetupError) or is_usage_limit(str(e)):
+                raise
+            if not budget.enough(budget.REVIEW + budget.PUBLISH):
+                return {"no_time": f"before retrying the review ({_failure_reason(e)})"}
+            time.sleep(REVIEW_RETRY_WAIT)
+            return {"review": call(spec, "required")}
+    except REVIEWER_FAILURES as e:
+        return {"error": e}
+
+
+def _second_review(call, spec: str) -> dict:
+    """Not retried: a second reviewer that fails is skipped, and the run goes on with the required one."""
+    try:
+        return {"review": call(spec, "second")}
+    except REVIEWER_FAILURES as e:
+        return {"error": e}
+
+
+def _pick_reviewer(notes: list[str]) -> tuple[str, quota.Quota]:
+    """The required reviewer: FACTORY_REVIEWER_FALLBACK near a limit, FACTORY_REVIEWER otherwise. Read with the
+    main spec's CLI: both are meant to share it. The probe is logged in `notes`."""
     main = reviewer_spec()
     reading = quota.read(main, "reviewer")
     tier, why = quota.reviewer_tier(reading)
-    question = state.get("deep_review_question") or ""
-    deep, fallback = os.environ.get("FACTORY_REVIEWER_DEEP"), os.environ.get("FACTORY_REVIEWER_FALLBACK")
-    if tier == "fallback":
-        spec = fallback or main
-    elif tier == "deep" and question and deep:
-        spec, why = deep, "the coder's open question"
-    else:
-        spec = main
-        if tier == "deep":
-            why = "no FACTORY_REVIEWER_DEEP" if question else "no open question from the coder"
-        elif question:
-            why = f"the coder's open question, but {why}"
-    notes.append(f"{parse_spec(main)[0].capitalize()} quota before the review: {reading.text}; "
-                 f"reviewer {spec} ({why})")
-    if tier == "fallback" and spec != main:
+    fallback = os.environ.get("FACTORY_REVIEWER_FALLBACK")
+    spec = fallback if tier == "fallback" and fallback else main
+    notes.append(f"{parse_spec(main)[0].capitalize()} quota before the review: {reading.text}; reviewer {spec}"
+                 + (f" ({why})" if spec != main else ""))
+    if spec != main:
         notes.append(f"Reviewer fallback: {spec}")
     return spec, reading
+
+
+def _pick_second(notes: list[str]) -> tuple[str, quota.Quota, str]:
+    """(the second reviewer's spec or "", its reading, why it is skipped). Skipped over quota.SECOND_MAX of a
+    window: on CI it shares the coder's subscription, and the coder needs the rest."""
+    second = second_reviewer_spec()
+    if second == "none":
+        return "", quota.Quota(), ""
+    reading = quota.read(second, "second")
+    if why := quota.second_room(reading):
+        notes.append(f"Second reviewer {second} skipped: {why}")
+        return "", reading, f"{second}: {why}"
+    notes.append(f"{parse_spec(second)[0].capitalize()} quota before the second review: {reading.text}; "
+                 f"second reviewer {second}")
+    return second, reading, ""
 
 
 # A failed CLI call, a missing verdict file, an invalid verdict (pydantic's ValidationError is a
@@ -824,10 +878,9 @@ REVIEW_RETRY_WAIT = 5.0
 
 def _review_unavailable(attempt: int, notes: list[str], sources: dict, reason: str,
                         limit: dict | None = None) -> dict:
-    """The last review that ran stays in `review` (the next re-review builds on it); the run pauses
-    (a usage limit, `limit`) or escalates the commits as they are (routes.after_review), never loses
-    them. A cleanup run (2026-11-28): Codex's usage limit at the second review crashed the run, and
-    both attempts' commits were lost with the runner."""
+    """The required reviewer didn't run: the run pauses (a usage limit, `limit`) or escalates the commits as
+    they are (routes.after_review), never loses them. A cleanup run (2026-11-28): Codex's usage limit at the
+    second review crashed the run, and both attempts' commits were lost with the runner."""
     update = {"review_unavailable": reason, "reviewer_limit": limit,
               "history": [*notes, f"Review of attempt {attempt}: not run, {reason}"]}
     update.update({k: v for k, v in sources.items() if k != "history"})
@@ -850,23 +903,56 @@ def _failure_reason(e: Exception) -> str:
 
 # ---------------------------------------------------------------- 7. human gate
 
+def _upgraded_review(state) -> dict:
+    """A gate checkpointed before the review round holds reviewer, verdict and summary at top level and
+    concerns as plain strings. They aren't owed an answer (answers {}) and, without a kind, hold nothing."""
+    review = state.get("review") or {}
+    old = review.get("concerns") or []
+    legacy_concerns = any(isinstance(c, str) for c in old)
+    legacy_meta = not review.get("reviews") and any(review.get(k) for k in ("reviewer", "verdict", "summary"))
+    if not legacy_concerns and not legacy_meta:
+        return {}
+    reviewer = review.get("reviewer") or "reviewer"
+    updated = {**review}
+    if legacy_concerns:
+        updated["concerns"] = [
+            {"n": n, "reviewer": reviewer, "kind": "other", "text": c} if isinstance(c, str) else c
+            for n, c in enumerate(old, 1)
+        ]
+    if legacy_meta:
+        updated["reviews"] = [{"reviewer": reviewer, "role": "required",
+                               "verdict": review.get("verdict") or "n/a",
+                               "summary": review.get("summary") or ""}]
+    return {"review": updated, **({"answers": {}} if state.get("answers") is None else {})}
+
+
 def human_gate(state):
     # Nothing with side effects before interrupt(): the node re-runs from the top on resume.
+    upgraded = _upgraded_review(state)
+    state = {**state, **upgraded}
     _, stat = sh(["git", "diff", "--stat", f"origin/{_base(state)}...HEAD"], cwd=state["worktree"])
     decision = interrupt({
         "question": f"Open a PR for {state['target_version']} compatibility?",
         "branch": state["branch"],
         "worktree": state["worktree"],
         "diffstat": stat,
-        "review": state.get("review"),
+        # The list the PR body shows: each concern with its reviewer, kind and answer.
+        "review": _review_lines(state),
         "review_unavailable": state.get("review_unavailable") or None,
-        "review_stalled": _stall_note(state) or None,
-        "non_blocking": sorted({p["kind"] for p in state.get("problems", [])}),
+        "ci_would_draft": held_reason(state),
+        "problems": [f"[{p['kind']}] {p['text'].splitlines()[0]}" for p in state.get("problems", [])
+                     if p["kind"] in BLOCKING_KINDS] or None,
+        "non_blocking": sorted({p["kind"] for p in state.get("problems", [])} - BLOCKING_KINDS),
         "publish_refused": _refusal(state),
-        "resume_with": {"action": "approve | revise | reject | retry_review", "note": "optional, used by revise"},
+        "resume_with": {"action": "approve | revise | reject | retry_review",
+                        "note": "optional, used by revise (fix, verify, back here, no review)"},
     })
     # running again: finish records a reject only from it, and a later gate mustn't show a stale refusal.
-    return {"decision": decision, "status": "running", "history": [f"Maintainer: {decision.get('action')}"]}
+    update = {**upgraded, "decision": decision, "status": "running",
+              "history": [f"Maintainer: {decision.get('action')}"]}
+    if decision.get("action") in ("revise", "retry_review"):
+        update["revised"] = decision["action"] == "revise"
+    return update
 
 
 REFUSED_PREFIX = "Publish refused: "
@@ -882,22 +968,49 @@ def _refusal(state) -> str | None:
 
 # ---------------------------------------------------------------- 8. ship / escalate
 
-def _pr_body(state, header: str) -> str:
-    review = state.get("review") or {}
+def _review_lines(state) -> list[str]:
+    """The round as the PR body and the gate show it: each reviewer, a skipped one and why, each concern with
+    its reviewer, kind and answer, and the commits no reviewer saw."""
+    review, lines = state.get("review") or {}, []
     if failed := state.get("review_unavailable"):
-        # The factory log shows first lines only, so the earlier concerns go here.
-        lines = [header, "", f"**Review:** not run - {failed}"]
-        if review.get("model_reviewed") and (sha := state.get("reviewed_sha")):
-            lines += ["", f"**The last review that ran** (at {sha[:7]}): {review.get('verdict')} - "
-                          f"{review.get('summary', '')}"]
-            lines += [f"- {c}" for c in review.get("concerns", [])]
-    else:
-        by = f" ({review['reviewer']})" if review.get("reviewer") else ""
-        lines = [header, "", f"**Review{by}:** {review.get('verdict', 'n/a')} - {review.get('summary', '')}"]
-        lines += [f"- {c}" for c in review.get("concerns", [])]
-    if (review.get("model_reviewed") and (reviewer := review.get("reviewer"))
-            and os.environ.get("FACTORY_CODEX_AVAILABLE") and same_vendor_review(reviewer)):
-        lines += ["", SAME_VENDOR_REVIEW_NOTE]
+        lines.append(f"**Review:** not run - {failed}")
+    if not review:
+        return lines or ["**Review:** none"]
+    if review.get("guards_only"):
+        return [*lines, f"**Review:** guards only - {review['guards_only']}"]
+    sha = state.get("reviewed_sha") or ""
+    lines.append(f"**Review round** (at {sha[:7]}):")
+    for r in review.get("reviews") or []:
+        vendor = (f" ({SAME_VENDOR_REVIEW_NOTE})" if os.environ.get("FACTORY_CODEX_AVAILABLE")
+                  and same_vendor_review(r["reviewer"]) else "")
+        lines.append(f"- {r['reviewer']} ({r['role']}){vendor}: {r['verdict']} - {r['summary']}")
+    if review.get("skipped"):
+        lines.append(f"- Second reviewer skipped: {review['skipped']}")
+    if concerns := review.get("concerns"):
+        lines += ["", "**Concerns and answers:**"]
+        for c in concerns:
+            a = routes.answer_of(state, c["n"])
+            if a["status"] == "unanswered" and state.get("answers") is None:
+                a = {"status": "unanswered", "text": "no attempt answered it"}
+            indent = " " * (len(str(c["n"])) + 2)  # under the item's text, or Markdown doesn't nest it
+            lines += [concern_line(c), f"{indent}- **{a['status']}**" + (f": {a['text']}" if a["text"] else "")]
+    rc, out = sh(["git", "log", "--format=%h %s", f"{sha}..HEAD"], cwd=state["worktree"]) if sha else (1, "")
+    if rc == 0 and out.strip():
+        lines += ["", "**Commits after the review** (no reviewer saw them):", *(f"- {ln}" for ln in out.splitlines())]
+    return lines
+
+
+def held_reason(state) -> str | None:
+    """Why a finished PR waits as a draft for a human instead of going ready (docs/design.md, "Review")."""
+    if not (held := routes.open_concerns(state)):
+        return None
+    numbers = ", ".join(str(c["n"]) for c in held)
+    return (f"a correctness or compatibility concern was declined or left unanswered "
+            f"(concern{'s' if len(held) > 1 else ''} {numbers})")
+
+
+def _pr_body(state, header: str) -> str:
+    lines = [header, "", *_review_lines(state)]
     if (kinds := state.get("also_fix")) and "goal_baseline" in state:
         baseline, problems = state["goal_baseline"], state.get("problems", [])
         if not state.get("build_ok") or has_blocking(problems):
@@ -967,19 +1080,21 @@ def _publish(state, intent: publish.Intent, **update) -> dict:
 
 
 def _new_pr(state, title: str, body: str, draft: bool, done: str, label: str = "",
-            label_text: str = "") -> publish.Intent:
+            label_text: str = "", held: bool = False) -> publish.Intent:
     wt = state["worktree"]
     return publish.Intent(kind="pr", worktree=wt, done=done, sha=head_sha(wt), branch=state["branch"],
-                          base=_base(state), title=title, body=body, draft=draft, label=label, label_text=label_text,
+                          base=_base(state), title=title, body=body, draft=draft, held=held, label=label,
+                          label_text=label_text,
                           cleanup=bool(state.get("also_fix")), op=_op(state), attempts=state.get("attempts", 0))
 
 
-def _resumed(state, title: str, body: str, block: str | None, ready: bool, done: str) -> publish.Intent:
+def _resumed(state, title: str, body: str, block: str | None, ready: bool, done: str,
+             held: bool = False) -> publish.Intent:
     wt, resume = state["worktree"], state["resume"]
     return publish.Intent(kind="resumed", worktree=wt, done=done, sha=head_sha(wt), branch=state["branch"],
                           base=_base(state), title=title, body=body, number=resume["number"], url=resume["url"],
                           lease=resume["head"], block=block, progress=publish.progress(state), ready=ready,
-                          op=_op(state), attempts=state.get("attempts", 0))
+                          held=held, op=_op(state), attempts=state.get("attempts", 0))
 
 
 def _op(state) -> str:
@@ -989,14 +1104,17 @@ def _op(state) -> str:
     return state.get("run_id") or publish.new_op()
 
 
-def _resumed_end(state, title: str, body: str, ready: bool, done: str) -> dict:
-    return _publish(state, _resumed(state, title, body, None, ready=ready, done=f"{done}: {{url}}"))
+def _resumed_end(state, title: str, body: str, ready: bool, done: str, held: bool = False) -> dict:
+    return _publish(state, _resumed(state, title, body, None, ready=ready, done=f"{done}: {{url}}", held=held))
 
 
 def _header_notes(state) -> str:
     notes = []
     if state.get("resume"):
         notes.append("Resumed after a pause; the earlier runs' logs are in their workflow runs.")
+    if state.get("review") and state.get("review_trusted") is False:
+        notes.append("The review round ran before the pause; its record came back through the paused PR's state "
+                     "block, which doesn't prove a reviewer wrote it.")
     if state.get("base_merged"):
         notes.append(f"{_base(state)} was merged in before resuming"
                      + ("; usage counts are against the base of the first run." if state.get("also_fix") else "."))
@@ -1014,11 +1132,17 @@ def open_pr(state):
                   f"({state['target_build']}). Started manually with --also-fix.")
     else:
         title, header = f"Compatibility with {v}", f"Widens compatibility to {v} ({state['target_build']})."
+    # Locally the maintainer approved at the gate, which showed the same reason.
+    held = held_reason(state) if state.get("auto_gate") else None
+    if held:
+        header = f"Draft for a human review: {held}. Check that, then mark it ready.\n\n" + header
     body = _pr_body(state, header + _header_notes(state))
     if state.get("resume"):
-        return _resumed_end(state, title, body, ready=True, done="Paused PR finished")
-    # Not a draft even under auto_gate: merging is the maintainer's gate.
-    return _publish(state, _new_pr(state, title, body, draft=False, done="PR opened: {url}"))
+        return _resumed_end(state, title, body, ready=not held, held=bool(held),
+                            done="Paused PR finished as a draft for review" if held else "Paused PR finished")
+    # Not a draft even under auto_gate, unless held: merging is the maintainer's gate.
+    return _publish(state, _new_pr(state, title, body, draft=bool(held), held=bool(held),
+                                   done="Opened as a draft for review: {url}" if held else "PR opened: {url}"))
 
 
 def _what(state) -> str:
@@ -1080,16 +1204,6 @@ def hand_over(state):
         comment=f"The factory handed this paused PR over and won't continue it: {reason}."))
 
 
-def _stall_note(state) -> str:
-    """Why a run with attempts left stopped asking the coder (routes.stalled)."""
-    review = state.get("review") or {}
-    counts = routes.stalled(state)
-    if not counts or review.get("verdict") != "request_changes" or not routes.attempts_left(state):
-        return ""
-    return (f"the review didn't converge (the last reviews raised {counts} concerns, never fewer than the "
-            "round before), so the remaining attempts were left unused")
-
-
 def escalate(state):
     v = state["target_version"]
     unverified = [p for p in state.get("problems", []) if p["kind"] == "unverified"]
@@ -1102,8 +1216,6 @@ def escalate(state):
         header = (f"The coder stopped on {what} ({state['agent_unavailable']}). This is the work from before it "
                   "stopped. If the stopped attempt had edits and the run keeps a coder-transcripts artifact, "
                   "they are there as attempt-N/edits.patch (the factory log says).")
-    elif stall := _stall_note(state):
-        header = f"The factory stopped {what} after {state.get('attempts', 0)} agent attempts: {stall}."
     else:
         header = f"The factory could not finish {what} after {state.get('attempts', 0)} agent attempts."
     title, body = _title(state, "[needs human] "), _pr_body(state, header + _header_notes(state))

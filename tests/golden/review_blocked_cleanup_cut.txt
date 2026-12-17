@@ -26,7 +26,13 @@ Scope: judge only what the diff below adds, removes or alters, and what that bre
 unchanged callers or behaviour it affects. Each code concern names a changed line and the concrete
 problem it causes: an input or sequence of events that a real caller can produce, and what then goes wrong.
 Concerns are what must change before merging; put lesser observations (style, small inefficiencies,
-cases no caller reaches) in the summary instead.
+cases no caller reaches) in the summary instead. A purely cosmetic difference that shows only with
+changed settings (a colour in a non-default scheme) is an observation, not a concern. Lost function or
+highlighting, unreadable text, errors and crashes stay concerns, whatever the fix costs.
+Give each concern a kind: correctness (behaviour a user can hit goes wrong), compatibility (it breaks
+on a supported build or the target), tests (a test weakened, or a fix left untested), or other.
+This is the only review: the coder answers each concern once, by fixing or declining it, and a human
+reads both.
 Code the diff doesn't touch and verifier notices it didn't cause are out of scope: don't raise them,
 even if they look wrong.
 Check claims against the code and the platform sources instead of trusting the commit messages: find

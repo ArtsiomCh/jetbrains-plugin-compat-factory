@@ -93,17 +93,19 @@ def test_the_reviewers_events_are_kept_redacted_and_summarised(monkeypatch, tmp_
         json.dumps({"type": "turn.completed", "usage": {}}),
     ])
     summary = f"1 command, {len('abc ' + TOKEN)} chars of output"
-    assert transcripts.keep_review(2, events) == summary  # FACTORY_TRANSCRIPTS unset: nothing copied
+    assert transcripts.keep_review(2, events, "required") == summary  # FACTORY_TRANSCRIPTS unset: nothing copied
     monkeypatch.setenv("FACTORY_TRANSCRIPTS", str(tmp_path))
-    assert transcripts.keep_review(2, events) == summary
-    transcripts.keep_review(2, events)  # a retried review of the same attempt goes beside it
-    first = (tmp_path / "review-2" / "codex-events.jsonl").read_text(encoding="utf-8")
+    assert transcripts.keep_review(2, events, "required") == summary
+    transcripts.keep_review(2, events, "required")  # a retried review of the same attempt goes beside it
+    transcripts.keep_review(2, events, "second")    # the round's other reviewer, at the same time
+    first = (tmp_path / "review-2-required" / "codex-events.jsonl").read_text(encoding="utf-8")
     assert TOKEN not in first and transcripts.REDACTED in first and "not json" not in first
     cut = events + '\n{"type": "item.started", "item": {"aggregated_output": "' + TOKEN[:20]  # timed out mid-record
-    transcripts.keep_review(4, cut)
-    assert TOKEN[:20] not in (tmp_path / "review-4" / "codex-events.jsonl").read_text(encoding="utf-8")
-    assert (tmp_path / "review-2-2" / "codex-events.jsonl").is_file()
-    assert transcripts.keep_review(3, "") == "" and not (tmp_path / "review-3").exists()
+    transcripts.keep_review(4, cut, "required")
+    assert TOKEN[:20] not in (tmp_path / "review-4-required" / "codex-events.jsonl").read_text(encoding="utf-8")
+    assert (tmp_path / "review-2-required-2" / "codex-events.jsonl").is_file()
+    assert (tmp_path / "review-2-second" / "codex-events.jsonl").is_file()
+    assert transcripts.keep_review(3, "", "required") == "" and not (tmp_path / "review-3-required").exists()
 
 
 def test_credentials_named_as_such_are_redacted_too(monkeypatch, tmp_path):

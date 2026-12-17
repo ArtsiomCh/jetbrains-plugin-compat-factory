@@ -19,16 +19,13 @@ leftover-reason notes.
 | coder_scope.md | fix: what to change and what to leave | `$what`, `$note` |
 | coder_method.md | fix: how to choose a replacement per call site | |
 | coder_rules.md | fix: hard rules, how to check, how to read | |
-| coder_notes.md | fix: the working-notes file and its `deep-review:` line | `$notes_file` |
-| coder_cleanup.md | fix, cleanup runs: the numbered usages | `$kinds`, `$marks`, `$leftovers_file`, `$usages` |
-| coder_concerns.md | fix: the reviewer's concerns | `$revert`, `$concerns` |
+| coder_notes.md | fix: the working-notes file | `$notes_file` |
+| coder_cleanup.md | fix, cleanup runs before the review round: the numbered usages to remove | `$kinds`, `$marks`, `$leftovers_file`, `$usages` |
+| coder_cleanup_held.md | fix, cleanup runs after the round or a revise: the usages, none to remove | `$kinds`, `$marks`, `$leftovers_file`, `$usages` |
+| coder_concerns.md | fix: the attempt that answers the review round, its numbered concerns | `$answers_file`, `$revert`, `$concerns` |
 | wrap_up.md | the resumed session after the turn limit | `$turns`, `$notes`, `$written` |
-| reviewer.md | every model review: criteria and scope | |
+| reviewer.md | both reviewers of the round: criteria, scope, concern kinds | |
 | reviewer_cleanup.md | reviews of cleanup runs | `$kinds` |
-| rereview.md | focused re-reviews | `$sha`, `$concerns`, `$earlier`, `$base` |
-| rereview_earlier.md | re-reviews after earlier re-reviews | `$concerns` |
-| rereview_reasons.md | re-reviews of cleanup runs | |
-| reviewer_question.md | any review after an attempt that left a `deep-review:` question, last in the prompt | `$question` |
 
 ## Format
 
@@ -71,11 +68,12 @@ Most reasons came from a run that went wrong without the rule.
 | coder_rules.md, search before reading | Each turn re-sends the whole context: a whole file or a content grep over the platform sources (up to 17k characters) stays in it for the rest of the attempt. |
 | coder_cleanup.md, callers' contracts | A restartable read and fallback colour keys changed what callers and users got, and four attempts added machinery to restore it ([cleanup runs](design.md#cleanup-runs---also-fix)). |
 | coder_concerns.md, smallest change and the revert sentence | Rewriting the same code for each round's concerns drew new concerns every review. |
+| coder_concerns.md, answer each by number, declining allowed, nobody reviews again | [One review round](design.md#review): five reviews of one run raised 2, 3, 2, 4 and 4 concerns, mostly one cosmetic colour difference, and the answers grew the change fourfold. A human now reads each answer; a cosmetic, speculative or out-of-scope concern is declined with a reason instead of fixed. |
+| coder_cleanup_held.md | After the round no attempt removes more usages: a removal would be code no reviewer saw. |
 | wrap_up.md, files deleted | Written before the cap, they may describe work the wrap-up undid. |
 | reviewer.md, platform-intent criteria | A reviewer approved a renamed deprecated read as "behaviour unchanged" and suggested an API that was itself deprecated on the target. |
 | reviewer.md, concerns need a real trigger | Reviews kept raising new concerns each round, and the loop spent all its attempts answering them. |
+| reviewer.md, cosmetic differences under changed settings are observations; concern kinds | The concerns of hub run 49784420744 were mostly one colour difference that shows only in a customised scheme. The kind, the reviewer's, decides which declined concerns hold the PR as a draft. |
 | reviewer_cleanup.md, reasons hold up | Not shown the coder's reason for keeping a blocking read on the EDT, a reviewer requested changes and got a click handler rewritten as async. |
 | reviewer_cleanup.md, revert instead of a new mechanism | Concerns answered with new machinery drew new concerns each round ([cleanup runs](design.md#cleanup-runs---also-fix)). |
-| rereview*.md | [Focused re-reviews](design.md#review): a re-review of a small fix re-read a whole branch the first review had already judged. |
-| reviewer.md, files no fix needs; rereview.md, the file-list exception | A run committed a Kotlin session marker (`.kotlin/sessions/*.salive`); the reviewer saw it but judged only caller failures, and a re-review's scope excluded what earlier reviews had seen ([history](history.md#2026-12-11-build-and-tool-directories-stay-out-of-commits-a-branch-that-adds-files-there-is-rejected)). |
-| coder_notes.md, the `deep-review:` line; reviewer_question.md | [One review per round](design.md#review): the coder knows what it couldn't settle, and that question picks the deeper reviewer instead of a second review confirming the first. The examples (a caller through a lambda, whether a platform call asserts its thread) are the two misses neither agent caught in an earlier replay. Size is excluded: a large change isn't a hard one. |
+| reviewer.md, files no fix needs | A run committed a Kotlin session marker (`.kotlin/sessions/*.salive`); the reviewer saw it but judged only caller failures ([history](history.md#2026-12-11-build-and-tool-directories-stay-out-of-commits-a-branch-that-adds-files-there-is-rejected)). |

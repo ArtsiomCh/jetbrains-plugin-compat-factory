@@ -36,30 +36,65 @@ def branch_worktree(tmp_path: Path, monkeypatch):
     return state, wt
 
 
+def _reviewer(seen=None, verdicts=None, fail=None):
+    """A fake agents.run_reviewer: verdicts maps a role to (verdict, [(kind, text)]); fail maps a role to an
+    exception."""
+    verdicts = verdicts or {}
+
+    def run_reviewer(spec, role, diff, state, commits="", files=""):
+        if seen is not None:
+            seen.append({"spec": spec, "role": role, "diff": diff, "commits": commits, "files": files})
+        if fail and role in fail:
+            raise fail[role]
+        verdict, concerns = verdicts.get(role, ("approve", []))
+        return {"verdict": verdict, "summary": f"{role} summary", "reviewer": spec, "role": role,
+                "concerns": [{"kind": k, "text": t} for k, t in concerns], "stats": ""}
+    return run_reviewer
+
+
 def test_review_is_given_the_branch_commit_messages(branch_worktree, monkeypatch):
     state, wt = branch_worktree
-    seen = {}
-    monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits, **k: seen.update(commits=commits, diff=diff)
-                        or {"verdict": "approve", "concerns": [], "summary": ""})
-    update = nodes.review(state)
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex:sol:medium")
+    monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
+    monkeypatch.setattr(quota, "read", lambda spec, role="": quota.Quota())
+    seen = []
+    monkeypatch.setattr(nodes, "run_reviewer", _reviewer(seen))
+    nodes.review({**state, "attempts": 1})
     head = git(wt, "rev-parse", "--short", "HEAD").strip()
-    assert seen["commits"] == f"commit {head}\nbump" and "gradle.properties" in seen["diff"]
-    assert "platform_sources" not in update  # FACTORY_REVIEWER=none: guard checks need no sources
+    assert seen[0]["commits"] == f"commit {head}\nbump" and "gradle.properties" in seen[0]["diff"]
 
 
 def test_review_rejects_build_output_the_coder_committed(branch_worktree, monkeypatch):
     """A Kotlin session marker reached a commit (2026-12-11); a commit made without stage_all (a
-    maintainer's on a resumed PR) still could."""
+    maintainer's on a resumed PR) still could. The guards block before any reviewer runs."""
     state, wt = branch_worktree
     monkeypatch.setenv("FACTORY_REVIEWER", "codex:gpt-6.2-astra:high")
-    monkeypatch.setattr(agents, "_codex_review", lambda *a: pytest.fail("no model review past the guards"))
+    monkeypatch.setattr(nodes, "run_reviewer", lambda *a: pytest.fail("no model review past the guards"))
     (wt / ".kotlin" / "sessions").mkdir(parents=True)
     (wt / ".kotlin" / "sessions" / "kotlin-compiler-1.salive").write_text("")
     git(wt, "add", "-A")
     git(wt, "commit", "-q", "-m", "fix")
-    review = nodes.review({**state, "attempts": 1})["review"]
-    assert review["verdict"] == "request_changes"
-    assert review["concerns"] == ["Build output or tool files added: .kotlin/sessions/kotlin-compiler-1.salive"]
+    update = nodes.review({**state, "attempts": 1})
+    assert update["review"] == {} and [p["kind"] for p in update["problems"]] == ["guard"]
+    assert update["problems"][0]["text"] == "Build output or tool files added: .kotlin/sessions/kotlin-compiler-1.salive"
+    assert routes.after_review({**state, "attempts": 1, **update}) == "fix"
+    assert routes.after_review({**state, "attempts": 5, **update}) == "escalate"
+
+
+def test_verify_blocks_on_the_guards_before_and_after_the_review(branch_worktree):
+    state, wt = branch_worktree
+    state["verify_cmd"] = [sys.executable, "-c", "pass"]
+    (wt / ".kotlin").mkdir()
+    (wt / ".kotlin" / "x.salive").write_text("")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-q", "-m", "fix")
+    update = nodes.verify({**state, "attempts": 1})
+    guard = [p for p in update["problems"] if p["kind"] == "guard"]
+    assert guard and guard[0]["text"].endswith(".kotlin/x.salive")
+    assert "start_problems" not in update or all(p["kind"] != "guard" for p in update["start_problems"])
+    reviewed = {**state, "build_ok": True, "problems": guard, "attempts": 2,
+                "review": {"reviews": [], "concerns": []}, "answers": {}}
+    assert routes.after_verify(reviewed) == "fix"  # a guard violation after the review is repaired too
 
 
 def test_a_local_ready_pr_refuses_build_output_committed_after_the_review(branch_worktree, monkeypatch):
@@ -122,36 +157,38 @@ def test_a_refused_local_publish_goes_back_to_a_fresh_gate(branch_worktree, monk
 
 def test_a_full_review_gets_the_branch_file_list(branch_worktree, monkeypatch):
     state, wt = branch_worktree
-    seen = {}
-    monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits, **k: seen.update(k)
-                        or {"verdict": "approve", "concerns": [], "summary": ""})
-    nodes.review(state)
-    assert seen["previous"] is None and seen["files"] == "M\tgradle.properties" and seen["added"] == []
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex:sol:medium")
+    monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
+    monkeypatch.setattr(quota, "read", lambda spec, role="": quota.Quota())
+    seen = []
+    monkeypatch.setattr(nodes, "run_reviewer", _reviewer(seen))
+    nodes.review({**state, "attempts": 1})
+    assert seen[-1]["files"] == "M\tgradle.properties"
     git(wt, "mv", "src/A.kt", "debug.log")  # an R100 with renames: the reviewer looks for A
     git(wt, "commit", "-q", "-m", "move")
-    nodes.review(state)
-    assert seen["files"].splitlines() == ["A\tdebug.log", "M\tgradle.properties", "D\tsrc/A.kt"]
+    nodes.review({**state, "attempts": 1})
+    assert seen[-1]["files"].splitlines() == ["A\tdebug.log", "M\tgradle.properties", "D\tsrc/A.kt"]
 
 
 def test_a_bump_only_change_skips_the_model_review(branch_worktree, monkeypatch):
     state, wt = branch_worktree
     monkeypatch.setenv("FACTORY_REVIEWER", "codex:gpt-6.2-astra:high")
     monkeypatch.setattr(nodes, "platform_sources", lambda s: pytest.fail("no sources for a bump"))
-    monkeypatch.setattr(agents, "_codex_review", lambda *a: pytest.fail("no model review for a bump"))
-    review = nodes.review(state)["review"]
-    assert review["verdict"] == "approve" and "version bump" in review["summary"]
+    monkeypatch.setattr(nodes, "run_reviewer", lambda *a: pytest.fail("no model review for a bump"))
+    update = nodes.review(state)
+    assert "version bump" in update["review"]["guards_only"] and routes.round_done({**state, **update})
+    assert routes.after_review({**state, **update}) == "open_pr"
 
-    reviewed = []
     monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
-    monkeypatch.setattr(agents, "_codex_review", lambda *a: reviewed.append(1) or agents.Review(
-        verdict="approve", summary="ok", stats="1k in"))
-    assert nodes.review({**state, "attempts": 1})["review"]["verdict"] == "approve" and reviewed  # an agent ran
+    monkeypatch.setattr(quota, "read", lambda spec, role="": quota.Quota())
+    seen = []
+    monkeypatch.setattr(nodes, "run_reviewer", _reviewer(seen))
+    assert nodes.review({**state, "attempts": 1})["review"]["reviews"] and seen  # an agent ran
     (wt / "gradle.properties").write_text("pluginUntilBuild = 263.*\nkotlin.stdlib.default.dependency = false\n")
     git(wt, "commit", "-qam", "more than the bump, in the same file")
     update = nodes.review(state)
-    assert len(reviewed) == 2
-    assert update["history"][-1].splitlines()[:2] == ["Review of attempt 0 by codex:gpt-6.2-astra:high: approve "
-                                                      "(0 concerns)", "Usage: 1k in"]
+    assert len(seen) == 2
+    assert "Review round at attempt 0: 0 concerns from 1 reviewer(s)" in update["history"]
 
 
 def test_a_failed_first_build_keeps_the_first_verifier_notices(branch_worktree):
@@ -167,182 +204,131 @@ def test_a_failed_first_build_keeps_the_first_verifier_notices(branch_worktree):
     assert "start_problems" not in nodes.verify({**state, **update})  # set once it has notices
 
 
-def test_review_verdict_stands_until_the_commits_or_reasons_change(branch_worktree, monkeypatch):
+def _codex_limits(weekly: float, short: float = 10, limited: bool = False) -> quota.Quota:
+    windows = (("5h", quota._Window(short, None, limited)), ("7d", quota._Window(weekly, None, False)))
+    return quota.Quota(max(weekly, short), limited, f"5h {short:.0f}%, 7d {weekly:.0f}%", windows=windows)
+
+
+@pytest.fixture
+def two_reviewers(branch_worktree, monkeypatch):
+    """CI with a Codex login: codex required, claude second; both quotas readable."""
     state, wt = branch_worktree
-    reviews = iter([{"verdict": "request_changes", "concerns": ["A.kt:1 wrong"], "summary": ""},
-                    {"verdict": "approve", "concerns": [], "summary": ""},
-                    {"verdict": "request_changes", "concerns": ["reason doesn't hold"], "summary": ""}])
-    monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits, **k: next(reviews))
-    state = {**state, **nodes.review(state)}
-    again = nodes.review(state)  # a second look must not approve the rejected diff
-    assert set(again) == {"history", "review_unavailable", "reviewer_limit"}
-    assert "(request_changes) stands" in again["history"][0]
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex:sol:medium")
+    monkeypatch.setenv("FACTORY_REVIEWER_FALLBACK", "codex:luna:high")
+    monkeypatch.setenv("FACTORY_REVIEWER_SECOND", "claude:opus:medium")
+    monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
+    readings = {"codex": _codex_limits(20), "claude": _codex_limits(30)}
+    monkeypatch.setattr(quota, "read", lambda spec, role="": readings[spec.split(":")[0]])
     (wt / "src" / "A.kt").write_text("val a = 2\n")
-    git(wt, "commit", "-qam", "change")
-    state = {**state, **nodes.review(state)}
-    assert state["review"]["verdict"] == "approve"
-    state["leftover_reasons"] = {"use A": "missing on 233"}  # a reason-only retry reaches the reviewer
-    assert nodes.review(state)["review"]["verdict"] == "request_changes"
+    git(wt, "commit", "-qam", "attempt 1")
+    return {**state, "attempts": 1}, wt, readings
 
 
-def test_a_re_review_sees_what_changed_since_a_rejection(branch_worktree, monkeypatch):
-    state, wt = branch_worktree
-    state["attempts"] = 1
+def test_both_reviewers_approve_and_the_pr_goes_ready(two_reviewers, monkeypatch):
+    state, wt, _ = two_reviewers
     seen = []
-    verdicts = iter([{"verdict": "request_changes", "concerns": ["A.kt:1 wrong"], "summary": "", "model_reviewed": True},
-                     {"verdict": "request_changes", "concerns": ["still"], "summary": "", "model_reviewed": False},
-                     {"verdict": "approve", "concerns": [], "summary": "", "model_reviewed": True},
-                     {"verdict": "approve", "concerns": [], "summary": "", "model_reviewed": True}])
-    monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits, previous=None, **k:
-                        seen.append(previous) or next(verdicts))
-
-    def commit(text):
-        (wt / "src" / "A.kt").write_text(text)
-        git(wt, "commit", "-qam", text)
-
-    state = {**state, **nodes.review(state)}
-    assert seen[-1] is None  # the first review sees the whole branch
-    commit("val a = 2\n")
-    state = {**state, **nodes.review(state)}
-    assert seen[-1].concerns == ["A.kt:1 wrong"] and "+val a = 2" in seen[-1].since
-    assert "gradle.properties" not in seen[-1].since and "gradle.properties" in seen[-1].files
-    assert "src/A.kt" in seen[-1].touched and "gradle.properties" not in seen[-1].touched
-    assert state["earlier_concerns"] == ["A.kt:1 wrong"]
-    commit("val a = 3\n")  # the last verdict was the guards' alone: no model saw the branch then
-    state = {**state, **nodes.review(state)}
-    assert seen[-1] is None and state["earlier_concerns"] == []
-    state["review"] = {"verdict": "request_changes", "concerns": ["x"], "model_reviewed": True}
-    git(wt, "commit", "-q", "--amend", "-m", "rewritten")  # reviewed commit no longer in the branch
-    nodes.review(state)
-    assert seen[-1] is None and len(seen) == 4
+    monkeypatch.setattr(nodes, "run_reviewer", _reviewer(seen))
+    update = nodes.review(state)
+    assert sorted((s["spec"], s["role"]) for s in seen) == [("claude:opus:medium", "second"),
+                                                            ("codex:sol:medium", "required")]
+    state = {**state, **update}
+    assert update["review"]["concerns"] == [] and update["reviewed_sha"] == git(wt, "rev-parse", "HEAD").strip()
+    assert [e["role"] for e in update["timeline"]] == ["required", "second"]
+    assert routes.after_review(state) == "open_pr" and nodes.held_reason(state) is None
+    state = {**state, "problems": [], "build_ok": True}
+    assert routes.after_verify(state) == "open_pr"  # no second round
 
 
-def test_a_re_review_falls_back_to_a_full_one(branch_worktree, monkeypatch):
-    state, wt = branch_worktree
+def test_concerns_from_both_reviewers_are_numbered_with_their_reviewer(two_reviewers, monkeypatch):
+    state, wt, _ = two_reviewers
+    monkeypatch.setattr(nodes, "run_reviewer", _reviewer(verdicts={
+        "required": ("request_changes", [("correctness", "A.kt:1 lost the guard")]),
+        "second": ("request_changes", [("tests", "no test for A"), ("other", "rename b")])}))
+    update = nodes.review(state)
+    assert update["review"]["concerns"] == [
+        {"n": 1, "reviewer": "codex:sol:medium", "kind": "correctness", "text": "A.kt:1 lost the guard"},
+        {"n": 2, "reviewer": "claude:opus:medium", "kind": "tests", "text": "no test for A"},
+        {"n": 3, "reviewer": "claude:opus:medium", "kind": "other", "text": "rename b"}]
+    assert "Review round at attempt 1: 3 concerns from 2 reviewer(s)" in update["history"]
+    state = {**state, **update}
+    assert routes.owes_answer(state) and routes.after_review(state) == "fix"
+    assert routes.after_review({**state, "attempts": 5}) == "open_pr"  # no attempt left: shown unanswered
+
+
+def test_one_reviewers_concerns(two_reviewers, monkeypatch):
+    state, wt, _ = two_reviewers
+    monkeypatch.setattr(nodes, "run_reviewer", _reviewer(verdicts={
+        "second": ("request_changes", [("compatibility", "breaks on 233")])}))
+    update = nodes.review(state)
+    assert [c["reviewer"] for c in update["review"]["concerns"]] == ["claude:opus:medium"]
+    assert [r["verdict"] for r in update["review"]["reviews"]] == ["approve", "request_changes"]
+
+
+@pytest.mark.parametrize("claude, why", [
+    (_codex_limits(51), "7d 51% used, over 50%"),
+    (_codex_limits(10, short=60), "5h 60% used, over 50%"),
+    (_codex_limits(10, short=100, limited=True), "at its usage limit (5h 100%, 7d 10%)"),
+])
+def test_a_second_reviewer_over_its_quota_is_skipped(two_reviewers, monkeypatch, claude, why):
+    state, wt, readings = two_reviewers
+    readings["claude"] = claude
     seen = []
-    monkeypatch.setattr(nodes, "review_diff", lambda diff, st, commits, previous=None, **k:
-                        seen.append(previous) or {"verdict": "request_changes", "concerns": ["c"], "summary": "",
-                                                  "model_reviewed": True})
-    state = {**state, "attempts": 1, **nodes.review({**state, "attempts": 1})}
-    (wt / "src" / "Big.kt").write_text("x" * (nodes.MAX_DIFF_CHARS + 1))  # a cut re-review would judge part
-    git(wt, "add", "-A")
-    git(wt, "commit", "-qm", "big")
-    state = {**state, **nodes.review(state)}
-    assert seen[-1] is None
-    assert state["concern_counts"] == [1]  # a full review starts a new stall series
-    git(wt, "checkout", "-q", "-b", "side", "main")  # a merge brings in commits that aren't the coder's
-    (wt / "src" / "Other.kt").write_text("class Other\n")
-    git(wt, "add", "-A")
-    git(wt, "commit", "-qm", "upstream")
-    git(wt, "checkout", "-q", "compat/263.1")
-    git(wt, "merge", "-q", "--no-edit", "side")
-    nodes.review(state)
-    assert seen[-1] is None and len(seen) == 3
+    monkeypatch.setattr(nodes, "run_reviewer", _reviewer(seen))
+    update = nodes.review(state)
+    assert [s["role"] for s in seen] == ["required"]
+    assert update["review"]["skipped"] == f"claude:opus:medium: {why}"
+    assert f"Second reviewer claude:opus:medium skipped: {why}" in update["history"]
+    assert update["timeline"][-1]["verdict"] == "skipped"
+    body = nodes._pr_body({**state, **update}, "header")
+    assert f"- Second reviewer skipped: claude:opus:medium: {why}" in body
+    assert routes.after_review({**state, **update}) == "open_pr"  # the run goes on
 
 
-def _codex_limits(weekly: float, week_elapsed: float, short: float = 10) -> quota.Quota:
-    now, week = time.time(), 7 * 24 * 60
-    windows = (("5h", quota._Window(short, now + 3600, False, 300)),
-               ("7d", quota._Window(weekly, now + (1 - week_elapsed / 100) * week * 60, False, week)))
-    return quota.Quota(max(weekly, short), False, f"5h {short}%, 7d {weekly}%", long=windows[1:], windows=windows)
+def test_a_failing_second_reviewer_is_skipped(two_reviewers, monkeypatch):
+    state, wt, _ = two_reviewers
+    monkeypatch.setattr(nodes, "run_reviewer", _reviewer(fail={"second": RuntimeError("claude failed (1):\nexit 1")}))
+    update = nodes.review(state)
+    assert update["review_unavailable"] == "" and len(update["review"]["reviews"]) == 1
+    assert update["review"]["skipped"] == "claude:opus:medium: it failed (exit 1)"
+    assert "Second reviewer claude:opus:medium skipped: it failed (exit 1)" in update["history"]
 
 
-def test_the_coders_open_question_picks_the_deep_reviewer_for_one_review(branch_worktree, monkeypatch):
+def test_the_second_reviewer_is_off_when_unset(branch_worktree, monkeypatch):
     state, wt = branch_worktree
-    monkeypatch.setenv("FACTORY_REVIEWER", "codex:sol")
-    monkeypatch.setenv("FACTORY_REVIEWER_DEEP", "codex:astra")
-    monkeypatch.setenv("FACTORY_REVIEWER_FALLBACK", "codex:luna")
+    monkeypatch.setenv("FACTORY_REVIEWER", "claude:opus:high")
+    monkeypatch.delenv("FACTORY_REVIEWER_SECOND", raising=False)
     monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
-    limits = {"now": _codex_limits(20, 50)}
-    monkeypatch.setattr(quota, "codex_quota", lambda: limits["now"])
-    calls = []
-
-    def review_diff(diff, st, commits, previous=None, reviewer=None, **k):
-        calls.append((reviewer, previous is not None))
-        return {"verdict": "request_changes", "concerns": ["A.kt:1 wrong"], "summary": "", "model_reviewed": True}
-
-    monkeypatch.setattr(nodes, "review_diff", review_diff)
-
-    def commit(text):
-        (wt / "src" / "A.kt").write_text(text)
-        git(wt, "commit", "-qam", text)
-
-    state = {**state, "attempts": 1, **nodes.review({**state, "attempts": 1})}
-    assert calls == [("codex:sol", False)]  # no question: the main model
-    assert any("reviewer codex:sol (no open question from the coder)" in h for h in state["history"])
-    commit("val a = 2\n")
-    state = {**state, "deep_review_question": "Does Foo.kt:3 run under the read lock its caller takes?"}
-    state = {**state, **nodes.review(state)}
-    # One review, on the deep model, still focused on what changed: the stall series goes on.
-    assert calls[1:] == [("codex:astra", True)] and state["concern_counts"] == [1, 1]
-    assert any("reviewer codex:astra (the coder's open question)" in h for h in state["history"])
-    commit("val a = 3\n")
-    limits["now"] = _codex_limits(70, 50)  # the week spent ahead of its pace
-    state = {**state, **nodes.review(state)}
-    assert calls[2:] == [("codex:sol", True)]
-    assert any("the coder's open question, but 7d 70% used at 50% of its window, ahead of pace" in h
-               for h in state["history"])
-    commit("val a = 4\n")
-    limits["now"] = _codex_limits(96, 99)
-    nodes.review(state)
-    assert calls[3:] == [("codex:luna", True)]
+    monkeypatch.setattr(quota, "read", lambda spec, role="": quota.Quota())
+    seen = []
+    monkeypatch.setattr(nodes, "run_reviewer", _reviewer(seen))
+    update = nodes.review({**state, "attempts": 1})
+    assert [s["role"] for s in seen] == ["required"] and update["review"]["skipped"] == ""
 
 
-@pytest.mark.parametrize("line", [
-    "deep-review: Is X on the EDT?", "`deep-review:` Is X on the EDT?", "- deep-review: Is X on the EDT?",
-    "**deep-review:** Is X on the EDT?", "  > Deep-Review:   Is X   on the EDT?",
-])
-def test_split_notes_finds_the_question_however_it_is_marked_up(line):
-    assert agents.split_notes(f"- a fact\n{line}\n- another") == ("- a fact\n- another", "Is X on the EDT?")
+def test_a_required_reviewer_near_its_limit_uses_the_fallback_and_at_it_pauses(two_reviewers, monkeypatch):
+    state, wt, readings = two_reviewers
+    readings["codex"] = _codex_limits(96)
+    seen = []
+    monkeypatch.setattr(nodes, "run_reviewer", _reviewer(seen))
+    update = nodes.review(state)
+    assert ("codex:luna:high", "required") in [(s["spec"], s["role"]) for s in seen]
+    assert "Reviewer fallback: codex:luna:high" in update["history"]
+    readings["codex"] = _codex_limits(10, short=100, limited=True)
+    monkeypatch.setattr(nodes, "run_reviewer", lambda *a: pytest.fail("no call at the limit"))
+    update = nodes.review(state)
+    assert update["review_unavailable"].startswith("codex is at its usage limit")
+    assert "review" not in update and routes.after_review({**state, **update}) == "pause"
 
 
-def test_split_notes_drops_an_empty_marker_and_ignores_the_word_elsewhere():
-    assert agents.split_notes("deep-review:\n- why a deep-review: line is missing") == (
-        "- why a deep-review: line is missing", "")
-
-
-@pytest.mark.parametrize("env, limits, expected, why", [
-    ({}, (20, 50), "codex:sol", "no FACTORY_REVIEWER_DEEP"),                          # an older workflow copy
-    ({"FACTORY_REVIEWER_DEEP": "codex:astra"}, (96, 99), "codex:luna", "7d at 96%"),  # near a limit
-    ({"FACTORY_REVIEWER_DEEP": "codex:astra", "FACTORY_REVIEWER_FALLBACK": ""}, (96, 99), "codex:sol", "7d at 96%"),
-])
-def test_pick_reviewer_with_a_question_but_no_deep_tier(monkeypatch, env, limits, expected, why):
-    monkeypatch.setenv("FACTORY_REVIEWER", "codex:sol")
-    monkeypatch.setenv("FACTORY_REVIEWER_FALLBACK", "codex:luna")
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
-    monkeypatch.setattr(quota, "codex_quota", lambda: _codex_limits(*limits))
-    notes = []
-    spec, _ = nodes._pick_reviewer({"deep_review_question": "Is X on the EDT?"}, notes)
-    assert spec == expected and notes[0].endswith(f"reviewer {expected} ({why})")
-
-
-def test_a_new_question_on_an_unchanged_branch_gets_a_review(branch_worktree, monkeypatch):
-    state, wt = branch_worktree
-    monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
-    monkeypatch.setattr(quota, "codex_quota", lambda: quota.Quota())
-    calls = []
-    monkeypatch.setattr(nodes, "review_diff", lambda *a, **k: calls.append(1) or
-                        {"verdict": "request_changes", "concerns": ["c"], "summary": "", "model_reviewed": True})
-    state = {**state, "attempts": 1, **nodes.review({**state, "attempts": 1})}
-    nodes.review(state)
-    assert len(calls) == 1  # nothing new: the verdict stands
-    nodes.review({**state, "deep_review_question": "Is X on the EDT?"})
-    assert len(calls) == 2
-
-
-def test_an_attempts_question_replaces_the_last_one_and_leaves_the_notes(branch_worktree, monkeypatch):
-    state, wt = branch_worktree
-    notes = "- Foo.kt:3 runs on a pooled thread\ndeep-review: Is   Foo.kt:9's lambda called on the EDT?\n"
-    monkeypatch.setattr(nodes, "run_coding_agent", _agent("Fix A\n\nWhy.", notes=notes))
-    update = nodes.fix({**state, "deep_review_question": "an earlier one"})
-    assert update["deep_review_question"] == "Is Foo.kt:9's lambda called on the EDT?"
-    assert "deep-review" not in update["coder_notes"] and "pooled thread" in update["coder_notes"]
-    monkeypatch.setattr(nodes, "run_coding_agent", _agent("Fix A\n\nWhy.", notes="- nothing open\n"))
-    assert nodes.fix({**state, **update})["deep_review_question"] == ""
-    # A discarded attempt's question was about edits that are gone.
-    monkeypatch.setattr(nodes, "run_coding_agent", _agent(None, stopped="turn limit", notes=notes))
-    assert nodes.fix({**state, **update})["deep_review_question"] == ""
+def test_a_failed_required_review_sets_the_seconds_aside(two_reviewers, monkeypatch):
+    state, wt, _ = two_reviewers
+    monkeypatch.setattr(nodes, "REVIEW_RETRY_WAIT", 0)
+    monkeypatch.setattr(nodes, "run_reviewer", _reviewer(fail={"required": RuntimeError("codex failed (1):\nboom")},
+                                                         verdicts={"second": ("approve", [])}))
+    update = nodes.review(state)
+    assert update["review_unavailable"] == "the reviewer failed: boom" and "review" not in update
+    assert any(h.startswith("The second reviewer's review is set aside") for h in update["history"])
+    assert routes.after_review({**state, **update}) == "escalate"
 
 
 def _agent(write=None, stopped="", session="", commit=False, wrapped=False, notes=None, prompts=None):
@@ -433,8 +419,8 @@ def test_the_coders_notes_reach_the_next_attempt_but_never_the_branch(branch_wor
 
 def test_the_timeline_records_each_attempt_verify_and_review(branch_worktree, monkeypatch):
     state, wt = branch_worktree
-    reading = quota.Quota(40.0, windows=(("5h", quota._Window(40.4, None, False, 300)), ("7d", quota._Window(
-        float("nan"), None, False, 10080))))
+    reading = quota.Quota(40.0, windows=(("5h", quota._Window(40.4, None, False)), ("7d", quota._Window(
+        float("nan"), None, False))))
     monkeypatch.setattr(quota, "read", lambda spec, role="": reading)
     monkeypatch.setenv("FACTORY_AGENT", "claude:opus:medium")
     monkeypatch.setattr(nodes, "run_coding_agent", _agent("Guard the read\n\nwhy"))
@@ -453,10 +439,12 @@ def test_the_timeline_records_each_attempt_verify_and_review(branch_worktree, mo
     assert nodes.fix(state)["timeline"] == [{**committed, "attempt": 2, "coder": "custom", "result": "no_changes",
                                             "lines": [0, 0], "quota": {}}]
     monkeypatch.setenv("FACTORY_REVIEWER", "codex:sol:medium")
-    monkeypatch.setattr(nodes, "review_diff", lambda *a, **k: {
-        "verdict": "request_changes", "concerns": ["one", "two"], "summary": "", "model_reviewed": True})
+    monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
+    monkeypatch.setattr(nodes, "run_reviewer", _reviewer(verdicts={
+        "required": ("request_changes", [("correctness", "one"), ("other", "two")])}))
     assert nodes.review(state)["timeline"] == [{"event": "review", "attempt": 1, "reviewer": "codex:sol:medium",
-                                               "verdict": "request_changes", "concerns": ["one", "two"],
+                                               "role": "required", "verdict": "request_changes",
+                                               "concerns": ["[correctness] one", "[other] two"],
                                                "quota": {"5h": 40}}]
     script = "import sys; sys.exit(1)"
     assert nodes.verify({**state, "verify_cmd": [sys.executable, "-c", script]})["timeline"] == [
@@ -502,15 +490,17 @@ LIMIT = "You've hit your usage limit. Upgrade to Pro or try again at 3:20 PM."
 
 
 def _reviewed_once(state, wt):
-    """The branch after attempt 1, its review requesting changes, and attempt 2's commit."""
+    """The branch after attempt 1, its review round with one concern, and attempt 2's answer commit."""
     (wt / "src" / "A.kt").write_text("val a = 2\n")
     git(wt, "commit", "-qam", "attempt 1")
     sha = git(wt, "rev-parse", "HEAD").strip()
     (wt / "src" / "A.kt").write_text("val a = 3\n")
     git(wt, "commit", "-qam", "attempt 2")
-    return {**state, "attempts": 2, "reviewed": sha + "{}", "reviewed_sha": sha, "review": {
-        "verdict": "request_changes", "summary": "two problems", "concerns": ["A.kt:1 cancellation"],
-        "model_reviewed": True}}
+    return {**state, "attempts": 2, "reviewed_sha": sha, "answers": {"1": {"status": "fixed", "text": "guarded"}},
+            "review": {"reviews": [{"reviewer": "codex:sol:high", "role": "required", "verdict": "request_changes",
+                                    "summary": "two problems"}], "skipped": "",
+                       "concerns": [{"n": 1, "reviewer": "codex:sol:high", "kind": "correctness",
+                                     "text": "A.kt:1 cancellation"}]}}
 
 
 @pytest.mark.parametrize("failures, calls, unavailable", [
@@ -520,26 +510,31 @@ def _reviewed_once(state, wt):
     ([RuntimeError("codex reviewer failed (1):\nstream disconnected")], 2, ""),  # the retry worked
 ])
 def test_a_failed_review_escalates_with_the_commits(branch_worktree, monkeypatch, failures, calls, unavailable):
+    """A retry_review whose round fails: the earlier round's record stays for the PR."""
     state, wt = branch_worktree
     state = _reviewed_once(state, wt)
     monkeypatch.setenv("FACTORY_REVIEWER", "codex:gpt-6.2-astra:high")
     monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
+    monkeypatch.setattr(quota, "read", lambda spec, role="": quota.Quota())
     monkeypatch.setattr(nodes, "REVIEW_RETRY_WAIT", 0)
     raised = iter(failures)
+    seen = []
+    ok = _reviewer()
 
-    def codex(*a):
+    def run_reviewer(*a):
+        seen.append(1)
         if (e := next(raised, None)) is not None:
             raise e
-        return agents.Review(verdict="approve", summary="ok")
+        return ok(*a)
 
-    seen = []
-    monkeypatch.setattr(agents, "_codex_review", lambda *a: seen.append(1) or codex(*a))
+    monkeypatch.setattr(nodes, "run_reviewer", run_reviewer)
     update = nodes.review(state)
     assert len(seen) == calls
     if not unavailable:
-        assert update["review"]["verdict"] == "approve" and update["review_unavailable"] == ""
+        assert update["review"]["concerns"] == [] and update["review_unavailable"] == ""
+        assert update["answers"] is None  # a new round owes its own answer
         return
-    assert unavailable in update["review_unavailable"] and "review" not in update and "reviewed" not in update
+    assert unavailable in update["review_unavailable"] and "review" not in update
     assert update["history"][-1].startswith(f"Review of attempt 2: not run, the reviewer failed: {unavailable}")
     state = {**state, **update}
     if unavailable == LIMIT:  # a usage limit resets: the work waits in a paused draft
@@ -554,31 +549,11 @@ def test_a_failed_review_escalates_with_the_commits(branch_worktree, monkeypatch
     assert nodes.escalate(state)["status"] == "escalated"
     title, body, draft = pushed[0]
     assert draft and title == "[needs human] Compatibility with 2026.3"
-    assert f"didn't run (the reviewer failed: {unavailable}" in body and "**Review:** not run - the reviewer" in body
+    assert f"**Review:** not run - the reviewer failed: {unavailable}" in body
     sha = state["reviewed_sha"][:7]
-    assert f"**The last review that ran** (at {sha}): request_changes - two problems\n- A.kt:1 cancellation" in body
-
-
-def test_reviewer_quota_picks_the_model_or_skips_the_call(branch_worktree, monkeypatch):
-    state, wt = branch_worktree
-    state = _reviewed_once(state, wt)
-    monkeypatch.setenv("FACTORY_REVIEWER", "codex:gpt-6.2-sol:high")
-    monkeypatch.setenv("FACTORY_REVIEWER_FALLBACK", "codex:gpt-6-luna:high")
-    monkeypatch.setattr(nodes, "platform_sources", lambda s: pytest.fail("no sources for a review that won't run"))
-    monkeypatch.setattr(quota, "codex_quota", lambda: quota.Quota(100, True, "5h 100%, at the limit"))
-    monkeypatch.setattr(nodes, "review_diff", lambda *a, **k: pytest.fail("no call at the limit"))
-    update = nodes.review(state)
-    assert update["review_unavailable"] == "codex is at its usage limit: 5h 100%, at the limit"
-
-    monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
-    monkeypatch.setattr(quota, "codex_quota", lambda: _codex_limits(40, 50, short=96))
-    seen = {}
-    monkeypatch.setattr(nodes, "review_diff", lambda *a, reviewer=None, **k: seen.update(reviewer=reviewer) or
-                        {"verdict": "approve", "concerns": [], "summary": ""})
-    update = nodes.review(state)
-    assert seen["reviewer"] == "codex:gpt-6-luna:high"
-    assert ("Codex quota before the review: 5h 96%, 7d 40%; reviewer codex:gpt-6-luna:high (5h at 96%)"
-            in update["history"])
+    assert f"**Review round** (at {sha}):\n- codex:sol:high (required): request_changes - two problems" in body
+    assert "1. [correctness] (codex:sol:high) A.kt:1 cancellation\n   - **fixed**: guarded" in body
+    assert "**Commits after the review** (no reviewer saw them):" in body and "attempt 2" in body
 
 
 @pytest.mark.parametrize("earlier_work", [False, True])
@@ -605,10 +580,12 @@ def test_a_coder_at_its_usage_limit_ends_the_fixing(branch_worktree, monkeypatch
     log = next(h for h in state["history"] if h.startswith("Agent attempt 2:"))
     assert "edits discarded (kept as attempt-2/edits.patch in the coder-transcripts artifact)" in log
     assert state["work_to_ship"] == earlier_work
+    assert state["attempts"] == 2 and state["charged_attempts"] == 1  # discarded at the limit: not charged
+    assert "; not charged to the attempts" in log
     if earlier_work:
-        assert routes.after_fix(state) == "verify"
+        assert routes.after_fix(state) == "pause"  # no new commit: a verify would check the last one again
+        assert routes.after_fix({**state, "auto_gate": False}) == "verify"
         state["problems"] = [{"kind": "compatibility", "text": "x", "source": "s"}]
-        assert routes.after_verify({**state, "build_ok": True}) == "pause"  # no attempt 3 now; later
         assert routes.after_verify({**state, "build_ok": True, "auto_gate": False}) == "escalate"
     else:
         assert routes.after_fix(state) == "agent_unavailable"  # a bump-only draft would block later runs
@@ -651,7 +628,8 @@ def retry_coder(monkeypatch):
 
 BUILD = [{"kind": "build", "text": "compile failed", "source": "gradle"}]
 CLEAN = {"build_ok": True, "problems": []}
-REJECTED = {"verdict": "request_changes", "concerns": ["A.kt:1 wrong"], "summary": "", "model_reviewed": True}
+REJECTED = {"reviews": [], "skipped": "",
+            "concerns": [{"n": 1, "reviewer": "codex:x", "kind": "correctness", "text": "A.kt:1 wrong"}]}
 LEFT = {"kind": "deprecated", "text": "x", "source": "s"}
 
 
@@ -797,6 +775,92 @@ def test_a_revise_after_a_failed_review_starts_afresh(branch_worktree, monkeypat
     assert "A.kt:1 cancellation" not in prompts[0] and "rename it" in prompts[0]
 
 
+@pytest.mark.parametrize("round_ran", [True, False])
+def test_revise_fixes_and_verifies_without_a_review(branch_worktree, round_ran):
+    """revise: fix, verify, back to the gate; retry_review: a new round."""
+    state, wt = branch_worktree
+    state = {**(_reviewed_once(state, wt) if round_ran else {**state, "attempts": 1}), "auto_gate": False}
+    revised = {**state, "decision": {"action": "revise", "note": "n"}, "revised": True}
+    assert routes.after_gate(revised) == "fix"
+    assert routes.after_verify({**revised, "attempts": 3, "build_ok": True, "problems": []}) == "human_gate"
+    assert not routes.removal_round({**revised, "also_fix": ["deprecated"]})
+    assert routes.after_gate({"decision": {"action": "retry_review"}}) == "review"
+
+
+@pytest.mark.parametrize("auto_gate, after, end", [(True, "review", "open_pr"), (False, "human_gate", "human_gate")])
+def test_the_compiled_graph_ends_the_fixing_from_verify(monkeypatch, auto_gate, after, end):
+    """answer -> verify -> open_pr (CI) and revise -> verify -> human_gate (local): the routes aren't
+    enough, verify needs the edges too."""
+    from langgraph.checkpoint.memory import MemorySaver
+    from factory import graph as graph_mod
+    reached = []
+    monkeypatch.setattr(nodes, "fix", lambda state: {"answers": {}} if auto_gate else {})
+    monkeypatch.setattr(nodes, "verify", lambda state: {"build_ok": True, "problems": []})
+    monkeypatch.setattr(nodes, "open_pr", lambda state: reached.append("open_pr") or {"status": "pr_opened"})
+    monkeypatch.setattr(nodes, "human_gate",
+                        lambda state: reached.append("human_gate") or {"decision": {"action": "reject"}})
+    monkeypatch.setattr(nodes, "finish", lambda state: {})
+    graph = graph_mod.build_graph().compile(checkpointer=MemorySaver())
+    config = {"configurable": {"thread_id": "t"}}
+    start = {"auto_gate": auto_gate, "review": {"concerns": CONCERNS}, "answers": None}
+    if not auto_gate:
+        start.update(answers={}, revised=True, decision={"action": "revise"})
+    graph.update_state(config, start, as_node=after)
+    graph.invoke(None, config)
+    assert reached == [end]
+
+
+def test_a_gate_from_before_the_review_round_resumes(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    state = {**state, "review": {"verdict": "approve", "concerns": ["A.kt:1 old"], "summary": "ok"}}
+    shown = []
+    monkeypatch.setattr(nodes, "interrupt", lambda value: shown.append(value) or {"action": "approve"})
+    update = nodes.human_gate(state)
+    assert "- reviewer (required): approve - ok" in shown[0]["review"]
+    assert "1. [other] (reviewer) A.kt:1 old" in shown[0]["review"]
+    after = {**state, **update}
+    assert not routes.owes_answer(after) and nodes.held_reason(after) is None
+
+
+def test_a_legacy_zero_concern_approval_keeps_its_reviewer_and_summary(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    state = {**state, "review": {"reviewer": "codex:gpt-6.2-sol:medium", "verdict": "approve",
+                                 "concerns": [], "summary": "clean fix"}}
+    shown = []
+    monkeypatch.setattr(nodes, "interrupt", lambda value: shown.append(value) or {"action": "approve"})
+    update = nodes.human_gate(state)
+    expected = "- codex:gpt-6.2-sol:medium (required): approve - clean fix"
+    assert expected in shown[0]["review"]
+    after = {**state, **update}
+    assert expected in nodes._pr_body(after, "Compat update")
+    assert not routes.owes_answer(after) and nodes.held_reason(after) is None
+
+
+def test_a_guard_failing_retry_review_after_a_revise_reviews_the_repair(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    state = {**state, "attempts": 1, "auto_gate": False, "review": {"concerns": []}, "answers": {}}
+    for action in ("revise", "retry_review"):
+        monkeypatch.setattr(nodes, "interrupt", lambda value, action=action: {"action": action})
+        state.update(nodes.human_gate(state))
+    (wt / ".kotlin").mkdir()
+    (wt / ".kotlin" / "x.salive").write_text("")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-q", "-m", "at the gate")
+    state["revised"] = True  # a gate checkpointed before retry_review reset it: review() resets it too
+    state.update(nodes.review(state))
+    assert routes.after_review(state) == "fix"
+    state.update(attempts=2, build_ok=True, problems=[])  # fix, then verify
+    assert routes.after_verify(state) == "review"
+
+
+def test_the_answer_stays_nested_under_concern_10(branch_worktree):
+    state, wt = branch_worktree
+    concerns = [{**CONCERNS[1], "n": n} for n in range(1, 11)]
+    lines = nodes._review_lines({**state, "review": {"concerns": concerns}, "answers": {}})
+    ten = next(i for i, line in enumerate(lines) if line.startswith("10. "))
+    assert lines[ten + 1] == "    - **unanswered**" and lines[ten - 1] == "   - **unanswered**"
+
+
 def test_the_failure_reason_skips_codex_startup_lines():
     e = RuntimeError("codex reviewer failed (124):\nReading prompt from stdin...\n[timed out after 1800 s]")
     assert nodes._failure_reason(e) == "[timed out after 1800 s]"
@@ -819,3 +883,163 @@ def test_a_clean_build_without_a_target_report_escalates(branch_worktree):
     state = {**state, **nodes.verify(state)}
     assert [p["kind"] for p in state["problems"]] == ["unverified"]
     assert routes.after_verify(state) == "escalate"  # attempts left, none spent on it
+
+
+# ---------------------------------------------------------------- the answer to the round
+
+CONCERNS = [{"n": 1, "reviewer": "codex:sol:medium", "kind": "correctness", "text": "A.kt:1 lost the guard"},
+            {"n": 2, "reviewer": "claude:opus:medium", "kind": "other", "text": "rename a"}]
+
+
+def _answering(answers=None, raw=None, change=True):
+    """A coder that writes the answers file the prompt names (answers: a list, raw: the file's text)."""
+    def run(worktree, prompt, *a, **k):
+        msg_file = next(w for w in prompt.split() if w.startswith(".factory-commit-msg-"))
+        answers_file = next(w for w in prompt.split() if w.startswith(".factory-answers-"))
+        if change:
+            (Path(worktree) / "src" / "A.kt").write_text("val a = 3\n")
+            (Path(worktree) / msg_file).write_text("Guard A\n\nThe caller needs it.")
+        text = raw if raw is not None else json.dumps(answers)
+        (Path(worktree) / answers_file).write_text(text, encoding="utf-8")
+        return agents.AgentRun(0, "summary", "", "", "", False)
+    return run
+
+
+def _owing(state):
+    return {**state, "attempts": 1, "review": {"reviews": [], "skipped": "", "concerns": CONCERNS},
+            "reviewed_sha": "", "answers": None}
+
+
+@pytest.mark.parametrize("given, raw, change, expected", [
+    ([{"concern": 1, "answer": "fixed", "detail": "added the guard; GuardTest covers it"},
+      {"concern": 2, "answer": "declined", "detail": "cosmetic"}], None, True,
+     {"1": ("fixed", "added the guard; GuardTest covers it"), "2": ("declined", "cosmetic")}),
+    ([{"concern": 1, "answer": "fixed", "detail": "guarded"}], None, True,       # one missing
+     {"1": ("fixed", "guarded"), "2": ("unanswered", "")}),
+    (None, "{not json", True, {"1": ("unanswered", ""), "2": ("unanswered", "")}),  # malformed
+    ([{"concern": 1, "answer": "maybe", "detail": "x"}, {"concern": 2, "answer": "declined", "detail": ""},
+      {"concern": 9, "answer": "fixed", "detail": "x"}], None, True,               # invalid entries
+     {"1": ("unanswered", ""), "2": ("unanswered", "")}),
+    ([{"concern": 1, "answer": "fixed", "detail": "guarded"},                      # nothing changed: no fix
+      {"concern": 2, "answer": "declined", "detail": "cosmetic"}], None, False,
+     {"1": ("unanswered", "claimed fixed, but the attempt committed nothing: guarded"), "2": ("declined", "cosmetic")}),
+])
+def test_one_attempt_answers_every_concern(branch_worktree, monkeypatch, given, raw, change, expected):
+    state, wt = branch_worktree
+    monkeypatch.setattr(nodes, "run_coding_agent", _answering(given, raw, change))
+    update = nodes.fix(_owing(state))
+    assert {n: (a["status"], a["text"]) for n, a in update["answers"].items()} == expected
+    assert not list(wt.glob(".factory-answers-*"))  # read and deleted, never committed
+    assert ".factory-answers" not in git(wt, "show", "--stat", "HEAD")
+    answer = next(e for e in update["timeline"] if e["event"] == "answer")
+    assert answer["fixed"] + answer["declined"] + answer["unanswered"] == 2
+    assert any(h.startswith("Answers of attempt 2 to the review:") for h in update["history"])
+    after = {**_owing(state), **update, "build_ok": True, "problems": []}
+    assert not routes.owes_answer(after) and routes.after_verify(after) == "open_pr"  # no second round
+
+
+def test_an_answer_attempt_that_is_discarded_still_owes_it(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent("x\n\ny", stopped="turn limit"))
+    update = nodes.fix(_owing(state))
+    assert "answers" not in update and routes.owes_answer({**_owing(state), **update})
+
+
+def test_the_answer_prompt_numbers_each_concern_with_its_reviewer(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    prompts = []
+    monkeypatch.setattr(nodes, "run_coding_agent", lambda wt_, prompt, *a, **k: prompts.append(prompt)
+                        or _answering([])(wt_, prompt, *a, **k))
+    nodes.fix(_owing(state))
+    assert "1. [correctness] (codex:sol:medium) A.kt:1 lost the guard" in prompts[0]
+    assert "2. [other] (claude:opus:medium) rename a" in prompts[0]
+    assert "Declining is right for a cosmetic, speculative or out-of-scope concern" in prompts[0]
+
+
+@pytest.mark.parametrize("read, expected", [
+    ("[]", {}), ("null", {}), ('{"concern": 1}', {}),
+    ('[{"concern": "1", "answer": "fixed", "detail": " done "}, {"concern": 1, "answer": "declined", "detail": "x"}]',
+     {"1": {"status": "fixed", "text": "done"}}),                     # the first answer per number counts
+    ('[{"concern": 1, "answer": "declined", "detail": 3}]', {}),
+    ('[{"concern": 1e999, "answer": "fixed", "detail": "d"}, {"concern": true, "answer": "fixed", "detail": "d"}]', {}),
+])
+def test_read_answers(tmp_path, read, expected):
+    path = tmp_path / ".factory-answers-x.json"
+    path.write_text(read, encoding="utf-8")
+    assert agents.read_answers(path, 2) == expected and not path.exists()
+
+
+# ---------------------------------------------------------------- drafts held for a human
+
+def _published(monkeypatch):
+    seen = []
+    monkeypatch.setattr(publish, "execute", lambda i: seen.append(i) or {"status": publish.status(i), "history": []})
+    return seen
+
+
+@pytest.mark.parametrize("kind, status, held", [
+    ("correctness", "declined", True), ("compatibility", "unanswered", True), ("correctness", "fixed", False),
+    ("tests", "declined", False), ("other", "unanswered", False),
+])
+def test_an_open_correctness_or_compatibility_concern_holds_the_pr(branch_worktree, monkeypatch, kind, status, held):
+    state, wt = branch_worktree
+    seen = _published(monkeypatch)
+    concern = {"n": 1, "reviewer": "codex:sol", "kind": kind, "text": "A.kt:1 x"}
+    update = nodes.open_pr({**state, "attempts": 2, "review": {"reviews": [], "concerns": [concern]},
+                            "answers": {"1": {"status": status, "text": "why"}}})
+    assert seen[0].draft is held and seen[0].held is held
+    assert update["status"] == ("held_as_draft" if held else "pr_opened")
+    if held:
+        assert seen[0].body.startswith("Draft for a human review: a correctness or compatibility concern was "
+                                       "declined or left unanswered (concern 1). Check that, then mark it ready.")
+    assert f"1. [{kind}] (codex:sol) A.kt:1 x\n   - **{status}**: why" in seen[0].body
+    local = nodes.open_pr({**state, "auto_gate": False, "review": {"concerns": [concern]},
+                           "answers": {"1": {"status": status, "text": "why"}}})
+    assert local["status"] == "pr_opened" and not seen[-1].draft  # locally the gate showed it and approved
+
+
+def test_a_held_resumed_pr_stays_a_draft(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    concern = {"n": 1, "reviewer": "codex:sol", "kind": "correctness", "text": "A.kt:1 x"}
+    intents = []
+    monkeypatch.setattr(nodes, "_publish", lambda st, intent, **u: intents.append(intent) or
+                        {"status": publish.status(intent)})
+    update = nodes.open_pr({**state, "resume": {"number": 7, "url": "u", "head": "h"},
+                            "review": {"reviews": [], "concerns": [concern]}, "answers": None})
+    assert update["status"] == "held_as_draft" and not intents[0].ready
+
+
+# ---------------------------------------------------------------- cleanup and resume after the round
+
+@pytest.mark.parametrize("count, route", [(1, "open_pr"), (3, "cleanup_done"), (4, "cleanup_done")])
+def test_a_cleanup_answer_that_reverts_removals_ships_only_real_progress(count, route):
+    """The round's answer may revert replacements: some left below the baseline ship, none (or more) don't,
+    and no new removal round starts."""
+    state = {"auto_gate": True, "also_fix": ["deprecated"], "goal_baseline": 3, "goal_count": count, "attempts": 2,
+             "build_ok": True, "problems": [], "review": {"concerns": CONCERNS},
+             "answers": {"1": {"status": "fixed", "text": "t"}, "2": {"status": "declined", "text": "d"}}}
+    assert not routes.removal_round(state)
+    assert routes.after_verify(state) == route
+
+
+@pytest.mark.parametrize("restored, route", [
+    ({}, "review"),                                                          # paused before the round
+    ({"review": {"concerns": CONCERNS}, "answers": None}, "fix"),            # after it, the answer owed
+    ({"review": {"concerns": CONCERNS}, "answers": {"1": {"status": "fixed", "text": "t"},
+                                                    "2": {"status": "declined", "text": "d"}}}, "open_pr"),
+    ({"review": {"concerns": []}, "answers": None}, "open_pr"),              # it approved: publish
+])
+def test_a_resumed_run_continues_from_its_round(restored, route):
+    state = {"auto_gate": True, "attempts": 2, "charged_attempts": 1, "build_ok": True, "problems": [],
+             "has_changes": True, **restored}
+    assert routes.after_verify(state) == route
+
+
+def test_a_resumed_untrusted_round_says_so(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    intents = []
+    monkeypatch.setattr(nodes, "_publish", lambda st, intent, **u: intents.append(intent) or
+                        {"status": publish.status(intent)})
+    nodes.open_pr({**state, "resume": {"number": 7, "url": "u", "head": "h"}, "review_trusted": False,
+                   "review": {"reviews": [], "concerns": []}, "answers": {}})
+    assert "doesn't prove a reviewer wrote it" in intents[0].body

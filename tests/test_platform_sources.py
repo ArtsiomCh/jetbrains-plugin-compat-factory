@@ -220,7 +220,8 @@ def test_no_download_for_a_guard_only_review(monkeypatch):
     # No real git: the worktree isn't a checkout with origin/<base> (an export copy has none).
     monkeypatch.setattr(nodes, "sh_stdout", lambda *a, **kw: "")
     monkeypatch.setattr(nodes, "head_sha", lambda wt: "h")
-    assert nodes.review({"worktree": "."})["review"]["verdict"] == "approve"
+    monkeypatch.setattr(nodes, "branch_guards", lambda wt, base: [])
+    assert "FACTORY_REVIEWER=none" in nodes.review({"worktree": "."})["review"]["guards_only"]
 
 
 # ---------------------------------------------------------------- what the agents get

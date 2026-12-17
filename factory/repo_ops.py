@@ -13,7 +13,8 @@ from pathlib import Path
 # Problems that must be gone before the change can ship. invalid-plugin is blocking here because
 # verifyPlugin's default failureLevel (COMPATIBILITY_PROBLEMS only, IntelliJ Platform Gradle Plugin
 # 2.18.1) lets an invalid plugin exit 0. "unverified": no verifier report covers the target build.
-BLOCKING_KINDS = {"build", "compatibility", "invalid-plugin", "unverified"}
+# "guard": a guard_checks violation, found by verify so it is repaired before and after the review.
+BLOCKING_KINDS = {"build", "compatibility", "invalid-plugin", "unverified", "guard"}
 
 # Per-category files in <ide>/plugins/<id>/<version>/. Names from verifier-cli 1.411
 # (DirectoryBasedPluginVerificationReportage); dependencies, telemetry and
@@ -65,7 +66,8 @@ NO_VERIFIER_IDE = re.compile(r"No IDE resolved for verification with the Intelli
 # ---------------------------------------------------------------- processes
 
 GITHUB_SECRETS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
-AI_SECRETS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY")
+AI_LOGINS = {"claude": ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"), "codex": ("OPENAI_API_KEY", "CODEX_API_KEY")}
+AI_SECRETS = tuple(name for names in AI_LOGINS.values() for name in names)
 # Actions' command files: through them, a step's processes set later steps' outputs, environment
 # and PATH (the workflow's Publish and notify steps read the factory step's and Publish step's outputs).
 GITHUB_COMMAND_FILES = ("GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE", "GITHUB_STEP_SUMMARY")
@@ -93,18 +95,22 @@ def _empty_gh_config() -> str:
     return _empty_dir
 
 
-def untrusted_env(keep_ai_login: bool = False, target_ide: str | None = None) -> dict[str, str]:
+def untrusted_env(keep_ai_login: bool | str = False, target_ide: str | None = None) -> dict[str, str]:
     """Environment for processes that run agent-written code (the agents, Gradle). Without the
     GitHub token, build code the agent edited can't push or call the API as the maintainer; the
-    agent CLI itself keeps its own login when keep_ai_login.
+    agent CLI itself keeps its own login when keep_ai_login: True keeps every AI login, a vendor
+    (AI_LOGINS) only that one's, so a reviewer can't spend or leak the other vendor's. Codex's login
+    is a file under CODEX_HOME, so only True and "codex" keep that variable.
 
     Locally the maintainer's stored logins are also in reach: gh's (its config directory names the
     account, the keyring holds the token) and git's credential helper. Both are cut here, which stops
     gh and git from using them, not code that reads the keyring itself (docs/operations.md)."""
     # An inherited target IDE (exported by hand, or a parent run's) would reach callers that set none.
     # GH_REPO: the write target is the factory's choice (gh_env), not the agents'.
-    drop = (set(GITHUB_SECRETS) | set(GITHUB_COMMAND_FILES) | (set() if keep_ai_login else set(AI_SECRETS))
-            | {TARGET_IDE_ENV.upper(), TRANSCRIPTS_ENV, "GH_REPO"})
+    kept = set(AI_SECRETS) if keep_ai_login is True else set(AI_LOGINS.get(keep_ai_login or "", ()))
+    drop = (set(GITHUB_SECRETS) | set(GITHUB_COMMAND_FILES) | (set(AI_SECRETS) - kept)
+            | {TARGET_IDE_ENV.upper(), TRANSCRIPTS_ENV, "GH_REPO"}
+            | (set() if keep_ai_login is True or keep_ai_login == "codex" else {"CODEX_HOME"}))
     env = {k: v for k, v in os.environ.items() if k.upper() not in drop}
     if target_ide:
         env[TARGET_IDE_ENV] = target_ide
@@ -366,6 +372,13 @@ def guard_checks(diff: str, added=()) -> list[str]:
     if tests_removed > tests_added:
         issues.append(f"Test methods removed: {tests_removed - tests_added} more @Test removed than added")
     return sorted(set(issues))
+
+
+def branch_guards(worktree: str | Path, base: str) -> list[dict]:
+    """guard_checks on the branch's whole change, as problems (kind "guard")."""
+    range_ = f"{base}...HEAD"
+    issues = guard_checks(sh_stdout(["git", "diff", range_], cwd=worktree), added_paths(worktree, range_))
+    return [{"kind": "guard", "text": issue, "source": "guards"} for issue in issues]
 
 
 # ---------------------------------------------------------------- git

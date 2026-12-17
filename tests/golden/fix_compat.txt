@@ -1,6 +1,6 @@
 This IntelliJ Platform plugin must also work on 2026.3 (build 263.7307.200), without dropping support for the builds it supports today. The Gradle build, tests and `verifyPlugin` must pass.
 
-Scope: fix only the blocking problems, reviewer concerns, maintainer's note below. Change only what that needs; editing a deprecated or experimental call site is fine when the fix requires it. Leave other Plugin Verifier notices and unrelated code as they are, even if they look wrong: they are out of scope for this run, unless the maintainer's note asks for more.
+Scope: fix only the blocking problems, review concerns, maintainer's note below. Change only what that needs; editing a deprecated or experimental call site is fine when the fix requires it. Leave other Plugin Verifier notices and unrelated code as they are, even if they look wrong: they are out of scope for this run, unless the maintainer's note asks for more.
 
 Plugin Verifier finds the problems. A clean run is required, but it doesn't make a fix right. For each API usage you change:
 1. Read the flagged API's declaration and docs, and its replacement's, on the oldest supported build and on the target (platform sources below): why it is deprecated, and what the replacement expects of its caller.
@@ -24,8 +24,6 @@ If you changed files, write the commit message to .factory-commit-msg-0123456789
 
 Keep working notes in .factory-notes-0123456789ab.md in the repository root as you go, for the next attempt if this one isn't accepted: platform facts you checked (file:line, on which build), the callers you traced with their thread and lock, and approaches you tried and why they failed. At most 150 lines; facts, not a diary. It is never committed.
 
-When you finish, if a specific question about this change remains open that you could not settle from the code and whose answer could make the change wrong (an interaction you couldn't trace, such as a caller through a lambda or whether a platform call asserts its thread or lock, or two observations that contradict each other), make the first line of .factory-notes-0123456789ab.md `deep-review: ` followed by that question, naming the code involved (file:line). A stronger reviewer then checks it. Not for a change that is merely large or touches many files; leave the line out when nothing is open.
-
 Notes from an earlier attempt (its claims, not checked by the factory; where the code changed since, check a fact again before relying on it):
 From attempt 1:
 - Foo.kt:12 runs on the EDT (Foo.kt:30 caller)
@@ -34,7 +32,8 @@ Blocking problems:
 - [compatibility] Method EditorTabTitleProvider.getEditorTabTitle(Project, VirtualFile) is not found
 - [build] e: Foo.kt:12 Unresolved reference: bar
 
-Reviewer concerns to address (about this branch's diff; fix a defect an earlier attempt introduced even though the build passes). Answer each with the smallest change that resolves it and keep the rest of the code as it is: rewritten code is reviewed again as new code and draws new concerns.
-- Foo.kt:12 drops the null check a caller relies on
+Review concerns to answer. The reviewers looked at this branch once; nobody reviews your answer again, a human reads it. Answer each concern by its number in .factory-answers-0123456789ab.json in the repository root (UTF-8, never committed), also when you change nothing: a JSON array of {"concern": <number>, "answer": "fixed" or "declined", "detail": "<fixed: what you changed and how it is tested; declined: why>"}. A concern without a valid answer counts as unanswered. Fix a concern with the smallest change that resolves it and keep the rest of the code as it is. Declining is right for a cosmetic, speculative or out-of-scope concern; give the reason. The same root cause raised twice gets one fix, answered under both numbers.
+1. [correctness] (codex:gpt-6.2-sol:medium) Foo.kt:12 drops the null check a caller relies on
+2. [tests] (claude:opus:medium) No test covers Foo.update on 233
 
 Note from the maintainer: keep the old overload for 233

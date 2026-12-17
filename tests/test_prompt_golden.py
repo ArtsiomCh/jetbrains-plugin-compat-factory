@@ -23,11 +23,21 @@ BLOCKING = [{"kind": "compatibility", "text": "Method EditorTabTitleProvider.get
             {"kind": "build", "text": "e: Foo.kt:12 Unresolved reference: bar", "source": "gradle"}]
 
 
+def _concern(n, kind, text, reviewer="codex:gpt-6.2-sol:medium"):
+    return {"n": n, "reviewer": reviewer, "kind": kind, "text": text}
+
+
+ROUND = {"reviews": [], "skipped": "", "concerns": [
+    _concern(1, "correctness", "Foo.kt:12 drops the null check a caller relies on"),
+    _concern(2, "tests", "No test covers Foo.update on 233", "claude:opus:medium")]}
+ANSWERS = ".factory-answers-0123456789ab.json"
+
+
 def _compat():
     return {"target_version": "2026.3", "target_build": "263.7307.200", "base_branch": "main",
             "problems": BLOCKING, "start_problems": BLOCKING, "platform_sources": SOURCES,
             "coder_notes": "From attempt 1:\n- Foo.kt:12 runs on the EDT (Foo.kt:30 caller)",
-            "review": {"concerns": ["Foo.kt:12 drops the null check a caller relies on"]},
+            "review": ROUND, "answers": None,
             "decision": {"action": "revise", "note": "keep the old overload for 233"}}
 
 
@@ -42,15 +52,13 @@ def _cleanup(tmp_path):
     return {"worktree": str(tmp_path), "target_version": "2026.3", "target_build": "263.1", "base_branch": "main",
             "also_fix": ["deprecated"], "problems": problems, "start_problems": [*problems, replaced],
             "platform_sources": {}, "leftover_reasons": {"new read": "no replacement keeps the lock on 233"},
-            "review": {"concerns": ["A.kt:3 reruns the processor on a restart"]}}
+            "review": {**ROUND, "concerns": [_concern(1, "correctness", "A.kt:3 reruns the processor on a restart")]},
+            "answers": None}
 
 
-PREVIOUS = agents.PreviousReview(concerns=["Foo.kt:12 drops the null check a caller relies on"],
-                                 sha="e3d1338abcdef0123", since="diff --git a/src/Foo.kt\n+    if (x == null) return",
-                                 touched=DIFF, files="M\tsrc/Foo.kt", earlier=["Bar.kt:3 lost the guard"])
-QUESTION = "Does the lambda at Foo.kt:30 run on the EDT, where Foo.kt:12 now takes a read action?"
-REASONS_ONLY = agents.PreviousReview(["A.kt:3 reruns the processor on a restart"], "0123456789abcdef", "", "",
-                                     " src/A.kt | 4 ++--")
+def _removing_cleanup(tmp_path):
+    """Before the review round: the attempt removes usages."""
+    return {**_cleanup(tmp_path), "review": {}, "answers": None}
 
 
 def _plain_cleanup():
@@ -80,27 +88,22 @@ def _recovery_prompt(monkeypatch) -> str:
 
 
 CASES = {
-    "fix_compat": lambda tmp, mp: agents.build_fix_prompt(_compat(), MSG, NOTES),
+    "fix_compat": lambda tmp, mp: agents.build_fix_prompt(_compat(), MSG, NOTES, ANSWERS),
+    "fix_answered": lambda tmp, mp: agents.build_fix_prompt(
+        {**_compat(), "decision": {}, "answers": {"1": {"status": "fixed", "text": "t"}}}, MSG, NOTES),
     "fix_minimal": lambda tmp, mp: agents.build_fix_prompt(
         {"target_version": "2026.3", "target_build": "263.7307.200", "problems": BLOCKING[:1]}),
-    "fix_cleanup": lambda tmp, mp: agents.build_fix_prompt(_cleanup(tmp), MSG, NOTES),
+    "fix_cleanup": lambda tmp, mp: agents.build_fix_prompt(_cleanup(tmp), MSG, NOTES, ANSWERS),
+    "fix_cleanup_removing": lambda tmp, mp: agents.build_fix_prompt(_removing_cleanup(tmp), MSG, NOTES),
     "fix_cleanup_plain": lambda tmp, mp: agents.build_fix_prompt(_plain_cleanup(), MSG),
     "fix_nothing_listed": lambda tmp, mp: agents.build_fix_prompt({"target_version": "2026.3", "target_build": "263.1"}),
-    "wrap_up_compat": lambda tmp, mp: agents.build_wrap_up_prompt(_compat(), MSG, NOTES),
+    "wrap_up_compat": lambda tmp, mp: agents.build_wrap_up_prompt(_compat(), MSG, NOTES, ANSWERS),
     "wrap_up_compat_no_notes": lambda tmp, mp: agents.build_wrap_up_prompt(_compat(), MSG),
     "wrap_up_cleanup": lambda tmp, mp: agents.build_wrap_up_prompt(_cleanup(tmp), MSG),
     "wrap_up_cleanup_notes": lambda tmp, mp: agents.build_wrap_up_prompt(_cleanup(tmp), MSG, NOTES),
     "review_full": lambda tmp, mp: agents._review_prompt(DIFF, _compat(), COMMITS, files="M\tsrc/Foo.kt"),
     "review_cleanup": lambda tmp, mp: agents._review_prompt(DIFF, _cleanup(tmp), COMMITS),
     "review_blocked_cleanup_cut": lambda tmp, mp: _cut_review(mp),
-    "rereview_compat": lambda tmp, mp: agents._review_prompt(DIFF, _compat(), COMMITS, PREVIOUS),
-    "review_question": lambda tmp, mp: agents._review_prompt(DIFF, {**_compat(), "deep_review_question": QUESTION}, COMMITS),
-    "rereview_question": lambda tmp, mp: agents._review_prompt(
-        DIFF, {**_compat(), "deep_review_question": QUESTION}, COMMITS, PREVIOUS),
-    "rereview_nothing_touched": lambda tmp, mp: agents._review_prompt(
-        DIFF, _compat(), COMMITS, agents.PreviousReview(["Foo.kt:12 drops the null check"], "e3d1338abcdef0123",
-                                                        "diff --git a/README.md\n+note", "", " README.md | 1 +")),
-    "rereview_cleanup_reasons_only": lambda tmp, mp: agents._review_prompt(DIFF, _cleanup(tmp), "", REASONS_ONLY),
     "recover_message": lambda tmp, mp: _recovery_prompt(mp),
 }
 

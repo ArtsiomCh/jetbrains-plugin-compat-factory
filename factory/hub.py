@@ -25,6 +25,8 @@ REPORT_FORM = "https://github.com/ArtsiomCh/jetbrains-plugin-compat-factory/issu
 REPO = re.compile(r"(?P<owner>[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/(?P<name>[A-Za-z0-9._-]+)")
 MESSAGES = {
     "pr_opened": "the factory opened this PR for your review.",
+    "held_as_draft": "the factory finished this one as a draft; its first lines say what to check before you mark "
+                     "it ready.",
     "escalated": "the factory couldn't finish this one; it needs you.",
     "paused": "the work waits here (its first line says why); a nightly run continues it. Remove the "
               "compat-factory-paused label to take it over.",

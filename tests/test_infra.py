@@ -1,4 +1,5 @@
 """Process, git and GitHub plumbing: real git with local bare remotes; gh is faked."""
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -194,16 +195,23 @@ def _review_json(**fields) -> str:
     (1, "not json at all", RuntimeError),
 ])
 def test_reviewer_failures(monkeypatch, rc, out, raises):
+    monkeypatch.setattr(agents, "_clean_checkout", lambda wt: contextlib.nullcontext(Path(wt)))
     monkeypatch.setattr(agents, "run", lambda *a, **k: (rc, out, ""))
     with pytest.raises(raises) as e:
-        agents._claude_review("diff", {"worktree": "."}, "opus", "high")
+        agents._claude_review("diff", {"worktree": "."}, "opus", "high", "required")
     assert (e.type is SetupError) == (raises is SetupError)
 
 
 def test_reviewer_verdict(monkeypatch):
-    verdict = {"verdict": "approve", "concerns": [], "summary": "ok"}
+    verdict = {"verdict": "approve", "concerns": [{"kind": "tests", "text": "no test"}], "summary": "ok"}
+    monkeypatch.setattr(agents, "_clean_checkout", lambda wt: contextlib.nullcontext(Path(wt)))
     monkeypatch.setattr(agents, "run", lambda *a, **k: (0, _review_json(is_error=False, structured_output=verdict), ""))
-    assert agents._claude_review("diff", {"worktree": "."}, "opus", "high").verdict == "approve"
+    review = agents._claude_review("diff", {"worktree": "."}, "opus", "high", "second")
+    assert review.verdict == "approve" and review.concerns[0].kind == "tests"
+    bad = {**verdict, "concerns": [{"kind": "style", "text": "x"}]}  # the reviewer picks one of the four kinds
+    monkeypatch.setattr(agents, "run", lambda *a, **k: (0, _review_json(is_error=False, structured_output=bad), ""))
+    with pytest.raises(ValueError):
+        agents._claude_review("diff", {"worktree": "."}, "opus", "high", "second")
 
 
 def test_setup_errors_are_not_retried():
@@ -217,6 +225,13 @@ def test_untrusted_env_drops_github_token(monkeypatch):
     assert "GH_TOKEN" not in untrusted_env() and "CLAUDE_CODE_OAUTH_TOKEN" not in untrusted_env()
     agent_env = untrusted_env(keep_ai_login=True)
     assert "GH_TOKEN" not in agent_env and agent_env["CLAUDE_CODE_OAUTH_TOKEN"] == "claude"
+
+
+def test_untrusted_env_keeps_codex_home_only_for_codex(monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", "/tmp/codex")  # holds auth.json
+    assert "CODEX_HOME" not in untrusted_env(keep_ai_login="claude") and "CODEX_HOME" not in untrusted_env()
+    assert untrusted_env(keep_ai_login="codex")["CODEX_HOME"] == "/tmp/codex"
+    assert untrusted_env(keep_ai_login=True)["CODEX_HOME"] == "/tmp/codex"  # a codex coder or evaluator
 
 
 def test_untrusted_env_drops_actions_command_files(monkeypatch):

@@ -126,7 +126,7 @@ class Evaluation(_Model):
         return self
 
 
-Outcome = Literal["already_handled", "already_compatible", "pr_opened", "escalated", "rejected",
+Outcome = Literal["already_handled", "already_compatible", "pr_opened", "held_as_draft", "escalated", "rejected",
                   "nothing_to_fix", "goal_not_met", "agent_unavailable", "out_of_time", "paused", "still_paused",
                   "handed_over", "publish_refused", "setup_error", "failed", "aborted", "in_progress"]
 Count = Annotated[int, Field(ge=0, le=9999)]
@@ -174,18 +174,28 @@ class VerifyEvent(_Model):
 
 
 class ReviewEvent(_Model):
+    """One reviewer of a round; a skipped second reviewer has its own."""
     event: Literal["review"]
     attempt: Count
     reviewer: Spec
-    verdict: Literal["approve", "request_changes"]
+    role: Literal["required", "second"] = "required"  # a timeline from before the second reviewer
+    verdict: Literal["approve", "request_changes", "skipped"]
     concerns: Count
     quota: Windows
 
 
-Event = Annotated[AttemptEvent | VerifyEvent | ReviewEvent, Field(discriminator="event")]
-Stop = Literal["finished", "nothing_to_change", "coder_limit", "reviewer_limit", "reviewer_failed", "job_time",
-               "reviews_stalled", "attempts_used", "target_not_verified", "no_progress", "maintainer", "handed_over",
-               "error", "interrupted", "unknown"]
+class AnswerEvent(_Model):
+    event: Literal["answer"]
+    attempt: Count
+    fixed: Count
+    declined: Count
+    unanswered: Count
+
+
+Event = Annotated[AttemptEvent | VerifyEvent | ReviewEvent | AnswerEvent, Field(discriminator="event")]
+Stop = Literal["finished", "held_concerns", "nothing_to_change", "coder_limit", "reviewer_limit",
+               "reviewer_failed", "job_time", "attempts_used", "target_not_verified", "no_progress", "maintainer",
+               "handed_over", "error", "interrupted", "unknown"]
 
 
 class ReportStats(_Model):
@@ -225,7 +235,7 @@ def _stop(state: dict, outcome: str) -> str:
     ends = {"pr_opened": "finished", "already_handled": "nothing_to_change", "already_compatible": "nothing_to_change",
             "nothing_to_fix": "nothing_to_change", "rejected": "maintainer", "handed_over": "handed_over",
             "publish_refused": "error", "setup_error": "error", "failed": "error", "aborted": "interrupted",
-            "in_progress": "interrupted"}
+            "in_progress": "interrupted", "held_as_draft": "held_concerns"}
     if outcome in ends:
         return ends[outcome]
     if outcome == "escalated" and any(p.get("kind") == "unverified" for p in state.get("problems") or []):
@@ -239,8 +249,7 @@ def _stop(state: dict, outcome: str) -> str:
     if outcome == "goal_not_met":
         return "no_progress"
     if outcome == "escalated":
-        return ("reviews_stalled" if routes.stalled(state)
-                else "attempts_used" if not routes.attempts_left(state) else "unknown")
+        return "attempts_used" if not routes.attempts_left(state) else "unknown"
     return "unknown"
 
 
@@ -268,12 +277,13 @@ _STOPPED_TEXT = {"": "didn't finish", "usage_limit": "hit a usage limit", "timeo
                  "job_time": "was cut off at the job's deadline", "error": "failed"}
 _STOP_TEXT = {
     "finished": "The run finished and its pull request is ready for the maintainer.",
+    "held_concerns": "The run finished, and its pull request waits as a draft because a correctness or "
+                     "compatibility concern was declined or left unanswered.",
     "nothing_to_change": "The run stopped because there was nothing to change.",
     "coder_limit": "The run stopped because the coder was at its usage limit.",
     "reviewer_limit": "The run stopped because the reviewer was at its usage limit.",
     "reviewer_failed": "The run stopped because the reviewer failed.",
     "job_time": "The run stopped because the job ran out of time.",
-    "reviews_stalled": "The run stopped because the reviews didn't converge.",
     "attempts_used": "The run stopped because its attempts were used up.",
     "target_not_verified": "The run stopped because the target build wasn't verified.",
     "no_progress": "The run stopped because the cleanup made no progress.",
@@ -296,9 +306,16 @@ def _sentences(events: list, stop: str) -> list[str]:
             when = f"after attempt {e.attempt}" if e.attempt in attempted else "before any new attempt"
             out.append(f"The check {when} found {_count(e.blocking, 'blocking problem')}.")
         elif e.event == "review":
-            verdict = "approved" if e.verdict == "approve" else "requested changes"
-            who = on("factory guards only" if e.reviewer == "guards" else e.reviewer, e.quota)
-            out.append(f"A review of attempt {e.attempt} {who} {verdict} with {_count(e.concerns, 'concern')}.")
+            who = on(e.reviewer, e.quota)
+            if e.verdict == "skipped":
+                out.append(f"The second reviewer {who} was skipped in the review of attempt {e.attempt}.")
+            else:
+                verdict = "approved" if e.verdict == "approve" else "requested changes"
+                out.append(f"The {e.role} reviewer {who} of attempt {e.attempt} {verdict} with "
+                           f"{_count(e.concerns, 'concern')}.")
+        elif e.event == "answer":
+            out.append(f"Attempt {e.attempt} answered the review: {e.fixed} fixed, {e.declined} declined, "
+                       f"{e.unanswered} unanswered.")
         else:
             attempted.add(e.attempt)
             who = f"Attempt {e.attempt} {on(e.coder, e.quota)}"
@@ -585,26 +602,45 @@ _FRICTION_OUTCOMES = {
     "escalated", "goal_not_met", "agent_unavailable", "out_of_time", "paused", "still_paused", "handed_over",
     "publish_refused", "setup_error", "failed", "aborted", "rejected", "in_progress",
 }
-_REVIEW_LINE = re.compile(r"Review of attempt [0-9]+(?: by [^:\s]+(?::[^:\s]+){0,2})?: "
+# The role is missing from a log written before the second reviewer.
+_REVIEW_LINE = re.compile(r"Review of attempt [0-9]+(?: by [^:\s]+(?::[^:\s]+){0,2}(?: \((?:required|second)\))?)?: "
                           r"(?:approve|request_changes) \(([0-9]+) concerns\)")
+_ROUND_LINE = re.compile(r"Review round at attempt [0-9]+: ")
 _FRICTION_LINE = re.compile(
     r"^(?:Maintainer: (?:revise|retry_review)$|Out of job time |Reviewer fallback: |Publish refused: |"
-    r"Review of attempt [0-9]+: not run,|[A-Za-z]+ quota before agent attempt [0-9]+: .*; coder .* instead of |"
+    r"Review of attempt [0-9]+: not run,|Second reviewer \S+ skipped: it failed|[A-Za-z]+ quota before agent attempt [0-9]+: .*; coder .* instead of |"
     r"Agent attempt [0-9]+: (?:exit -?[1-9][0-9]*,|exit 0, (?:unfinished|no commit message)|not started))"
 )
 
 
-def _review_rounds(history: list[str]) -> list[re.Match]:
+def _reviews_run(history: list[str]) -> list[re.Match]:
     return [match for line in history if (match := _REVIEW_LINE.fullmatch(line.split("\n", 1)[0]))]
 
 
+def _review_rounds(history: list[str]) -> int:
+    # Explicit round lines count as one round each (their immediately following per-reviewer lines belong to
+    # them); legacy review lines from before the round format have no preceding round line and count as one.
+    rounds, in_round = 0, False
+    for line in history:
+        first = line.split("\n", 1)[0]
+        if _ROUND_LINE.match(first):
+            rounds += 1
+            in_round = True
+        elif _REVIEW_LINE.fullmatch(first):
+            if not in_round:
+                rounds += 1
+        else:
+            in_round = False
+    return rounds
+
+
 def has_friction(state: dict, outcome: str, attempts: int) -> bool:
-    # Only this run's evidence: a resume restores the paused run's review and concern_counts, while history
-    # (a fresh checkpoint per CI run) holds this run's review rounds.
+    # Only this run's evidence: a resume restores the paused run's review round, while history (a fresh
+    # checkpoint per CI run) holds this run's reviews.
     history = state.get("history", [])
-    return (attempts >= 2 or outcome in _FRICTION_OUTCOMES
+    return (attempts >= 2 or outcome in _FRICTION_OUTCOMES or outcome == "held_as_draft"
             or any(state.get(key) for key in ("out_of_time", "review_unavailable", "agent_unavailable"))
-            or any(m[1] != "0" or "request_changes (" in m[0] for m in _review_rounds(history))
+            or any(m[1] != "0" or "request_changes (" in m[0] for m in _reviews_run(history))
             or any(_FRICTION_LINE.match(line) for line in history))
 
 
@@ -630,7 +666,7 @@ def _excerpts(root: Path | None, secrets: list[str]) -> list[str]:
     if root is None or not root.is_dir() or root.is_symlink():
         return []
     groups = [path for path in islice(root.iterdir(), 128)
-              if re.fullmatch(r"(attempt|review)-[0-9]{1,4}(?:-[0-9]{1,4})?", path.name)
+              if re.fullmatch(r"(attempt|review)-[0-9]{1,4}(?:-(?:required|second))?(?:-[0-9]{1,4})?", path.name)
               and not path.is_symlink() and path.is_dir()]
     excerpts = []
     for group in sorted(groups, key=lambda p: tuple(map(int, re.findall(r"[0-9]+", p.name))), reverse=True)[:8]:
@@ -737,11 +773,16 @@ def _markdown(note: str, outcome: str, result: Evaluation | None, reasons: list[
 
 
 def _reviews(state: dict, secrets: list[str]) -> list[dict]:
-    """Every review's concerns. Many share the total evenly, so none is missing."""
+    """Every reviewer's concerns, with the answers they got. Many share the total evenly, so none is missing."""
     reviews = [e for e in state.get("timeline") or [] if e.get("event") == "review" and e.get("concerns")]
-    limit = min(MAX_CONCERN, MAX_CONCERNS // max(1, sum(len(e["concerns"]) for e in reviews)))
-    return [{"attempt": e["attempt"], "concerns": [transcripts.redact(c, secrets)[:limit] for c in e["concerns"]]}
-            for e in reviews]
+    answers = state.get("answers") or {}
+    limit = min(MAX_CONCERN, MAX_CONCERNS // max(1, sum(len(e["concerns"]) for e in reviews) + len(answers)))
+    out = [{"attempt": e["attempt"], "reviewer": e.get("role", ""),
+            "concerns": [transcripts.redact(c, secrets)[:limit] for c in e["concerns"]]} for e in reviews]
+    if answers:
+        out.append({"answers": {n: f"{a['status']}: {transcripts.redact(a['text'], secrets)[:limit]}"
+                                for n, a in answers.items()}})
+    return out
 
 
 def _assess(state: dict, outcome: str, attempts: int, timeline: list[str], value: str, evidence: Path | None,
@@ -827,7 +868,7 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
             attempts = max(0, state.get("attempts", 0) - state.get("initial_attempts", 0))
             stats = ReportStats(factory_sha=publish.factory_sha(tree),
                                 mode="cleanup" if state.get("also_fix") else "compat", outcome=outcome,
-                                attempts=attempts, review_rounds=len(_review_rounds(state.get("history", []))),
+                                attempts=attempts, review_rounds=_review_rounds(state.get("history", [])),
                                 stop=_stop(state, outcome), timeline=_timeline(state), findings=[])
         if state:
             value = setting(setting_override if setting_override is not None else

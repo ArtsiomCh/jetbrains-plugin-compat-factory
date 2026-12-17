@@ -4,7 +4,7 @@
 
 A LangGraph "software factory" that keeps a JetBrains plugin compatible with new IDE builds. For the newest
 build on a channel, it widens `pluginUntilBuild` if needed, builds, runs the tests and the Plugin Verifier, and
-when something breaks, has a coding agent fix it and a second agent review the fix. The result is a PR that a
+when something breaks, has a coding agent fix it and reviewer agents review the fix, once. The result is a PR that a
 human merges, or, when nothing needed changing, a tag that records the build as checked.
 
 ## See it work
@@ -25,12 +25,12 @@ The design question is not "can an agent fix this" but "what is each party allow
 | Party | Decides | Limited by |
 |---|---|---|
 | **Claude Code**, the coder | the fix, in its own git worktree, with the IntelliJ Platform sources of the target and the oldest supported build | a job with no repository token (`permissions: {}`): it can't push or call GitHub's API. It still has network access, and the code it edits runs in that job |
-| **Codex**, the reviewer | approve or request changes, in a fresh read-only session of another vendor's model | read-only tools in a clean checkout of the branch. The coder's commit messages reach it marked as data, not instructions; they can still argue, which is why a human merges |
+| **Codex**, the reviewer, joined by a Claude reviewer while its quota has room | approve or raise concerns, in one round: each in its own fresh read-only session, blind to the other. The coder answers each concern, fixed or declined, and nobody reviews the answer | read-only tools in a clean checkout of the branch. The coder's commit messages reach them marked as data, not instructions; they can still argue, which is why a human merges |
 | **Hard guards**, plain Python | reject the diff outright: since-build or `failureLevel` changes, CI or agent-config edits, removed or disabled tests | nothing a model says: when they fail, no model review runs, and publishing checks them again outside the agents' job. They are line checks, so they catch the obvious cases and the reviewer covers the rest |
 | **Publish**, a separate job | push the recorded commit to a `compat/` or `compat-cleanup/` branch, open or update its PR, or push a `compat-checked/` tag | runs no plugin code, and refuses any other ref before any remote write. Its token could write more: that rule is the factory's, since private repos on GitHub Free have no branch protection |
 | **The maintainer** | the merge; in a local run, also approve or send the fix back with a note | nothing: the factory never merges or pushes to the default branch |
 
-Both agents run on their own subscription logins, not API keys, and are judged on the platform's intent, not
+The agents run on subscription logins, not API keys, and are judged on the platform's intent, not
 only on a clean verifier run. [What that took](docs/case-study.md), on a real PR.
 
 ```mermaid
@@ -38,15 +38,17 @@ flowchart LR
     S([new IDE build]) --> D[detect_target]
     D -->|build checked, PR exists or pending| X([done])
     D --> W[prepare_worktree] --> B[bump_versions] --> V[verify<br/>build · test · verifyPlugin]
-    V -->|clean, with changes| R[review<br/>guards + reviewer model]
+    V -->|clean, changes, not reviewed yet| R[review, one round<br/>guards + one or two reviewers]
     V -->|clean, nothing committed| N[no_changes<br/>CI: push compat-checked tag]
-    V -->|problems, attempts left| F[fix<br/>coding agent]
+    V -->|problems or an unanswered round, attempts left| F[fix<br/>coding agent]
     V -->|out of attempts, or target not verified| E[escalate<br/>draft PR]
     F --> V
-    R -->|concerns, attempts left, not stalled| F
-    R -->|CI: approved| P[open_pr]
-    R -->|CI: out of attempts, stalled, or the reviewer failed| E
-    R --> H{{human_gate<br/>local only}}
+    R -->|concerns to answer, attempts left| F
+    R -->|CI: nothing to answer| P[open_pr<br/>ready, or a held draft]
+    V -->|CI: clean after the round| P
+    R -->|CI: the reviewer failed| E
+    R -->|local| H{{human_gate<br/>local only}}
+    V -->|local: clean after the round| H
     H -->|approve| P
     H -->|revise + note| F
 ```

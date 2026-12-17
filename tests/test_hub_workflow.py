@@ -211,7 +211,7 @@ def test_codex_login_reports_availability_independently_of_prepare():
     assert len(codex_steps) == 2 and all(s["if"] == configured for s in codex_steps)
     env = next(s["env"] for s in compute["steps"] if s.get("id") == "factory")
     assert env["FACTORY_CODEX_AVAILABLE"] == flag
-    for name in ("FACTORY_REVIEWER", "FACTORY_REVIEWER_DEEP", "FACTORY_REVIEWER_FALLBACK"):
+    for name in ("FACTORY_REVIEWER", "FACTORY_REVIEWER_SECOND", "FACTORY_REVIEWER_FALLBACK"):
         assert env[name] == f"${{{{ vars.{name} }}}}"
 
 

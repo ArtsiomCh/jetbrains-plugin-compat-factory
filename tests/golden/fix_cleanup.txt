@@ -1,6 +1,6 @@
 This IntelliJ Platform plugin must also work on 2026.3 (build 263.1), without dropping support for the builds it supports today. The Gradle build, tests and `verifyPlugin` must pass.
 
-Scope: fix only the deprecated usages, reviewer concerns below. Change only what that needs; editing a deprecated or experimental call site is fine when the fix requires it. Leave other Plugin Verifier notices and unrelated code as they are, even if they look wrong: they are out of scope for this run.
+Scope: fix only the review concerns below. Change only what that needs; editing a deprecated or experimental call site is fine when the fix requires it. Leave other Plugin Verifier notices and unrelated code as they are, even if they look wrong: they are out of scope for this run.
 
 Plugin Verifier finds the problems. A clean run is required, but it doesn't make a fix right. For each API usage you change:
 1. Read the flagged API's declaration and docs, and its replacement's, on the oldest supported build and on the target (platform sources below): why it is deprecated, and what the replacement expects of its caller.
@@ -22,16 +22,12 @@ If you changed files, write the commit message to .factory-commit-msg-0123456789
 
 Keep working notes in .factory-notes-0123456789ab.md in the repository root as you go, for the next attempt if this one isn't accepted: platform facts you checked (file:line, on which build), the callers you traced with their thread and lock, and approaches you tried and why they failed. At most 150 lines; facts, not a diary. It is never committed.
 
-When you finish, if a specific question about this change remains open that you could not settle from the code and whose answer could make the change wrong (an interaction you couldn't trace, such as a caller through a lambda or whether a platform call asserts its thread or lock, or two observations that contradict each other), make the first line of .factory-notes-0123456789ab.md `deep-review: ` followed by that question, naming the code involved (file:line). A stronger reviewer then checks it. Not for a change that is merely large or touches many files; leave the line out when nothing is open.
-
-Must address: remove these deprecated API usages. Use the replacement the notice names, chosen per call site as above. If it doesn't exist in the oldest build the plugin supports, call it behind a version check, bridge with a sibling as step 3 allows, or leave the usage. Never raise the supported build range to get rid of it.
-Before replacing a usage, work out what its callers and users rely on: that it runs once, how it is cancelled, which lock its results are delivered under, the defaults every color scheme gets. A replacement that changes one of these fits only where nothing depends on it. If keeping it would take new machinery (delivery bookkeeping, retries, per-scheme resource files), leave the usage and give that reason: a usage left with a reason is an accepted outcome, a rewrite that changes behaviour isn't.
-Usages marked (old) are reported on IU-233.1, the oldest verified IDE, too: they aren't new on the target. Replace one only with a drop-in that changes none of the above; otherwise leave it.
-Usages marked (replaced) are gone since an earlier attempt of this branch. Keep them so, unless a reviewer concern below makes you revert one; then give it a reason too.
-For every usage you leave, write .cleanup-leftovers.json in the repository root: a JSON array of {"usage": <number>, "reason": "<one sentence>"}.
+This run also removed deprecated API usages; this attempt removes no more of them.
+Usages marked (replaced) are gone since an earlier attempt of this branch. Keep them so, unless a concern below makes you revert one; then give it a reason too.
+For every listed usage you leave, write .cleanup-leftovers.json in the repository root: a JSON array of {"usage": <number>, "reason": "<one sentence>"}.
 1. new read
-2. old key (old)
+2. old key
 3. gone usage (replaced)
 
-Reviewer concerns to address (about this branch's diff; fix a defect an earlier attempt introduced even though the build passes). Answer each with the smallest change that resolves it and keep the rest of the code as it is: rewritten code is reviewed again as new code and draws new concerns. When a concern comes from what the replacement of a listed usage itself changes and no small change restores it, revert that call site and leave the usage with a reason instead. Never revert a fix for a blocking problem: correct it.
-- A.kt:3 reruns the processor on a restart
+Review concerns to answer. The reviewers looked at this branch once; nobody reviews your answer again, a human reads it. Answer each concern by its number in .factory-answers-0123456789ab.json in the repository root (UTF-8, never committed), also when you change nothing: a JSON array of {"concern": <number>, "answer": "fixed" or "declined", "detail": "<fixed: what you changed and how it is tested; declined: why>"}. A concern without a valid answer counts as unanswered. Fix a concern with the smallest change that resolves it and keep the rest of the code as it is. Declining is right for a cosmetic, speculative or out-of-scope concern; give the reason. The same root cause raised twice gets one fix, answered under both numbers. When a concern comes from what the replacement of a listed usage itself changes and no small change restores it, revert that call site and leave the usage with a reason instead. Never revert a fix for a blocking problem: correct it.
+1. [correctness] (codex:gpt-6.2-sol:medium) A.kt:3 reruns the processor on a restart
