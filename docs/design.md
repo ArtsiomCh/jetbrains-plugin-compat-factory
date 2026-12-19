@@ -672,7 +672,7 @@ after the `run` job so the two never share the Codex login or quota at once. Set
     (issue comments, review comments and review bodies). Closing without merging is not by itself a factory
     fault. When the Codex login is due for a refresh, Codex is treated as unavailable and `auto` uses
     Claude: the job saves no login back, so a refresh would spend the stored one.
-  - `comment` (`factory-github`): holds a write App token (`issues: write`, `pull-requests: read`,
+  - `comment` (`factory-github`): holds a write App token (`issues: write`, `pull-requests: write`,
     `contents: read`), with no AI login and no plugin code execution. Which PRs and repository to touch comes
     strictly from `gather`'s hash-checked record, never from AI output. It fetches the PR's commits into its
     own checkout and re-checks the explanation and each finding's `public_text` with `selfeval.Guard`, which

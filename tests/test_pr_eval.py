@@ -525,6 +525,19 @@ def test_comment_leaves_pr_unlabelled_when_evaluation_missing(tmp_path, monkeypa
     assert calls == []
 
 
+def test_api_error_status_is_on_the_line_comment_logs(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(pr_eval, "run",
+                        lambda cmd, **kw: (1, "", "gh: Resource not accessible by integration (HTTP 403)"))
+    with pytest.raises(pr_eval.ApiError) as error:
+        pr_eval._api(f"repos/{REPO}/issues/1/comments", method="POST", payload={"body": "x"})
+    assert error.value.status == 403
+    assert str(error.value).splitlines()[0].endswith("failed (1, HTTP 403)")
+
+    gathered = {"version": 1, "repo": REPO, "bot": BOT, "cases": [_sample_case(1, action="label")]}
+    assert pr_eval.comment(gathered, None, TREE, tmp_path, REPO) == ["1"]
+    assert "HTTP 403" in capsys.readouterr().out
+
+
 def test_comment_refuses_mismatched_repo(tmp_path):
     with pytest.raises(pr_eval.EvalError, match="another repository"):
         pr_eval.comment({"version": 1, "repo": "other/repo", "cases": []}, tmp_path, TREE, tmp_path, REPO)

@@ -3,7 +3,7 @@
 # file's own repository and commit, and holds only one kind of access:
 #   gather   (factory-github): read-only App token + hub actions:read, no AI login; picks the PRs
 #   evaluate (factory-ai):     AI logins, no GitHub access; explains what happened
-#   comment  (factory-github): write App token (issues:write, pull-requests:read, contents:read), no AI login; checks public text
+#   comment  (factory-github): write App token (issues:write, pull-requests:write, contents:read), no AI login; checks public text
 # No job restores a cache.
 name: IDE compatibility factory, evaluate closed PRs
 
@@ -254,8 +254,9 @@ jobs:
       name: factory-github
       deployment: false
     steps:
-      # issues:write (comments and labels), pull-requests:read (the PR's state before writing) and
-      # contents:read (fetching PR commits for Guard).
+      # issues:write and pull-requests:write (a PR's comments and labels go through the issues endpoints but
+      # an App needs both; pull-requests also covers reading the PR's state) and contents:read (fetching PR
+      # commits for Guard).
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app
         with:
@@ -265,7 +266,7 @@ jobs:
           repositories: ${{ inputs.name }}
           permission-contents: read
           permission-issues: write
-          permission-pull-requests: read
+          permission-pull-requests: write
 
       # As in compat-plugin.yml.
       - name: Fetch the factory

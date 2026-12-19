@@ -120,7 +120,7 @@ unlabelled factory PRs closed in the last 14 days, verifies each provenance mark
 compares the recorded factory head against the PR's final head (excluding base-only merges), and collects
 bounded human commit messages and PR comments; `evaluate` (AI logins, no GitHub token) explains non-trivial
 cases, with Claude instead of Codex while the Codex login is due for a refresh; `comment` (`issues: write`,
-`pull-requests: read`, `contents: read`, no AI login) re-checks public text with `selfeval.Guard` against the
+`pull-requests: write`, `contents: read`, no AI login) re-checks public text with `selfeval.Guard` against the
 PR's commits and the private hub's name, skips a comment its App already marked, rechecks the PR right before
 writing, posts one comment with the report link when applicable, and adds `compat-factory-evaluated`. A fetch
 or git failure leaves the PR unlabelled for a later run; too many names to list posts only generic text
@@ -152,7 +152,7 @@ or git failure leaves the PR unlabelled for a later run; too many names to list 
 | [run.py](../run.py) | CLI: `start` (also `--from-prep`), `resume`, `detect`, `prepare`, `publish`, `retro`; SQLite checkpoints; exit codes; step outputs for CI | |
 | [.github/workflows/compat-factory.yml](../.github/workflows/compat-factory.yml) | The hub (off until `FACTORY_HUB_ENABLED`): reads `plugins.yml`, runs each plugin through the public repository's `compat-plugin.yml` pinned by commit, whose jobs fetch the factory at that file's commit | |
 | [.github/workflows/compat-plugin.yml](../.github/workflows/compat-plugin.yml) | One plugin in the hub: independent `prepare` (App token) and `codex-login` (agent runs), then `compute` (no GitHub access) and `publish` (App token) | |
-| [.github/workflows/compat-evaluate.yml](../.github/workflows/compat-evaluate.yml) | Closed PR evaluation for one plugin: `gather` (read-only App token + hub `actions: read`), `evaluate` (AI logins, no GitHub access), `comment` (`issues: write`, `pull-requests: read`, `contents: read`, no AI login) | |
+| [.github/workflows/compat-evaluate.yml](../.github/workflows/compat-evaluate.yml) | Closed PR evaluation for one plugin: `gather` (read-only App token + hub `actions: read`), `evaluate` (AI logins, no GitHub access), `comment` (`issues: write`, `pull-requests: write`, `contents: read`, no AI login) | |
 | [langgraph.json](../langgraph.json) | The graph for `langgraph dev` and LangSmith Deployment | |
 | [requirements.lock](../requirements.lock) | CI's Python packages: exact versions with hashes ([operations](operations.md#bump-pinned-versions)) | |
 

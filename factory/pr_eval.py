@@ -73,7 +73,9 @@ def _api(path: str, *, token: str = "GH_TOKEN", method: str = "GET", payload: di
     rc, out, err = run(cmd, timeout=120, input=json.dumps(payload) if payload is not None else None, env=env)
     if rc:
         status = re.search(r"\(HTTP ([0-9]{3})\)", out + err)
-        raise ApiError(f"GitHub {method} {path.split('?')[0]} failed ({rc})\n{tail(out + err, 20)}",
+        # The status goes on line 1: comment() logs only that line.
+        code = f", HTTP {status[1]}" if status else ""
+        raise ApiError(f"GitHub {method} {path.split('?')[0]} failed ({rc}{code})\n{tail(out + err, 20)}",
                        int(status[1]) if status else 0)
     return json.loads(out) if out.strip() else None
 

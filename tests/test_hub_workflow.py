@@ -360,7 +360,7 @@ def test_evaluate_workflow_secret_split_and_job_wiring():
     assert "APP_PRIVATE_KEY" not in eval_text and "APP_CLIENT_ID" not in eval_text and "actions/checkout" not in eval_text
     assert "GATHERED_SHA" in eval_text
 
-    # 3. comment: GitHub write token (issues:write, pull-requests:read, contents:read), NO AI login, no plugin code execution
+    # 3. comment: GitHub write token (issues:write, pull-requests:write, contents:read), NO AI login, no plugin code execution
     assert comment["environment"]["name"] == "factory-github"
     assert comment["permissions"] == {"contents": "read"}
     comment_text = yaml.safe_dump(comment)
@@ -370,7 +370,7 @@ def test_evaluate_workflow_secret_split_and_job_wiring():
         assert build not in comment_text
     comment_app = next(s for s in comment["steps"] if s.get("id") == "app")["with"]
     assert comment_app["permission-issues"] == "write" and comment_app["permission-contents"] == "read"
-    assert comment_app["permission-pull-requests"] == "read"
+    assert comment_app["permission-pull-requests"] == "write"
 
     # Hub wiring: evaluate runs after run (even if run had no new build or was skipped via evaluate_only)
     hub_eval = HUB["jobs"]["evaluate"]
