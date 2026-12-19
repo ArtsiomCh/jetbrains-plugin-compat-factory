@@ -503,7 +503,7 @@ def test_text_check_passes_an_honest_text(plugin):
 
 
 @pytest.mark.parametrize("text, reason", [
-    ("x" * (selfeval.MAX_PUBLIC_TEXT + 1), "over 600"),
+    ("x" * 801, "over 800 characters"), ("x " * 320 + "coolplugin", "names the plugin"),
     ("two\nlines", "plain text"), ("zero\u200bwidth", "plain text"), ("\u0421yrillic", "plain text"), ("\x1b[31m", "plain text"),
     ("the value hunter2hunter2hunter2 leaked", "secret"), ("token ghp_0123456789abcdefghijABCDEFGHIJ", "secret"),
     ("the known pass-phrase-of-the-run", "secret"),
@@ -528,6 +528,33 @@ def test_text_check_passes_an_honest_text(plugin):
 ])
 def test_text_check_rejects(plugin, text, reason):
     assert reason in guard(plugin, ["pass-phrase-of-the-run"]).problem(text)
+
+
+@pytest.mark.parametrize("length", [611, 755, 800])
+def test_text_check_passes_an_overshoot_of_the_prompts_target(plugin, length):
+    assert guard(plugin).problem(("word " * 160)[:length]) == ""
+
+
+def test_stats_file_drops_texts_from_the_last_to_stay_readable(monkeypatch, tmp_path, plugin):
+    text = "\u2019" * selfeval.MAX_PUBLIC_TEXT
+    findings = [selfeval.Finding(**{**PRIVATE, "public_text": text})] * selfeval.MAX_FINDINGS
+    state = {"status": "escalated", "worktree": str(plugin), "history": ["x"],
+             "timeline": [event()] * selfeval.MAX_EVENTS}
+    _, path = deliver(monkeypatch, tmp_path, state, evaluation=lambda *a: selfeval.Evaluation(
+        no_actionable_finding=False, findings=findings))
+    texts = [f["public_text"] for f in json.loads(path.read_text(encoding="utf-8"))["findings"]]
+    kept = texts.count(text)
+    assert path.stat().st_size <= selfeval.MAX_STATS_BYTES
+    assert 0 < kept < len(findings) and texts == [text] * kept + [""] * (len(findings) - kept)
+
+
+def test_evaluator_prompt_asks_for_the_target_length(monkeypatch, tmp_path):
+    prompts = []
+    deliver(monkeypatch, tmp_path, {"status": "escalated", "history": ["x"]},
+            evaluation=lambda spec, prompt, timeout: prompts.append(prompt)
+            or selfeval.Evaluation(no_actionable_finding=True, findings=[]))
+    prompt = " ".join(prompts[0].split())
+    assert "at most 450 characters" in prompt and "800 characters" not in prompt
 
 
 def test_text_check_fails_closed_without_the_plugins_names(tmp_path, plugin):
@@ -635,14 +662,14 @@ def test_evaluator_gets_every_reviews_concerns_under_a_cap(monkeypatch, tmp_path
 
 def test_private_summary_shows_the_links_text_and_why_one_was_left_out(monkeypatch, tmp_path, plugin):
     findings = [selfeval.Finding(**{**PRIVATE, "counterfactual": "</pre> @all **x**", "public_text": text})
-                for text in (TEXT, "The JdcrAnnotator grew.", "y" * 700)]
+                for text in (TEXT, "The JdcrAnnotator grew.", "y" * 900)]
     state = {"status": "escalated", "worktree": str(plugin), "timeline": [event()], "history": ["x"]}
     out, path = deliver(monkeypatch, tmp_path, state, evaluation=lambda *a: selfeval.Evaluation(
         no_actionable_finding=False, findings=findings))
     md = (out / "retro.md").read_text(encoding="utf-8")
     stats = json.loads(path.read_text(encoding="utf-8"))
     assert [f["public_text"] for f in stats["findings"]] == [TEXT, "", ""]
-    assert "left out: it names the plugin" in md and "left out: it is over 600" in md
+    assert "left out: it names the plugin" in md and "left out: it is over 800" in md
     url = md.rsplit("(", 1)[1].split(")")[0]
     assert TEXT in details(url) and selfeval.html.escape(details(url)) in md
     assert "JdcrAnnotator" not in md and "&lt;/pre&gt; @all" in md and md.count("</pre>") == 4

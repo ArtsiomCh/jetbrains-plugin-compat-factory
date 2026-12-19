@@ -615,7 +615,7 @@ or `custom`. If a finding cites an unknown rule or evidence pointer, the evaluat
 If it drops every finding, the private retrospective reports that the evaluation was skipped.
 
 A public explanation is dropped, never edited, unless it passes one check (`selfeval.Guard`): plain
-printable text of at most 600 characters; no secret, link, email, mention, path, file name, code or markup,
+printable text of at most 800 characters (the prompts ask for about 450, so that an overshoot still posts); no secret, link, email, mention, path, file name, code or markup,
 nor backticked text outside this document's exact terms. The check rejects the plugin's owner and repository
 names, as well as file, directory, package and type names from both committed versions of each changed path.
 It treats case, CamelCase boundaries, spaces, hyphens, en and em dashes, underscores and dots as spelling
@@ -636,7 +636,8 @@ the same check again, with the plugin repository from the workflow's input and t
 it pushed (`refs/factory/base` and `refs/factory/result` in the repository `publish.checked` rebuilt). A
 hand-over pushes no commit, so its link carries no explanations.
 
-A link is at most 6000 characters. Over that it drops explanations from the last finding first, then the
+Compute blanks finding explanations from the last until `retro-stats.json` fits the 16 KiB the publisher
+reads. A link is at most 6000 characters. Over that it drops explanations from the last finding first, then the
 timeline, then findings, and at last opens the blank form. The private summary shows the text its link
 carries. The PR comment says that opening the link sends that text to GitHub and that nothing is published
 until the form is submitted. The form asks the reporter to confirm that the submission contains no private

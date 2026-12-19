@@ -16,10 +16,12 @@ from the output schema. Copy one exact rule pointer and one exact evidence point
 counterfactual, say briefly what factory behaviour could change and how it would address the cited event. It
 stays private.
 
-In explanation, tell the maintainer in one paragraph of at most $max_text characters of plain English what
-people changed after the factory's last push or why the pull request was closed, as far as the evidence shows,
-and what that means for the factory. In each finding's public_text, explain the finding in the same way to
-people who may use the factory but can't see the plugin, its code or this pull request. In both, describe the
+In explanation, tell the maintainer in one paragraph of 2 to 4 short sentences (about 50 to 70 words, aiming for
+at most $max_text characters) of plain English what people changed after the factory's last push or why the pull
+request was closed, as far as the evidence shows, and what that means for the factory. In each finding's
+public_text, explain the finding to people who may use the factory but can't see the plugin, its code or this
+pull request, also in one paragraph of 2 to 4 short sentences (about 50 to 70 words, aiming for at most
+$max_text characters). In both, describe the
 plugin's side only in general terms, such as "a cosmetic colour difference". Don't name the plugin, its owner,
 the private hub repository, or any of its files, packages, classes or functions. Don't include code, paths, file
 names, quotes, links, mentions or commit ids. A text that breaks these rules is dropped.

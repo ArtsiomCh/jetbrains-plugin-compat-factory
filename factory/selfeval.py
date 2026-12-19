@@ -33,7 +33,9 @@ STATS_FILE = "retro-stats.json"
 MAX_URL = 6000
 MAX_FINDINGS = 5
 MAX_STATS_BYTES = 16_384
-MAX_PUBLIC_TEXT = 600
+PUBLIC_TEXT_TARGET = 450  # what the prompts ask for
+# Guard's ceiling, well above the target: models overshoot, and a rejected text is lost whole (run 50491003360).
+MAX_PUBLIC_TEXT = 800
 MAX_EVENTS = 40
 # The concerns given to the evaluator: each one, and all together.
 MAX_CONCERN, MAX_CONCERNS = 1000, 24_000
@@ -826,7 +828,7 @@ def _assess(state: dict, outcome: str, attempts: int, timeline: list[str], value
     prompt = _prompt("evaluator", "rules", "outcome", "attempts", "evidence", "max_findings",
                      "max_text").substitute(
         rules=rules[:24_000], outcome=outcome, attempts=attempts, evidence=json.dumps(dict(entries), ensure_ascii=False),
-        max_findings=MAX_FINDINGS, max_text=MAX_PUBLIC_TEXT,
+        max_findings=MAX_FINDINGS, max_text=PUBLIC_TEXT_TARGET,
     )
     try:
         result = _evaluate(spec, prompt, timeout)
@@ -918,4 +920,18 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
     else:
         print(markdown)
     if stats_path is not None and stats and stats_path.parent.is_dir():
-        stats_path.write_text(json.dumps(public, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+        stats_path.write_text(_stats_json(public), encoding="utf-8")
+
+
+def _stats_json(public: dict) -> str:
+    """Blanks finding texts from the last until it fits: comment_url rejects a bigger file whole."""
+    def dump() -> str:
+        return json.dumps(public, separators=(",", ":"), ensure_ascii=False)
+
+    text = dump()
+    for finding in reversed(public["findings"]):
+        if len(text.encode("utf-8")) <= MAX_STATS_BYTES:
+            break
+        finding["public_text"] = ""
+        text = dump()
+    return text

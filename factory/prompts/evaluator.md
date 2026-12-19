@@ -25,8 +25,8 @@ stays private. Keep plugin identifiers and private details out of the prose when
 explain the finding.
 
 In public_text, explain the finding to the public: people who may use the factory but can't see the plugin,
-its code or this run. In one paragraph of at most $max_text characters of plain English, say what happened,
-which factory behaviour caused it, and what to change. Describe the plugin's side only in general terms, such
+its code or this run. In one paragraph of 2 to 4 short sentences (about 50 to 70 words, aiming for at most
+$max_text characters) of plain English, say what happened, which factory behaviour caused it, and what to change. Describe the plugin's side only in general terms, such
 as "a cosmetic colour difference". Don't name the plugin, its owner, or any of its files, packages, classes
 or functions. Don't include code, paths, file names, quotes, links, mentions or commit ids. A text that breaks
 these rules is dropped.

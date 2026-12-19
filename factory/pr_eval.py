@@ -336,7 +336,7 @@ def _evaluate_case(case: dict, tree: Path, value: str, secrets: list[str]) -> di
     evidence = _evidence(case)
     prompt = _prompt("pr_evaluator", "rules", "facts", "evidence", "max_findings", "max_text").substitute(
         rules=rules[:24_000], facts=evidence["facts:1"], evidence=json.dumps(evidence, ensure_ascii=False),
-        max_findings=selfeval.MAX_FINDINGS, max_text=selfeval.MAX_PUBLIC_TEXT)
+        max_findings=selfeval.MAX_FINDINGS, max_text=selfeval.PUBLIC_TEXT_TARGET)
     try:
         result = selfeval._evaluate(spec, prompt, selfeval.TIMEOUT, PrEvaluation)
     except selfeval.RetroError as error:
@@ -454,8 +454,9 @@ def body(case: dict, raw, guard: selfeval.Guard, tree: Path) -> tuple[str | None
     pointers, _ = selfeval._rules(tree)
     findings = [selfeval.PublicFinding.model_validate(f.model_dump(exclude={"evidence_pointer", "counterfactual"}))
                 for f in result.findings if f.rule_pointer in pointers]
-    findings = [f.model_copy(update={"public_text": ""}) if f.public_text and guard.problem(f.public_text) else f
-                for f in findings]
+    reasons = [guard.problem(f.public_text) if f.public_text else "" for f in findings]
+    findings = [f.model_copy(update={"public_text": ""}) if reason else f for f, reason in zip(findings, reasons)]
+    dropped = "".join(f" (finding {i} text left out: {reason})" for i, reason in enumerate(reasons, 1) if reason)
     why = guard.problem(result.explanation) if result.explanation else "it is empty"
     explanation = "" if why else result.explanation
     generic = "; the change has too many names to list, so no model text can be posted" if guard.overflow else ""
@@ -471,7 +472,7 @@ def body(case: dict, raw, guard: selfeval.Guard, tree: Path) -> tuple[str | None
     if url != selfeval.REPORT_FORM:
         text[-1] += (" Opening the link sends the facts and explanations it carries to GitHub; nothing is "
                      "published until you submit the form.")
-    note = "commented" + (f" (explanation left out: {why})" if why else "") + generic
+    note = "commented" + (f" (explanation left out: {why})" if why else "") + dropped + generic
     return "\n".join([*text, "", MARKER]), note
 
 

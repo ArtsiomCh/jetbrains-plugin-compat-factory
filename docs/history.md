@@ -26,6 +26,10 @@ the 2026-12-02 cutover.
 
 ## Log
 
+### 2026-12-19: Public explanations are asked for at about 450 characters and accepted up to 800.
+Why: run 50491003360 posted its PR comment without the explanation (`it is over 600 characters`): the prompts asked for the same number the check enforced, and models can't count characters. The prompts now ask for 2 to 4 short sentences; the check still drops a longer text whole and never truncates. The job log also names why a finding's text was dropped.
+Rejected: a `max_length` in the output schema, which Claude's structured outputs don't accept and which would fail a whole evaluation for one long field.
+
 ### 2026-12-19: Evaluation `comment` job requests `pull-requests: write`; `ApiError` logs HTTP status on line 1.
 Why: live hub run 50490009053 failed posting an evaluation comment on a merged pull request (`POST .../issues/1/comments`) with `issues: write` and `pull-requests: read`, and `comment()`'s single-line error log hid the HTTP status.
 What: `.github/workflows/compat-evaluate.yml` grants `permission-pull-requests: write` to the `comment` job's single-repository App token alongside `issues: write` (matching `compat-plugin.yml`); `factory/pr_eval.py`'s `ApiError` includes `HTTP <status>` on its first line.

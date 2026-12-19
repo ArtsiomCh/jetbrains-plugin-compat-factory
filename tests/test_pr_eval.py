@@ -5,6 +5,7 @@ import json
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -361,9 +362,13 @@ def test_evaluate_runs_model_and_filters_unknown_pointers(monkeypatch):
             ),
         ],
     )
-    monkeypatch.setattr(selfeval, "_evaluate", lambda spec, prompt, timeout, result_type: result)
+    prompts = []
+    monkeypatch.setattr(selfeval, "_evaluate",
+                        lambda spec, prompt, timeout, result_type: prompts.append(prompt) or result)
 
     out = pr_eval.evaluate({"version": 1, "repo": REPO, "cases": [_sample_case()]}, TREE, "auto")
+    prompt = " ".join(prompts[0].split())
+    assert prompt.count("at most 450 characters") == 2 and "800 characters" not in prompt
     ev = out["results"]["5"]
     assert "Omitted 1 finding" in ev["note"]
     assert len(ev["evaluation"]["findings"]) == 1
@@ -694,6 +699,29 @@ def _comment_with_writes(monkeypatch, checkout, case, untrusted, hub=HUB):
     monkeypatch.setattr(pr_eval, "_api", fake_api)
     gathered = {"version": 1, "repo": REPO, "hub": hub, "bot": BOT, "cases": [case]}
     return pr_eval.comment(gathered, untrusted, TREE, checkout, REPO), posts
+
+
+def _body(explanation: str, *texts: str):
+    raw = {"evaluation": {
+        "no_actionable_finding": False, "explanation": explanation,
+        "findings": [{"stage": "fix", "kind": "missing_context", "rule_pointer": "docs/design.md#review",
+                      "confidence": "low", "public_text": text, "evidence_pointer": "commit:1",
+                      "counterfactual": "Private."} for text in texts]}}
+    return pr_eval.body(_sample_case(5), raw, selfeval.Guard(frozenset()), TREE)
+
+
+def test_body_notes_why_a_findings_text_was_left_out():
+    _, note = _body("The maintainer added a commit.", "A missed case.", "x" * 801)
+    assert note == "commented (finding 2 text left out: it is over 800 characters)"
+
+
+def test_body_keeps_the_explanation_when_the_link_is_too_long():
+    lead = "word " * 159 + "lead."
+    comment, note = _body(lead, *["no: " * 200] * selfeval.MAX_FINDINGS)  # ":" takes 3 characters in a URL
+    assert note == "commented" and comment.startswith(lead + "\n")
+    url = comment.split("problem](")[1].split(")")[0]
+    details = parse_qs(urlsplit(url).query)["details"][0]
+    assert len(url) <= selfeval.MAX_URL and lead in details and "Finding 5" not in details
 
 
 @pytest.mark.parametrize("broken", ["pull_ref", "final_head", "listing"])
