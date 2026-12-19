@@ -16,7 +16,7 @@ def load(name):
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
 
 
-HUB, PLUGIN = load("compat-factory.yml"), load("compat-plugin.yml")
+HUB, PLUGIN, EVAL = load("compat-factory.yml"), load("compat-plugin.yml"), load("compat-evaluate.yml")
 JOBS = {**HUB["jobs"], **PLUGIN["jobs"]}
 TRUSTED = ("codex-login", "prepare", "publish")
 
@@ -57,9 +57,9 @@ def test_every_cli_install_is_pinned():
 
 def test_python_packages_come_only_from_the_hashed_lock():
     root = WORKFLOWS.parents[1]
-    installs = [line.strip() for name in ("compat-factory.yml", "compat-plugin.yml")
+    installs = [line.strip() for name in ("compat-factory.yml", "compat-plugin.yml", "compat-evaluate.yml")
                 for line in (WORKFLOWS / name).read_text(encoding="utf-8").splitlines() if "pip install" in line]
-    assert len(installs) == 10, installs  # the plugins job, codex-login, prepare, compute and publish
+    assert len(installs) == 16, installs  # plugins, codex-login, prepare, compute, publish, gather, evaluate, comment
     for line in installs:
         assert ("--require-hashes --only-binary :all: -r " in line and line.endswith("requirements.lock")) \
             or "--no-deps --no-build-isolation " in line, line
@@ -92,7 +92,7 @@ def test_each_called_job_runs_the_factory_from_the_workflows_own_commit(job):
 
 
 def test_the_factory_comes_only_from_the_called_workflows_commit():
-    for name in ("compat-factory.yml", "compat-plugin.yml"):
+    for name in ("compat-factory.yml", "compat-plugin.yml", "compat-evaluate.yml"):
         text = (WORKFLOWS / name).read_text(encoding="utf-8")
         assert not re.search(r"factory\.tar|factory_sha|factory_artifact|factory-dl", text), name
     assert not [s for s in steps("plugins") if s.get("uses", "").startswith("actions/upload-artifact")]
@@ -103,9 +103,12 @@ def test_the_hub_matrix_and_the_called_workflow_come_from_one_pinned_commit():
     assert re.fullmatch(r"[0-9a-f]{40}", env["FACTORY_SHA"])
     assert HUB["jobs"]["run"]["uses"] == \
         f"{env['FACTORY_REPO']}/.github/workflows/compat-plugin.yml@{env['FACTORY_SHA']}"
+    assert HUB["jobs"]["evaluate"]["uses"] == \
+        f"{env['FACTORY_REPO']}/.github/workflows/compat-evaluate.yml@{env['FACTORY_SHA']}"
     fetch = next(s for s in steps("plugins") if s.get("name") == FETCH)
     assert "merge-base --is-ancestor" in fetch["run"] and "exit 1" in fetch["run"]
     assert '"uses: $FACTORY_REPO/.github/workflows/compat-plugin.yml@$FACTORY_SHA"' in fetch["run"]
+    assert '"uses: $FACTORY_REPO/.github/workflows/compat-evaluate.yml@$FACTORY_SHA"' in fetch["run"]
     names = [s.get("name") for s in steps("plugins")]
     assert all(".factory" not in yaml.safe_dump(s) for s in steps("plugins")[:names.index(FETCH)])
     # Not a factory/ directory in the hub's checkout.
@@ -295,3 +298,85 @@ def test_the_called_workflow_gets_every_input_it_requires(called):
     declared = called()[True]["workflow_call"]["inputs"]
     assert given <= set(declared)
     assert {k for k, v in declared.items() if v.get("required")} <= given
+
+
+def test_evaluate_leaves_codex_alone_when_its_login_is_due_for_a_refresh():
+    """The job saves nothing back, so a refresh here would spend the stored login."""
+    jsteps = EVAL["jobs"]["evaluate"]["steps"]
+    named = {s.get("name"): s for s in jsteps}
+    assert named["Restore Codex login"]["id"] == "restore"
+    gate = "steps.codex.outputs.available == 'true' && steps.restore.outputs.due == 'false'"
+    assert named["Install Codex"]["if"] == gate
+    assert named["Evaluate closed PRs"]["env"]["FACTORY_CODEX_AVAILABLE"] == f"${{{{ {gate} }}}}"
+
+
+def test_evaluate_workflow_secret_split_and_job_wiring():
+    gather, evaluate, comment = (EVAL["jobs"][k] for k in ("gather", "evaluate", "comment"))
+
+    # Secrets declared, used, and passed by name from the hub
+    declared = set(EVAL[True]["workflow_call"]["secrets"])
+    used = set(re.findall(r"secrets\.(\w+)", yaml.safe_dump(EVAL["jobs"])))
+    assert used == declared
+    assert HUB["jobs"]["evaluate"]["secrets"] == {name: f"${{{{ secrets.{name} }}}}" for name in declared}
+    # Inputs fit
+    given = set(HUB["jobs"]["evaluate"]["with"])
+    eval_inputs = EVAL[True]["workflow_call"]["inputs"]
+    assert given <= set(eval_inputs) and {k for k, v in eval_inputs.items() if v.get("required")} <= given
+
+    # Public hub gate first on gather; evaluate and comment require gather success
+    assert gather["steps"][0] == steps("prepare")[0]
+    assert "needs.gather.result == 'success'" in evaluate["if"]
+    assert "needs.gather.result == 'success'" in comment["if"]
+    assert "needs.evaluate.result == 'skipped'" in comment["if"]
+
+    # Every job fetches the factory from job.workflow_*, uses no cache, no ${{ }} in run
+    common_fetch = next(s for s in steps("prepare") if s.get("name") == FETCH)
+    for name, job in EVAL["jobs"].items():
+        jsteps = job["steps"]
+        fetches = [s for s in jsteps if s.get("name") == FETCH]
+        assert len(fetches) == 1 and fetches[0] == common_fetch, name
+        for s in jsteps:
+            assert "${{" not in s.get("run", ""), name
+            assert "cache" not in s.get("uses", "") and "cache" not in (s.get("with") or {}), name
+            if s.get("uses", "").startswith("actions/upload-artifact"):
+                assert "inputs.key" in s["with"]["name"] and "github.run_attempt" in s["with"]["name"] and "nonce" in s["with"]["name"]
+            if s.get("uses", "").startswith("actions/download-artifact"):
+                assert "artifact-ids" in s["with"] and "name" not in s["with"]
+
+    # Strict secret split:
+    # 1. gather: read-only GitHub token, no AI login
+    assert gather["environment"]["name"] == "factory-github"
+    assert gather["permissions"] == {"contents": "read", "actions": "read"}
+    gather_text = yaml.safe_dump(gather)
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in gather_text and "CODEX_AUTH_JSON" not in gather_text
+    gather_app = next(s for s in gather["steps"] if s.get("id") == "app")["with"]
+    assert gather_app["permission-pull-requests"] == "read" and gather_app["permission-issues"] == "read"
+    assert all("write" not in str(v) for v in gather_app.values())
+
+    # 2. evaluate: AI logins only, NO GitHub token
+    assert evaluate["environment"]["name"] == "factory-ai"
+    assert evaluate["permissions"] == {}
+    eval_text = yaml.safe_dump(evaluate)
+    assert "APP_PRIVATE_KEY" not in eval_text and "APP_CLIENT_ID" not in eval_text and "actions/checkout" not in eval_text
+    assert "GATHERED_SHA" in eval_text
+
+    # 3. comment: GitHub write token (issues:write, pull-requests:read, contents:read), NO AI login, no plugin code execution
+    assert comment["environment"]["name"] == "factory-github"
+    assert comment["permissions"] == {"contents": "read"}
+    comment_text = yaml.safe_dump(comment)
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in comment_text and "CODEX_AUTH_JSON" not in comment_text
+    assert "GATHERED_SHA" in comment_text
+    for build in ("setup-java", "gradlew", "claude-code"):
+        assert build not in comment_text
+    comment_app = next(s for s in comment["steps"] if s.get("id") == "app")["with"]
+    assert comment_app["permission-issues"] == "write" and comment_app["permission-contents"] == "read"
+    assert comment_app["permission-pull-requests"] == "read"
+
+    # Hub wiring: evaluate runs after run (even if run had no new build or was skipped via evaluate_only)
+    hub_eval = HUB["jobs"]["evaluate"]
+    assert set(hub_eval["needs"]) == {"plugins", "run"}
+    assert hub_eval["strategy"]["max-parallel"] == 1
+    assert "needs.run.result == 'success'" not in hub_eval["if"]
+    assert "vars.FACTORY_SELF_EVAL != 'off'" in hub_eval["if"]
+    assert "!inputs.verify_only" in hub_eval["if"]
+    assert "evaluate_only" in HUB[True]["workflow_dispatch"]["inputs"]

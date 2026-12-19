@@ -34,6 +34,10 @@ on:
           compatibility-warning structure-warning. PR from compat-cleanup/<build>. Empty: none
         type: string
         required: false
+      evaluate_only:
+        description: Skip compatibility runs and only evaluate closed factory PRs
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -83,6 +87,8 @@ jobs:
           wf=${GITHUB_WORKFLOW_REF#*/*/}
           grep -qF "uses: $FACTORY_REPO/.github/workflows/compat-plugin.yml@$FACTORY_SHA" "${wf%@*}" || {
             echo "::error::the run job's uses: must name $FACTORY_REPO at $FACTORY_SHA"; exit 1; }
+          grep -qF "uses: $FACTORY_REPO/.github/workflows/compat-evaluate.yml@$FACTORY_SHA" "${wf%@*}" || {
+            echo "::error::the evaluate job's uses: must name $FACTORY_REPO at $FACTORY_SHA"; exit 1; }
           for try in 1 2 3; do
             rm -rf .factory
             git clone -q --single-branch --no-tags "https://github.com/$FACTORY_REPO" .factory && break
@@ -111,6 +117,7 @@ jobs:
 
   run:
     needs: plugins
+    if: ${{ !inputs.evaluate_only }}
     strategy:
       matrix: ${{ fromJSON(needs.plugins.outputs.matrix) }}
       # One plugin at a time: they share the Codex login and the AI usage limits.
@@ -132,6 +139,33 @@ jobs:
       also_fix: ${{ github.event_name == 'workflow_dispatch' && inputs.also_fix || '' }}
     # Every secret lives in an environment that the called jobs name; the hub has no repository secrets.
     # Passed by name (compat-plugin.yml says why).
+    secrets:
+      APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+
+  evaluate:
+    needs: [plugins, run]
+    # Runs nightly and on manual dispatch (even if run had no new build, failed, or was skipped via
+    # evaluate_only), after run so they never share the Codex login or AI quota at once.
+    if: >-
+      ${{ !cancelled() && needs.plugins.result == 'success' && !inputs.verify_only
+      && vars.FACTORY_SELF_EVAL != 'off' }}
+    strategy:
+      matrix: ${{ fromJSON(needs.plugins.outputs.matrix) }}
+      max-parallel: 1
+      fail-fast: false
+    permissions:
+      contents: read
+      actions: read
+    # The plugins job's FACTORY_REPO at its FACTORY_SHA (an expression can't go here).
+    uses: ArtsiomCh/jetbrains-plugin-compat-factory/.github/workflows/compat-evaluate.yml@f881b8167a972bbdc05c1d7441695b9e0370d8ab
+    with:
+      repo: ${{ matrix.repo }}
+      owner: ${{ matrix.owner }}
+      name: ${{ matrix.name }}
+      key: ${{ matrix.key }}
     secrets:
       APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

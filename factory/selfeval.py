@@ -363,6 +363,8 @@ class Guard:
     terms: frozenset[str] = frozenset()
     secrets: list[str] = field(default_factory=list)
     exact_names: frozenset[str] = frozenset()
+    # names is None because the change has too many: unlike a git failure, a retry can't help (pr_eval).
+    overflow: bool = False
 
     def problem(self, text: str) -> str:
         """Why the text can't be public, "" when it can. The caller drops it: an edited text could still
@@ -439,7 +441,11 @@ _DECLARATION = re.compile(
 )
 
 
-def _git_output(checkout: Path, args: list[str], limit: int, timeout: float, env: dict[str, str]) -> bytes:
+class _TooManyNames(ValueError):
+    pass
+
+
+def _git_output(checkout: Path,args: list[str], limit: int, timeout: float, env: dict[str, str]) -> bytes:
     if timeout <= 0:
         raise ValueError("the changed files can't be read in time")
     with subprocess.Popen(["git", *args], cwd=checkout, env=env, stdout=subprocess.PIPE,
@@ -477,7 +483,7 @@ def _changed_names(checkout: Path, base: str, head: str) -> set[str]:
     def add(name: str) -> None:
         names.add(name)
         if len(names) > MAX_NAMES or len(name) > 4096:
-            raise ValueError("too many or too long names to list")
+            raise _TooManyNames("too many or too long names to list")
 
     merge_base = git("merge-base", "--", base, head).strip()
     paths = git("diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-status", "-z", merge_base, head, "--")
@@ -524,7 +530,9 @@ def _guard(tree: Path, repo: str, checkout: Path | None, base: str, head: str, s
             elif name and not parts and len(name) <= MAX_PUBLIC_TEXT:
                 exact.add(name)
             if len(names) + len(exact) > MAX_NAMES:
-                return Guard()
+                return Guard(overflow=True)
+    except _TooManyNames:
+        return Guard(overflow=True)
     except (OSError, ValueError):
         return Guard()
     return Guard(frozenset(names), terms, secrets, frozenset(exact))
@@ -558,17 +566,22 @@ def report_link(data: dict, tree: Path, expected_sha: str, guard: Guard) -> tupl
         return REPORT_FORM, {}
     stats, _ = _checked(stats, guard)
     fields = stats.model_dump(include={"factory_sha", "mode", "outcome", "attempts", "review_rounds"})
-    rows = [" | ".join((f.stage, f.kind, f.rule_pointer, f.confidence)) for f in stats.findings]
-    texts = [f"Finding {i} ({f.stage}, {f.kind.replace('_', ' ')}): {f.public_text}" if f.public_text else ""
-             for i, f in enumerate(stats.findings, 1)]
-    timeline = "\n".join(_sentences(stats.timeline, stats.stop))
-    # What to leave out until it fits: texts from the last finding, then the timeline, then findings.
-    counts = range(len(rows), -1, -1)
-    for n_rows, n_texts, facts in [*((len(rows), n, timeline) for n in counts), *((n, 0, "") for n in counts)]:
+    return fit_link(fields, stats.findings, "\n".join(_sentences(stats.timeline, stats.stop)))
+
+
+def fit_link(fields: dict, findings: list[PublicFinding], facts: str, lead: str = "") -> tuple[str, dict]:
+    """The form's URL for checked findings and code-written facts; lead: a checked text before the findings'."""
+    rows = [" | ".join((f.stage, f.kind, f.rule_pointer, f.confidence)) for f in findings]
+    texts = [lead] + [f"Finding {i} ({f.stage}, {f.kind.replace('_', ' ')}): {f.public_text}" if f.public_text
+                      else "" for i, f in enumerate(findings, 1)]
+    # What to leave out until it fits: texts from the last finding, then the facts, then findings.
+    counts = range(len(texts), -1, -1)
+    for n_rows, n_texts, shown in [*((len(rows), n, facts) for n in counts),
+                                   *((n, 0, "") for n in range(len(rows), -1, -1))]:
         query = dict(fields)
         if n_rows:
             query["findings"] = "\n".join(rows[:n_rows])
-        if details := "\n\n".join(filter(None, [facts, *texts[:n_texts]])):
+        if details := "\n\n".join(filter(None, [shown, *texts[:n_texts]])):
             query["details"] = details
         url = f"{REPORT_FORM}&{urlencode(query)}"
         if len(url) <= MAX_URL:
@@ -691,10 +704,10 @@ def _excerpts(root: Path | None, secrets: list[str]) -> list[str]:
     return excerpts
 
 
-def _evaluate(spec: str, prompt: str, timeout: int) -> Evaluation:
+def _evaluate(spec: str, prompt: str, timeout: int, result_type: type[Evaluation] = Evaluation) -> Evaluation:
     vendor, model, effort = spec.split(":")
     # Claude's structured outputs reject length and item-count keywords.
-    schema = Evaluation.model_json_schema()
+    schema = result_type.model_json_schema()
     env = untrusted_env(keep_ai_login=True)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         root = Path(directory)
@@ -740,9 +753,9 @@ def _evaluate(spec: str, prompt: str, timeout: int) -> Evaluation:
                 with output.open("rb") as file:
                     result = file.read(MAX_OUTPUT_BYTES + 1)
                 if len(result) <= MAX_OUTPUT_BYTES:
-                    return Evaluation.model_validate_json(result)
+                    return result_type.model_validate_json(result)
             else:
-                return Evaluation.model_validate(response.get("structured_output"))
+                return result_type.model_validate(response.get("structured_output"))
         except (OSError, ValueError):
             pass
         raise RetroError("evaluator returned no valid result")

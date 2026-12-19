@@ -1,0 +1,330 @@
+# Post-merge and post-close evaluation of one plugin's factory PRs, called by a private hub's
+# compat-factory.yml (docs/design.md, "Evaluating closed PRs"). Each job fetches the factory from this
+# file's own repository and commit, and holds only one kind of access:
+#   gather   (factory-github): read-only App token + hub actions:read, no AI login; picks the PRs
+#   evaluate (factory-ai):     AI logins, no GitHub access; explains what happened
+#   comment  (factory-github): write App token (issues:write, pull-requests:read, contents:read), no AI login; checks public text
+# No job restores a cache.
+name: IDE compatibility factory, evaluate closed PRs
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        type: string
+        required: true
+      owner:
+        type: string
+        required: true
+      name:
+        type: string
+        required: true
+      # Artifact names: repo without the "/".
+      key:
+        type: string
+        required: true
+    # By name (compat-plugin.yml says why).
+    secrets:
+      APP_CLIENT_ID:
+        required: false
+      APP_PRIVATE_KEY:
+        required: false
+      CODEX_AUTH_JSON:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+
+permissions: {}
+
+jobs:
+  gather:
+    if: ${{ vars.FACTORY_SELF_EVAL != 'off' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    environment:
+      name: factory-github
+      deployment: false
+    outputs:
+      cases: ${{ steps.gather.outputs.cases }}
+      evaluate: ${{ steps.gather.outputs.evaluate }}
+      gathered_artifact: ${{ steps.upload.outputs.artifact-id }}
+      gathered_sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      # As in compat-plugin.yml: first, before anything reaches a secret or uploads an artifact.
+      - name: Refuse a public hub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = private ] || {
+            echo "::error::The hub must run from a private repository (docs/design.md#ci-setup)"; exit 1; }
+
+      # Read-only on the plugin repo; hub run verification uses github.token (actions: read).
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ inputs.owner }}
+          repositories: ${{ inputs.name }}
+          permission-pull-requests: read
+          permission-issues: read
+
+      # As in compat-plugin.yml.
+      - name: Fetch the factory
+        env:
+          REPO: ${{ job.workflow_repository }}
+          SHA: ${{ job.workflow_sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::no workflow repository and commit to fetch the factory from"; exit 1; }
+          git init -q .factory
+          for try in 1 2 3; do
+            git -C .factory fetch -q --no-tags --depth 1 "https://github.com/$REPO" "$SHA" && break
+            [ "$try" = 3 ] && { echo "::error::couldn't fetch $SHA from $REPO"; exit 1; }
+            sleep $((try * 10))
+          done
+          git -C .factory -c advice.detachedHead=false checkout -q "$SHA"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # As in compat-factory.yml's plugins job.
+      - run: |
+          pip install --require-hashes --only-binary :all: -r .factory/requirements.lock
+          pip install --no-deps --no-build-isolation ./.factory
+
+      - name: Gather closed PRs
+        id: gather
+        env:
+          PLUGIN_REPO: ${{ inputs.repo }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          HUB_TOKEN: ${{ github.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: python -I -m factory.pr_eval gather "$RUNNER_TEMP/gather"
+
+      - name: Hash the record
+        id: sha
+        if: steps.gather.outputs.cases != '0'
+        run: |
+          echo "sha=$(sha256sum "$RUNNER_TEMP/gather/gathered.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "nonce=$(openssl rand -hex 8)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        if: steps.gather.outputs.cases != '0'
+        with:
+          name: eval-gather-${{ inputs.key }}-${{ github.run_attempt }}-${{ steps.sha.outputs.nonce }}
+          path: ${{ runner.temp }}/gather/gathered.json
+          if-no-files-found: error
+          retention-days: 7
+
+  evaluate:
+    needs: gather
+    if: >-
+      ${{ !cancelled() && needs.gather.result == 'success'
+      && needs.gather.outputs.evaluate != '0'
+      && needs.gather.outputs.gathered_artifact != ''
+      && vars.FACTORY_SELF_EVAL != 'off' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # No GitHub access at all; the gathered PRs come as an artifact.
+    permissions: {}
+    environment:
+      name: factory-ai
+      deployment: false
+    outputs:
+      evaluated_artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Draw artifact nonce
+        id: nonce
+        run: echo "nonce=$(openssl rand -hex 8)" >> "$GITHUB_OUTPUT"
+
+      # As in compat-plugin.yml.
+      - name: Fetch the factory
+        env:
+          REPO: ${{ job.workflow_repository }}
+          SHA: ${{ job.workflow_sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::no workflow repository and commit to fetch the factory from"; exit 1; }
+          git init -q .factory
+          for try in 1 2 3; do
+            git -C .factory fetch -q --no-tags --depth 1 "https://github.com/$REPO" "$SHA" && break
+            [ "$try" = 3 ] && { echo "::error::couldn't fetch $SHA from $REPO"; exit 1; }
+            sleep $((try * 10))
+          done
+          git -C .factory -c advice.detachedHead=false checkout -q "$SHA"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.gather.outputs.gathered_artifact }}
+          path: ${{ runner.temp }}/gather-dl
+
+      - name: Check the record
+        env:
+          GATHERED_SHA: ${{ needs.gather.outputs.gathered_sha }}
+        run: |
+          one() { mapfile -t found < <(find "$1" -type f -name "$2"); [ "${#found[@]}" = 1 ] || {
+            echo "::error::expected one $2 in the artifact, found ${#found[@]}" >&2; exit 1; }; echo "${found[0]}"; }
+          record=$(one "$RUNNER_TEMP/gather-dl" gathered.json)
+          echo "$GATHERED_SHA  $record" | sha256sum -c --quiet
+          echo "GATHERED_FILE=$record" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # As in compat-factory.yml's plugins job.
+      - run: |
+          pip install --require-hashes --only-binary :all: -r .factory/requirements.lock
+          pip install --no-deps --no-build-isolation ./.factory
+
+      - name: Check whether Codex is configured
+        id: codex
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          if [ -n "$CODEX_AUTH_JSON" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Pinned as in compat-plugin.yml.
+      - run: npm install -g @anthropic-ai/claude-code@2.1.337
+
+      - name: Restore Codex login
+        id: restore
+        if: steps.codex.outputs.available == 'true'
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          export CODEX_HOME="$RUNNER_TEMP/codex-home"
+          echo "CODEX_HOME=$CODEX_HOME" >> "$GITHUB_ENV"
+          python -I -m factory.codex_login --env factory-github restore
+
+      # Pinned as in compat-plugin.yml.
+      # Not when a refresh is due: it would spend the single-use token, and nothing here saves the new one.
+      # "auto" then evaluates with Claude.
+      - name: Install Codex
+        if: steps.codex.outputs.available == 'true' && steps.restore.outputs.due == 'false'
+        run: |
+          npm install -g @openai/codex@0.166.0
+          if [ "$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || echo 1)" != 1 ]; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Evaluate closed PRs
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          FACTORY_CODEX_AVAILABLE: ${{ steps.codex.outputs.available == 'true' && steps.restore.outputs.due == 'false' }}
+          FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
+        run: python -I -m factory.pr_eval evaluate "$GATHERED_FILE" .factory "$RUNNER_TEMP/eval"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: eval-out-${{ inputs.key }}-${{ github.run_attempt }}-${{ steps.nonce.outputs.nonce }}
+          path: ${{ runner.temp }}/eval/pr-evaluations.json
+          if-no-files-found: error
+          retention-days: 7
+
+  comment:
+    needs: [gather, evaluate]
+    if: >-
+      ${{ !cancelled() && needs.gather.result == 'success'
+      && needs.gather.outputs.cases != '0'
+      && needs.gather.outputs.gathered_artifact != ''
+      && (needs.evaluate.result == 'success' || needs.evaluate.result == 'skipped')
+      && vars.FACTORY_SELF_EVAL != 'off' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    environment:
+      name: factory-github
+      deployment: false
+    steps:
+      # issues:write (comments and labels), pull-requests:read (the PR's state before writing) and
+      # contents:read (fetching PR commits for Guard).
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ inputs.owner }}
+          repositories: ${{ inputs.name }}
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: read
+
+      # As in compat-plugin.yml.
+      - name: Fetch the factory
+        env:
+          REPO: ${{ job.workflow_repository }}
+          SHA: ${{ job.workflow_sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::no workflow repository and commit to fetch the factory from"; exit 1; }
+          git init -q .factory
+          for try in 1 2 3; do
+            git -C .factory fetch -q --no-tags --depth 1 "https://github.com/$REPO" "$SHA" && break
+            [ "$try" = 3 ] && { echo "::error::couldn't fetch $SHA from $REPO"; exit 1; }
+            sleep $((try * 10))
+          done
+          git -C .factory -c advice.detachedHead=false checkout -q "$SHA"
+
+      # Full history so selfeval.Guard can list changed names from the PR's commits; no plugin code runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.repo }}
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: plugin
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # As in compat-factory.yml's plugins job.
+      - run: |
+          pip install --require-hashes --only-binary :all: -r .factory/requirements.lock
+          pip install --no-deps --no-build-isolation ./.factory
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.gather.outputs.gathered_artifact }}
+          path: ${{ runner.temp }}/gather-dl
+
+      # Untrusted, kept apart from the factory's code; skipped when all cases are label-only.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.evaluate.outputs.evaluated_artifact != ''
+        with:
+          artifact-ids: ${{ needs.evaluate.outputs.evaluated_artifact }}
+          path: ${{ runner.temp }}/untrusted
+
+      - name: Comment and label
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PLUGIN_REPO: ${{ inputs.repo }}
+          GATHERED_SHA: ${{ needs.gather.outputs.gathered_sha }}
+          FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
+        run: |
+          one() { mapfile -t found < <(find "$1" -type f -name "$2"); [ "${#found[@]}" = 1 ] || {
+            echo "::error::expected one $2 in the artifact, found ${#found[@]}" >&2; exit 1; }; echo "${found[0]}"; }
+          record=$(one "$RUNNER_TEMP/gather-dl" gathered.json)
+          echo "$GATHERED_SHA  $record" | sha256sum -c --quiet
+          gh auth setup-git
+          mkdir -p "$RUNNER_TEMP/untrusted"
+          python -I -m factory.pr_eval comment "$record" "$RUNNER_TEMP/untrusted" .factory plugin

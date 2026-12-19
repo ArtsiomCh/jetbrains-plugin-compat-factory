@@ -648,6 +648,55 @@ mode and target build, plus the publishing workflow run's id and attempt on GitH
 the PR replaces the marker when it updates the body for the push. A marker that can't be built is
 left out, and the publish log says why.
 
+## Evaluating closed PRs
+
+After a factory PR is merged or closed, the hub evaluates how it ended ([pr_eval.py](../factory/pr_eval.py),
+[compat-evaluate.yml](../.github/workflows/compat-evaluate.yml)). It runs nightly in
+[compat-factory.yml](../.github/workflows/compat-factory.yml) and on manual `workflow_dispatch` for one
+plugin (or with `evaluate_only: true` to skip compatibility runs), whether or not there is a new IDE build,
+after the `run` job so the two never share the Codex login or quota at once. Setting `FACTORY_SELF_EVAL` to
+`off` skips it.
+
+- **Three jobs, strict secret split:**
+  - `gather` (`factory-github`): holds a read-only App token (`pull-requests: read`, `issues: read`) and the
+    hub's `actions: read` token, with no AI login. It finds closed PRs opened by the factory's App from a
+    `compat/` or `compat-cleanup/` branch with one `compat-factory-provenance` marker, closed in the last
+    14 days, not carrying the `compat-factory-evaluated` label, oldest first, at most 3 per run. Because
+    anyone who can edit the PR body can edit the hidden marker, `gather` verifies that the hub run named in
+    it exists in the hub, ran `compat-factory.yml`, started before the PR closed, and succeeded in `publish`
+    for that plugin repository. The closed-PR listing stops at 500 PRs, and warns when that cuts the 14 days short.
+  - `evaluate` (`factory-ai`): holds only the AI logins, with `permissions: {}` and no GitHub token. It runs
+    only when at least one gathered PR needs AI explanation; a PR merged unchanged (or closed unchanged with
+    no human comments) is label-only and makes no AI call. Code computes all facts; the model explains what
+    people changed or why the PR was closed from bounded, redacted human commit messages and PR comments
+    (issue comments, review comments and review bodies). Closing without merging is not by itself a factory
+    fault. When the Codex login is due for a refresh, Codex is treated as unavailable and `auto` uses
+    Claude: the job saves no login back, so a refresh would spend the stored one.
+  - `comment` (`factory-github`): holds a write App token (`issues: write`, `pull-requests: read`,
+    `contents: read`), with no AI login and no plugin code execution. Which PRs and repository to touch comes
+    strictly from `gather`'s hash-checked record, never from AI output. It fetches the PR's commits into its
+    own checkout and re-checks the explanation and each finding's `public_text` with `selfeval.Guard`, which
+    also holds the private hub's owner and repository names, before posting. It posts one comment with the
+    explanation, prefilled report link, privacy notice and hidden `<!-- compat-factory-evaluated -->` marker,
+    then adds `compat-factory-evaluated` (also when merged unchanged or when nothing is posted). A comment
+    already carrying the marker from the factory's own App isn't posted again, and right before writing it
+    checks that the PR is still closed, unchanged and unlabelled. A record that names no App bot is refused.
+  - A PR stays unlabelled for a later run when no usable evaluation came back, or when its commits can't be
+    fetched or its names can't be listed. The factory's own recorded commits may be gone for good, so without
+    them the whole change's names are used. A change with too many names to list would never pass, so it gets
+    only generic text and the label.
+  - Accepted limit: a PR that fails every time takes one of the 3 places each run until it leaves the
+    14-day window.
+- **Head comparison:** compares the factory's recorded `head_sha` against the PR's final `head.sha`, not the
+  merge commit, so squash and rebase merges don't matter. Commits that only merge the base branch in are
+  excluded from human commits. Rewritten history (the factory head is no longer an ancestor of the final
+  head), a missing final head, or a PR with more commits than GitHub lists (250) is reported as `unknown`.
+  A base merge is recognised by its parents alone (one in the PR, the rest outside it). Known limit: edits
+  made inside a conflicted merge, with no later commit or comment, are taken for a plain base merge.
+
+History: [closed PR evaluation][h-1217-pr-eval].
+
+[h-1217-pr-eval]: history.md#2026-12-17-closed-factory-prs-are-evaluated-after-merge-or-close
 [h-1217-round]: history.md#2026-12-17-one-review-round-with-two-reviewers-replaces-the-review-loop
 [h-1216-effort]: history.md#2026-12-16-the-coder-starts-at-medium-effort-and-retries-higher-the-main-codex-reviewer-is-medium
 [h-1211-build]: history.md#2026-12-11-build-and-tool-directories-stay-out-of-commits-a-branch-that-adds-files-there-is-rejected

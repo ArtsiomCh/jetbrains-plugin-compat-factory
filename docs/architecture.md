@@ -114,6 +114,18 @@ and checks the explanations against the names in the commits it pushed, before c
 issue-form link.
 The publisher renders the PR's provenance from the prepared base, pushed commit and run id.
 
+**Closed PR evaluation.** After `run`, `compat-factory.yml` calls `compat-evaluate.yml` for each plugin
+([pr_eval.py](../factory/pr_eval.py)): `gather` (read-only App token + hub `actions: read`) finds up to 3
+unlabelled factory PRs closed in the last 14 days, verifies each provenance marker against the hub's runs,
+compares the recorded factory head against the PR's final head (excluding base-only merges), and collects
+bounded human commit messages and PR comments; `evaluate` (AI logins, no GitHub token) explains non-trivial
+cases, with Claude instead of Codex while the Codex login is due for a refresh; `comment` (`issues: write`,
+`pull-requests: read`, `contents: read`, no AI login) re-checks public text with `selfeval.Guard` against the
+PR's commits and the private hub's name, skips a comment its App already marked, rechecks the PR right before
+writing, posts one comment with the report link when applicable, and adds `compat-factory-evaluated`. A fetch
+or git failure leaves the PR unlabelled for a later run; too many names to list posts only generic text
+([design](design.md#evaluating-closed-prs), with the accepted limits).
+
 ## Modules
 
 | File | Responsibility | Side effects |
@@ -133,12 +145,14 @@ The publisher renders the PR's provenance from the prepared base, pushed commit 
 | [platform_sources.py](../factory/platform_sources.py) | Downloads and caches IntelliJ sources per branch, read-only | network, disk cache |
 | [transcripts.py](../factory/transcripts.py) | Copies coder transcripts, edits patches and reviewer events to the artifact, redacted; tool counts | artifact directory |
 | [selfeval.py](../factory/selfeval.py) | Gates and runs the read-only retrospective, reads checkpoint evidence, checks what may become public and builds report links | evaluator CLI, private reports |
+| [pr_eval.py](../factory/pr_eval.py) | Post-merge / post-close PR evaluation: `gather`, `evaluate`, `comment` | gh, git, evaluator CLI |
 | [codex_login.py](../factory/codex_login.py) | CI's Codex login: restore, probe, refresh, save (and copies to other environments), upload | GitHub secrets |
 | [hub.py](../factory/hub.py) | The hub workflow's plugin list (`plugins.yml` to a matrix) and its notify comment | gh |
 | [jetbrains.py](../factory/jetbrains.py) | Latest build and release version from JetBrains' releases feed | network |
 | [run.py](../run.py) | CLI: `start` (also `--from-prep`), `resume`, `detect`, `prepare`, `publish`, `retro`; SQLite checkpoints; exit codes; step outputs for CI | |
 | [.github/workflows/compat-factory.yml](../.github/workflows/compat-factory.yml) | The hub (off until `FACTORY_HUB_ENABLED`): reads `plugins.yml`, runs each plugin through the public repository's `compat-plugin.yml` pinned by commit, whose jobs fetch the factory at that file's commit | |
 | [.github/workflows/compat-plugin.yml](../.github/workflows/compat-plugin.yml) | One plugin in the hub: independent `prepare` (App token) and `codex-login` (agent runs), then `compute` (no GitHub access) and `publish` (App token) | |
+| [.github/workflows/compat-evaluate.yml](../.github/workflows/compat-evaluate.yml) | Closed PR evaluation for one plugin: `gather` (read-only App token + hub `actions: read`), `evaluate` (AI logins, no GitHub access), `comment` (`issues: write`, `pull-requests: read`, `contents: read`, no AI login) | |
 | [langgraph.json](../langgraph.json) | The graph for `langgraph dev` and LangSmith Deployment | |
 | [requirements.lock](../requirements.lock) | CI's Python packages: exact versions with hashes ([operations](operations.md#bump-pinned-versions)) | |
 
@@ -172,6 +186,7 @@ faked.
 | test_platform_sources.py | source roles, download, cache |
 | test_transcripts.py | transcript copy and redaction |
 | test_selfeval.py | retrospective gate, evaluator command and failure handling, timeline, the check on public texts, report schema and URL, provenance |
+| test_pr_eval.py | closed PR evaluation: provenance verification, window and cap, head comparison, human commits and comments, guard re-check, labelling |
 | test_codex_login.py | CI login restore, refresh, save, copies |
 | test_hub.py, test_hub_workflow.py | `plugins.yml` parsing, notify; the hub workflows' trust rules, read from the YAML |
 | test_infra.py | detect, worktree, verify setup errors, coder runs and wrap-up, guards, process/git/gh plumbing |

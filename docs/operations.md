@@ -104,6 +104,12 @@ for the decision. To regenerate a report for a checkpoint, use
 `python run.py --db factory.sqlite retro --thread <id>`. The reports and available local transcripts
 live beside the database under `factory.sqlite.retro/`. Treat them as private.
 
+**Closed PR evaluation:** nightly and on manual dispatch (or alone with `-f evaluate_only=true -f plugin=<owner>/<repo>`),
+the hub checks up to 3 unlabelled factory PRs closed in the last 14 days per plugin, whether or not there is
+a new IDE build. Merged-unchanged PRs get only the `compat-factory-evaluated` label with no AI call; PRs with
+human commits or comments get one comment with an explanation and a prefilled report link, then the label.
+`FACTORY_SELF_EVAL=off` turns this off too.
+
 ## Paused PRs
 
 A draft labelled `compat-factory-paused` holds work an AI's usage limit stopped (its first line says which AI and until when, UTC), or work the CI job's 6 hours didn't leave time for.
@@ -227,7 +233,7 @@ Run them in the factory checkout, with its venv active. `upload` checks the logi
 CI runs only pinned code ([design](design.md#ci-setup)).
 - **The factory, in a hub:** copy `compat-factory.yml` from this repository's main into the hub again, keeping your own `cron` if you changed it. Its pin, inputs, secrets and action pins come with it, already tested together here. The plugins job refuses a `FACTORY_SHA` that isn't on this repository's default branch or a `uses:` pin that differs from it.
 - **Actions:** merge Dependabot's PRs; each keeps the SHA and its version comment together.
-- **Agent CLIs:** change the version in `compat-plugin.yml` and `langgraph.json` together, after checking the flags `agent_command`, `reviewer_command` and `claude_reviewer_command` pass still exist.
+- **Agent CLIs:** change the version in `compat-plugin.yml`, `compat-evaluate.yml` and `langgraph.json` together, after checking the flags `agent_command`, `reviewer_command` and `claude_reviewer_command` pass still exist.
 - **Python packages:** after changing `pyproject.toml`'s dependencies, or to take updates, regenerate the lock and run the tests against it:
 
 ```bash
