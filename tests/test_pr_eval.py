@@ -352,12 +352,13 @@ def test_evaluate_runs_model_and_filters_unknown_pointers(monkeypatch):
         findings=[
             selfeval.Finding(
                 stage="fix", kind="missing_context", rule_pointer="docs/design.md#review",
-                confidence="medium", public_text="The coder missed a runtime edge case.",
+                confidence="medium", observed="The coder missed a runtime edge case.",
+                cause="The fix prompt doesn't ask for callers.", proposal="Ask the coder to check callers.",
                 evidence_pointer="commit:1", counterfactual="Check callers more carefully.",
             ),
             selfeval.Finding(
                 stage="fix", kind="missing_context", rule_pointer="docs/design.md#does-not-exist",
-                confidence="low", public_text="Bad rule pointer.",
+                confidence="low", observed="Bad rule pointer.", cause="", proposal="",
                 evidence_pointer="commit:1", counterfactual="Should be dropped.",
             ),
         ],
@@ -368,7 +369,8 @@ def test_evaluate_runs_model_and_filters_unknown_pointers(monkeypatch):
 
     out = pr_eval.evaluate({"version": 1, "repo": REPO, "cases": [_sample_case()]}, TREE, "auto")
     prompt = " ".join(prompts[0].split())
-    assert prompt.count("at most 450 characters") == 2 and "800 characters" not in prompt
+    assert prompt.count("at most 450 characters") == 1 and prompt.count("at most 300 characters") == 1
+    assert "800 characters" not in prompt and "500 characters" not in prompt
     ev = out["results"]["5"]
     assert "Omitted 1 finding" in ev["note"]
     assert len(ev["evaluation"]["findings"]) == 1
@@ -426,7 +428,8 @@ def test_comment_rechecks_public_text_posts_comment_and_labels(tmp_path, monkeyp
                     "findings": [{
                         "stage": "fix", "kind": "missing_context", "rule_pointer": "docs/design.md#review",
                         "confidence": "medium",
-                        "public_text": "SecretGizmo needed an extra check.",
+                        "observed": "SecretGizmo needed an extra check.",
+                        "cause": "The fix rules miss runtime checks.", "proposal": "Ask for runtime checks.",
                         "evidence_pointer": "commit:1", "counterfactual": "Private detail.",
                     }],
                 },
@@ -619,14 +622,53 @@ def test_foreign_or_quoted_marker_is_not_the_factorys_comment(tmp_path, monkeypa
     writes = _run_comment(tmp_path, monkeypatch, case, _live(case), [_bot_comment(login, body)])
     assert f"repos/{REPO}/issues/5/comments" in writes
     monkeypatch.setattr(pr_eval, "_api", lambda path, **kw: [_bot_comment(login, body)] if "/issues/" in path else [])
-    assert pr_eval._comments(REPO, 5, [], "compat-bot[bot]") == ([], 0, False)
+    assert pr_eval._comments(REPO, 5, [], "compat-bot[bot]") == ([], 0, False, {})
+
+
+def _run_end(login: str, query: str, at: str = "2026-12-14T00:00:00Z", user_type: str = "Bot") -> dict:
+    return {"user": {"type": user_type, "login": login}, "created_at": at,
+            "body": f"@owner the factory opened this PR for your review. "
+                    f"[Report a factory run]({selfeval.REPORT_FORM}&{query})."}
+
+
+@pytest.mark.parametrize("items, expected", [
+    ([_run_end(BOT, "outcome=pr_opened&attempts=2&review_rounds=1")], {"review_rounds": 1, "outcome": "pr_opened"}),
+    # The latest run-end comment: a resumed PR has one per run.
+    ([_run_end(BOT, "outcome=paused&review_rounds=0", "2026-12-15T00:00:00Z"),
+      _run_end(BOT, "outcome=pr_opened&review_rounds=3", "2026-12-14T00:00:00Z")],
+     {"review_rounds": 0, "outcome": "paused"}),
+    # A later run's bare link: the earlier run's counts aren't the latest's.
+    ([_run_end(BOT, "review_rounds=2", "2026-12-14T00:00:00Z"),
+      {**_run_end(BOT, "", "2026-12-15T00:00:00Z"), "body": f"Run ended. {selfeval.REPORT_FORM}"}], {}),
+    ([_run_end("other-bot[bot]", "review_rounds=1")], {}),
+    ([_run_end("compat-bot", "review_rounds=1", user_type="User")], {}),
+    ([_run_end(BOT, "review_rounds=-1&outcome=made_up")], {}),
+    ([_run_end(BOT, "review_rounds=12345&outcome=pr_opened%0A")], {}),
+    ([_run_end(BOT, "review_rounds=2%20&outcome=escalated")], {"outcome": "escalated"}),
+    ([{"user": {"type": "Bot", "login": BOT}, "body": f"{selfeval.REPORT_FORM.replace('run-report', 'x')}&review_rounds=1"}],
+     {}),
+])
+def test_gather_reads_only_checked_values_from_the_apps_run_end_comment(monkeypatch, items, expected):
+    monkeypatch.setattr(pr_eval, "_api", lambda path, **kw: items if "/issues/" in path else [])
+    assert pr_eval._comments(REPO, 5, [], BOT)[3] == expected
+
+
+@pytest.mark.parametrize("marker, expected", [({}, {"review_rounds": 1, "outcome": "pr_opened"}),
+                                              ({"review_rounds": 2}, {})])
+def test_gather_uses_the_run_end_comment_only_for_an_older_marker(monkeypatch, marker, expected):
+    comment = _run_end(BOT, "outcome=pr_opened&review_rounds=1")
+    monkeypatch.setattr(pr_eval, "_api", lambda path, **kw: [_commit(SHA_B, [SHA_A])] if "/commits" in path
+                        else [comment] if "/issues/" in path else [])
+    case = pr_eval._case(REPO, _pr(1), _prov(**marker), [], BOT)
+    assert case["run_report"] == expected and case["comments_total"] == 0
+    assert pr_eval._review_rounds(case) == (marker or expected)["review_rounds"]
 
 
 def test_facts_count_all_comments_not_only_the_examined_ones(monkeypatch):
     many = [{"user": {"type": "User"}, "body": "x" * 1000, "created_at": f"2026-12-14T00:{i:02d}:00Z"}
             for i in range(40)]
     monkeypatch.setattr(pr_eval, "_api", lambda path, **kw: many if "/issues/" in path else [])
-    kept, total, _ = pr_eval._comments(REPO, 5, [], "compat-bot[bot]")
+    kept, total, _, _ = pr_eval._comments(REPO, 5, [], "compat-bot[bot]")
     assert total == 40 and len(kept) == 8
     case = {**_sample_case(), "comments": kept, "comments_total": total}
     assert "The pull request has 40 comments from people; 8 of 40 were examined." in pr_eval.facts(case)
@@ -658,7 +700,8 @@ def test_evaluate_redacts_every_model_text(monkeypatch):
         explanation=f"Explained {secret}",
         findings=[selfeval.Finding(
             stage="fix", kind="missing_context", rule_pointer="docs/design.md#review", confidence="low",
-            public_text=f"Public {secret}", evidence_pointer="commit:1", counterfactual=f"Private {secret}",
+            observed=f"Observed {secret}", cause=f"Cause {secret}", proposal=f"Proposal {secret}",
+            evidence_pointer="commit:1", counterfactual=f"Private {secret}",
         )],
     )
     monkeypatch.setattr(selfeval, "_evaluate", lambda *a: result)
@@ -669,6 +712,11 @@ def test_evaluate_redacts_every_model_text(monkeypatch):
 
 
 # ---------------------------------------------------------------- guard failures, hub name, listing cap
+
+def _fields(observed: str, cause: str = "The fix rules miss this case.",
+            proposal: str = "Ask the coder to check it and test it.") -> dict:
+    return {"observed": observed, "cause": cause, "proposal": proposal}
+
 
 def _evaluated_case(tmp_path, explanation: str, findings: tuple[str, ...] = ()):
     """A real checkout, one case and evaluate's output for it."""
@@ -681,7 +729,7 @@ def _evaluated_case(tmp_path, explanation: str, findings: tuple[str, ...] = ()):
     raw = {"evaluation": {
         "no_actionable_finding": not findings, "explanation": explanation,
         "findings": [{"stage": "fix", "kind": "missing_context", "rule_pointer": "docs/design.md#review",
-                      "confidence": "low", "public_text": text, "evidence_pointer": "commit:1",
+                      "confidence": "low", **_fields(text), "evidence_pointer": "commit:1",
                       "counterfactual": "Private."} for text in findings]}}
     (untrusted / pr_eval.EVALUATED).write_text(json.dumps({"version": 1, "results": {"5": raw}}), encoding="utf-8")
     return checkout, case, untrusted
@@ -701,27 +749,98 @@ def _comment_with_writes(monkeypatch, checkout, case, untrusted, hub=HUB):
     return pr_eval.comment(gathered, untrusted, TREE, checkout, REPO), posts
 
 
-def _body(explanation: str, *texts: str):
+def _body(explanation: str, *findings: str | dict, case: dict | None = None, guard=None):
     raw = {"evaluation": {
-        "no_actionable_finding": False, "explanation": explanation,
+        "no_actionable_finding": not findings, "explanation": explanation,
         "findings": [{"stage": "fix", "kind": "missing_context", "rule_pointer": "docs/design.md#review",
-                      "confidence": "low", "public_text": text, "evidence_pointer": "commit:1",
-                      "counterfactual": "Private."} for text in texts]}}
-    return pr_eval.body(_sample_case(5), raw, selfeval.Guard(frozenset()), TREE)
+                      "confidence": "low", **(f if isinstance(f, dict) else _fields(f)),
+                      "evidence_pointer": "commit:1", "counterfactual": "Private."} for f in findings]}}
+    return pr_eval.body(case or _sample_case(5), raw, guard or selfeval.Guard(frozenset()), TREE)
 
 
-def test_body_notes_why_a_findings_text_was_left_out():
-    _, note = _body("The maintainer added a commit.", "A missed case.", "x" * 801)
-    assert note == "commented (finding 2 text left out: it is over 800 characters)"
-
-
-def test_body_keeps_the_explanation_when_the_link_is_too_long():
-    lead = "word " * 159 + "lead."
-    comment, note = _body(lead, *["no: " * 200] * selfeval.MAX_FINDINGS)  # ":" takes 3 characters in a URL
-    assert note == "commented" and comment.startswith(lead + "\n")
+def _query(comment: str) -> dict:
     url = comment.split("problem](")[1].split(")")[0]
-    details = parse_qs(urlsplit(url).query)["details"][0]
-    assert len(url) <= selfeval.MAX_URL and lead in details and "Finding 5" not in details
+    assert len(url) <= selfeval.MAX_URL
+    return {key: values[0] for key, values in parse_qs(urlsplit(url).query).items()}
+
+
+def test_body_notes_why_each_finding_field_was_left_out():
+    comment, note = _body("The maintainer added a commit.", "A missed case.",
+                          _fields("x" * 501, proposal="y" * 501))
+    assert note == ("commented (finding 2 observed left out: it is over 500 characters)"
+                    " (finding 2 proposal left out: it is over 500 characters)")
+    query = _query(comment)
+    assert "Finding 2 (fix, missing context, #review): The fix rules miss" in query["cause"]
+    assert "Finding 2" not in query["observed"] and "Finding 2" not in query["proposal"]
+
+
+def test_body_keeps_the_explanation_out_of_a_report_with_findings():
+    lead = "word " * 159 + "lead."
+    many = _fields("no: " * 120, "no: " * 120, "no: " * 120)  # ":" takes 3 characters in a URL
+    comment, note = _body(lead, *[many] * selfeval.MAX_FINDINGS)
+    assert note == "commented" and comment.startswith(lead + "\n")
+    query = _query(comment)
+    assert "lead." not in "".join(query.values()) and "Finding 5" not in query["observed"]
+    assert query["title"] == "[run report] compat · Missing context in fix attempts (#review)"
+    assert [query["observed"].count(f"Finding {n} ") for n in (1, 2)] == [query["cause"].count(f"Finding {n} ")
+                                                                         for n in (1, 2)]
+
+
+def test_body_puts_the_explanation_in_observed_without_findings():
+    comment, note = _body("The maintainer replaced the change with a broader rewrite.")
+    query = _query(comment)
+    assert note == "commented" and comment.startswith("The maintainer replaced")
+    assert query["observed"].endswith("The maintainer replaced the change with a broader rewrite.")
+    assert "The maintainer merged the factory's pull request." in query["observed"]
+    assert query["title"] == "[run report] compat · PR merged with maintainer changes"
+    assert "findings" not in query and "cause" not in query and "proposal" not in query
+
+
+def test_body_puts_the_explanation_in_observed_when_every_finding_text_was_dropped():
+    bad = "x" * 501
+    comment, note = _body("The maintainer replaced the change.", _fields(bad, bad, bad))
+    query = _query(comment)
+    assert note.count("left out") == 3
+    assert query["observed"].endswith("The maintainer replaced the change.")
+    assert "findings" in query and "cause" not in query and "proposal" not in query
+
+
+def test_body_carries_review_rounds_and_the_target_build_but_never_the_hub_run():
+    case = _sample_case(5)
+    case["provenance"] |= {"review_rounds": 2, "stop": "held_concerns"}
+    query = _query(_body("The maintainer added a commit.", case=case)[0])
+    assert query["review_rounds"] == "2" and query["builds"] == "target 263.7307.200"
+    assert "123456" not in json.dumps(query) and "hub_run" not in query
+    assert "The factory used 2 fix attempts and 2 review rounds on it." in query["observed"]
+    assert "How its last run ended: the run finished, and its pull request waits as a draft" in query["observed"]
+
+
+def test_body_takes_review_rounds_from_the_run_end_comment_for_an_older_marker():
+    case = _sample_case(5)
+    assert "review_rounds" not in _query(_body("The maintainer added a commit.", case=case)[0])
+    case["run_report"] = {"review_rounds": 1, "outcome": "pr_opened"}
+    query = _query(_body("The maintainer added a commit.", case=case)[0])
+    assert query["review_rounds"] == "1" and "pr_opened" not in json.dumps(query)
+    assert "Outcome of the run that published it last: pr_opened." in pr_eval._evidence(case)["facts:1"]
+
+
+def test_body_drops_a_name_split_across_a_findings_fields(tmp_path):
+    checkout, base, head = _make_git_repo(tmp_path)
+    case = _sample_case(5)
+    case["base_sha"], case["final_head"] = base, head
+    case["provenance"]["base_sha"], case["provenance"]["head_sha"] = base, head
+    guard = pr_eval._guard(TREE, REPO, checkout, case, [], HUB)
+    # The repository is demo-plugin: each half passes alone.
+    alone = _fields("The coder missed a check for the demo", "Plugin rules did not cover that case.")
+    assert all(guard.problem(text) == "" for text in alone.values())
+    comment, note = _body("The maintainer added a commit.", alone, case=case, guard=guard)
+    assert "finding 1 observed left out: together with the other fields, it names the plugin" in note
+    assert "finding 1 cause left out: together with the other fields" in note
+    assert "finding 1 proposal left out: together with the other fields" in note
+    assert "for+the+demo" not in comment and "Plugin+rules" not in comment
+    _, note = _body("The maintainer added a commit.", _fields("A SecretGizmo check was missing."), case=case,
+                    guard=guard)
+    assert note == "commented (finding 1 observed left out: it names the plugin or something in it)"
 
 
 @pytest.mark.parametrize("broken", ["pull_ref", "final_head", "listing"])

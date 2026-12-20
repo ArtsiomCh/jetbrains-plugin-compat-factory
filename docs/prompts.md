@@ -26,7 +26,8 @@ leftover-reason notes.
 | wrap_up.md | the resumed session after the turn limit | `$turns`, `$notes`, `$written` |
 | reviewer.md | both reviewers of the round: criteria, scope, concern kinds | |
 | reviewer_cleanup.md | reviews of cleanup runs | `$kinds` |
-| pr_evaluator.md | closed PR evaluation (`pr_eval.py`): explains what people changed or why a PR closed | `$rules`, `$facts`, `$evidence`, `$max_findings`, `$max_text` |
+| evaluator.md | run retrospective (`selfeval.py`): findings with private counterfactuals and public observed, cause and proposal fields | `$rules`, `$outcome`, `$attempts`, `$evidence`, `$max_findings`, `$max_field` |
+| pr_evaluator.md | closed PR evaluation (`pr_eval.py`): explains what people changed or why a PR closed, with findings as in evaluator.md | `$rules`, `$facts`, `$evidence`, `$max_findings`, `$max_text`, `$max_field` |
 
 ## Format
 

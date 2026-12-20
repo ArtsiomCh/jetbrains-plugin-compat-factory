@@ -92,11 +92,13 @@ friction run the publish job waits for the retrospective, at most the step's 10 
 blocks or fails publishing. The private compute summary shows the result, and `retro.md` and
 `retro.json` (with the retrospective's `elapsed_seconds`) are kept with the transcripts.
 
-The PR notification links to a public issue form prefilled with the run's facts and timeline and an
-AI-written explanation of each finding. Opening the link sends that text to GitHub, so read it first under
-"Public report" in the private summary, which also says why an explanation was left out. Nothing is
-published until you submit. Before you do, check the text for anything that identifies a private plugin:
-code drops the names it knows from the branch's changed files, not every name in the plugin.
+The PR notification links to a public issue form prefilled with a title, the run's facts, the target IDE
+build and timeline, and for each finding an AI-written account split into "Observed", "Suspected factory
+gap" and "Proposed change" (Finding N in each box matches row N of the findings). Opening the link sends
+that text to GitHub, so read it first under "Public report" in the private summary, which also says which
+field was left out and why. Nothing is published until you submit. Before you do, check the text for
+anything that identifies a private plugin: code drops the names it knows from the branch's changed files,
+not every name in the plugin. The IDE builds field is optional; delete it if you'd rather not share it.
 The public factory repository needs a `run-report` label for GitHub to apply it from the form.
 
 Locally, the terminal run prints the retrospective and report link. A run at the human gate waits

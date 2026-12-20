@@ -352,6 +352,9 @@ def test_evaluate_workflow_secret_split_and_job_wiring():
     gather_app = next(s for s in gather["steps"] if s.get("id") == "app")["with"]
     assert gather_app["permission-pull-requests"] == "read" and gather_app["permission-issues"] == "read"
     assert all("write" not in str(v) for v in gather_app.values())
+    # No plugin code or run output: review rounds come from the PR's marker or the App's run-end comment.
+    assert "permission-contents" not in gather_app
+    assert not any("download-artifact" in str(s.get("uses", "")) for s in gather["steps"])
 
     # 2. evaluate: AI logins only, NO GitHub token
     assert evaluate["environment"]["name"] == "factory-ai"

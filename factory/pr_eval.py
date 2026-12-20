@@ -20,10 +20,12 @@ import sys
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import get_args
+from urllib.parse import parse_qs
 
 from . import publish, quota, selfeval, transcripts
 from .agents import _prompt
-from .hub import REPO
+from .hub import REPO, REPORT_FORM
 from .repo_ops import run, tail
 
 LABEL = "compat-factory-evaluated"
@@ -61,7 +63,7 @@ class ApiError(EvalError):
 
 
 class PrEvaluation(selfeval.Evaluation):
-    explanation: str  # public, checked by selfeval.Guard like a finding's public_text
+    explanation: str  # public, checked by selfeval.Guard like a finding's public fields
 
 
 def _api(path: str, *, token: str = "GH_TOKEN", method: str = "GET", payload: dict | None = None):
@@ -139,18 +141,36 @@ def compare(factory_head: str, final_head: str, commits: list[dict], complete: b
     return {**result, "status": "changed" if human else "unchanged", "commits": human, "base_merges": len(merges)}
 
 
+def _by_app(item: dict, bot: str) -> bool:
+    user = item.get("user") or {}
+    return bool(bot) and user.get("type") == "Bot" and str(user.get("login") or "").lower() == bot.lower()
+
+
 def _is_evaluation(item: dict, bot: str) -> bool:
     """The factory's own evaluation comment: by its App, with body()'s marker on a line of its own. Another
     bot posting or quoting the marker must not suppress the evaluation."""
-    user = item.get("user") or {}
-    return (bool(bot) and user.get("type") == "Bot" and str(user.get("login") or "").lower() == bot.lower()
-            and MARKER in str(item.get("body") or "").splitlines())
+    return _by_app(item, bot) and MARKER in str(item.get("body") or "").splitlines()
 
 
-def _comments(repo: str, number: int, secrets: list[str], bot: str) -> tuple[list[dict], int, bool]:
+_REPORT_LINK = re.compile(re.escape(REPORT_FORM) + r"&([^\s()<>\[\]]{1,8000})")
+_RUN_OUTCOMES = frozenset(get_args(selfeval.Outcome))
+
+
+def _run_report(body: str) -> dict:
+    """review_rounds and outcome from the report link in the App's run-end comment (hub.notify), each checked;
+    nothing else of the comment."""
+    link = _REPORT_LINK.search(body)
+    query = parse_qs(link[1]) if link else {}
+    rounds, outcome = (query.get(key, [""])[0] for key in ("review_rounds", "outcome"))
+    return ({"review_rounds": int(rounds)} if re.fullmatch(r"[0-9]{1,4}", rounds) else {}) | (
+        {"outcome": outcome} if outcome in _RUN_OUTCOMES else {})
+
+
+def _comments(repo: str, number: int, secrets: list[str], bot: str) -> tuple[list[dict], int, bool, dict]:
     """People's comments, review comments and review bodies, the latest that fit; how many there are in all;
-    and whether the factory's evaluation comment is already there (a run that died before labelling)."""
-    found, commented = [], False
+    whether the factory's evaluation comment is already there (a run that died before labelling); and the
+    latest run-end comment's _run_report."""
+    found, commented, reports = [], False, []
     sources = ((f"repos/{repo}/issues/{number}/comments", "comment"),
                (f"repos/{repo}/pulls/{number}/comments", "review comment"),
                (f"repos/{repo}/pulls/{number}/reviews", "review"))
@@ -158,7 +178,11 @@ def _comments(repo: str, number: int, secrets: list[str], bot: str) -> tuple[lis
         for item in _pages(path, 300):
             body, user = item.get("body") or "", item.get("user") or {}
             if user.get("type") == "Bot":
-                commented |= kind == "comment" and _is_evaluation(item, bot)
+                if kind == "comment" and _by_app(item, bot):
+                    commented |= _is_evaluation(item, bot)
+                    # Kept even without counts: an earlier run's must not stand in for the latest one's.
+                    if selfeval.REPORT_FORM in str(body):
+                        reports.append((str(item.get("created_at") or ""), str(body)))
                 continue
             if not body.strip():
                 continue
@@ -173,7 +197,7 @@ def _comments(repo: str, number: int, secrets: list[str], bot: str) -> tuple[lis
         if total > MAX_HUMAN_TEXT // 2:
             break
         kept.insert(0, comment)
-    return kept, len(found), commented
+    return kept, len(found), commented, _run_report(max(reports, key=lambda r: r[0])[1]) if reports else {}
 
 
 def verify_run(prov: publish.Provenance, repo: str, hub: str, closed_at: str) -> str:
@@ -240,13 +264,15 @@ def _case(repo: str, pr: dict, prov: publish.Provenance, secrets: list[str], bot
             comparison["omitted"] = len(comparison["commits"]) - i
             comparison["commits"] = comparison["commits"][:i]
             break
-    comments, total_comments, commented = _comments(repo, number, secrets, bot)
+    comments, total_comments, commented, report = _comments(repo, number, secrets, bot)
     merged = bool(pr.get("merged_at"))
     # Merged as the factory left it: nothing to explain. Closed unchanged without a word: nothing to read.
     quiet = comparison["status"] == "unchanged" and (merged or not comments)
     return {"number": number, "merged": merged, "closed_at": pr["closed_at"], "base_sha": pr["base"]["sha"],
             "final_head": pr["head"]["sha"], "provenance": asdict(prov), "comparison": comparison,
             "comments": comments, "comments_total": total_comments,
+            # Only for a marker from before it recorded review rounds.
+            "run_report": report if prov.review_rounds is None else {},
             "action": "label" if quiet or commented else "evaluate"}
 
 
@@ -301,8 +327,18 @@ def facts(case: dict) -> list[str]:
     shown, total = len(case["comments"]), case["comments_total"]
     examined = f"; {shown} of {total} were examined" if shown < total else ""
     out.append(f"The pull request has {selfeval._count(total, 'comment')} from people{examined}.")
-    out.append(f"The factory used {selfeval._count(prov['attempts'], 'fix attempt')} on it.")
+    rounds = _review_rounds(case)
+    reviewed = f" and {selfeval._count(rounds, 'review round')}" if rounds is not None else ""
+    out.append(f"The factory used {selfeval._count(prov['attempts'], 'fix attempt')}{reviewed} on it.")
+    if stop := selfeval._STOP_TEXT.get(prov.get("stop") or ""):
+        out.append(f"How its last run ended: {stop[0].lower()}{stop[1:]}")
     return out
+
+
+def _review_rounds(case: dict) -> int | None:
+    """The provenance's, else the run-end comment's (gather checked both); None when neither has it."""
+    rounds = case["provenance"].get("review_rounds")
+    return rounds if rounds is not None else (case.get("run_report") or {}).get("review_rounds")
 
 
 def _outcome(case: dict) -> str:
@@ -317,6 +353,8 @@ def _outcome(case: dict) -> str:
 def _evidence(case: dict) -> dict[str, str]:
     prov = case["provenance"]
     private = [f"Mode: {prov['mode']}. Target build: {prov['target_build']}."]
+    if outcome := (case.get("run_report") or {}).get("outcome"):
+        private.append(f"Outcome of the run that published it last: {outcome}.")
     entries = {"facts:1": "\n".join(facts(case) + private)}
     entries |= {f"commit:{i}": f"{c['sha']}\n{c['message']}" for i, c in enumerate(case["comparison"]["commits"], 1)}
     for i, c in enumerate(case["comments"], 1):
@@ -334,9 +372,11 @@ def _evaluate_case(case: dict, tree: Path, value: str, secrets: list[str]) -> di
         return {"note": "Skipped because the evaluator is near its quota."}
     pointers, rules = selfeval._rules(tree)
     evidence = _evidence(case)
-    prompt = _prompt("pr_evaluator", "rules", "facts", "evidence", "max_findings", "max_text").substitute(
+    prompt = _prompt("pr_evaluator", "rules", "facts", "evidence", "max_findings", "max_text",
+                     "max_field").substitute(
         rules=rules[:24_000], facts=evidence["facts:1"], evidence=json.dumps(evidence, ensure_ascii=False),
-        max_findings=selfeval.MAX_FINDINGS, max_text=selfeval.PUBLIC_TEXT_TARGET)
+        max_findings=selfeval.MAX_FINDINGS, max_text=selfeval.PUBLIC_TEXT_TARGET,
+        max_field=selfeval.PUBLIC_FIELD_TARGET)
     try:
         result = selfeval._evaluate(spec, prompt, selfeval.TIMEOUT, PrEvaluation)
     except selfeval.RetroError as error:
@@ -370,8 +410,10 @@ def _summary(gathered: dict, evaluated: dict) -> str:
         if evaluation := result.get("evaluation"):
             text += [f"<pre>{html.escape(evaluation['explanation'])}</pre>", ""]
             for f in evaluation["findings"]:
+                public = "\n".join(f"{key}: {f[key]}" for key in selfeval.PUBLIC_FIELDS if f.get(key))
                 text += [f"- **{f['stage']} / {f['kind']}** ({f['confidence']}) `{f['rule_pointer']}` · "
-                         f"`{f['evidence_pointer']}`", "", f"<pre>{html.escape(f['counterfactual'])}</pre>", ""]
+                         f"`{f['evidence_pointer']}`", "", f"<pre>{html.escape(f['counterfactual'])}</pre>", "",
+                         *([f"<pre>{html.escape(public)}</pre>", ""] if public else [])]
     return "\n".join(text)
 
 
@@ -452,11 +494,12 @@ def body(case: dict, raw, guard: selfeval.Guard, tree: Path) -> tuple[str | None
     except (TypeError, KeyError, ValueError):
         return None, "no usable evaluation"
     pointers, _ = selfeval._rules(tree)
-    findings = [selfeval.PublicFinding.model_validate(f.model_dump(exclude={"evidence_pointer", "counterfactual"}))
-                for f in result.findings if f.rule_pointer in pointers]
-    reasons = [guard.problem(f.public_text) if f.public_text else "" for f in findings]
-    findings = [f.model_copy(update={"public_text": ""}) if reason else f for f, reason in zip(findings, reasons)]
-    dropped = "".join(f" (finding {i} text left out: {reason})" for i, reason in enumerate(reasons, 1) if reason)
+    checked = [selfeval.check_finding(selfeval.PublicFinding.model_validate(
+        f.model_dump(exclude={"evidence_pointer", "counterfactual"})), guard)
+        for f in result.findings if f.rule_pointer in pointers]
+    findings = [f for f, _ in checked]
+    dropped = "".join(f" (finding {i} {key} left out: {why})"
+                      for i, (_, reasons) in enumerate(checked, 1) for key, why in reasons.items())
     why = guard.problem(result.explanation) if result.explanation else "it is empty"
     explanation = "" if why else result.explanation
     generic = "; the change has too many names to list, so no model text can be posted" if guard.overflow else ""
@@ -465,7 +508,13 @@ def body(case: dict, raw, guard: selfeval.Guard, tree: Path) -> tuple[str | None
     prov = case["provenance"]
     fields = {"factory_sha": prov["factory_sha"], "mode": prov["mode"], "outcome": _outcome(case),
               "attempts": prov["attempts"]}
-    url, _ = selfeval.fit_link(fields, findings, "\n".join(facts(case)), explanation)
+    if (rounds := _review_rounds(case)) is not None:
+        fields["review_rounds"] = rounds
+    if prov.get("target_build"):
+        fields["builds"] = f"target {prov['target_build']}"
+    # The explanation leads the comment; in the report it would repeat Finding 1, so only without finding texts.
+    texts = any(getattr(f, k) for f in findings for k in selfeval.PUBLIC_FIELDS)
+    url, _ = selfeval.fit_link(fields, findings, "\n".join(facts(case)), "" if texts else explanation)
     lead = explanation or (f"The factory's evaluation of how this PR ended found "
                            f"{selfeval._count(len(findings), 'possible factory problem')}.")
     text = [lead, "", f"[Report a factory problem]({url})."]

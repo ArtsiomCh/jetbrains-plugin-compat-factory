@@ -1,5 +1,6 @@
 name: Factory run report
 description: Report a problem with how the compatibility factory handled a run.
+title: "[run report] "
 labels: [run-report]
 body:
   - type: markdown
@@ -25,16 +26,31 @@ body:
     id: review_rounds
     attributes:
       label: Review rounds
+  - type: input
+    id: builds
+    attributes:
+      label: IDE builds
+      description: Optional, e.g. "target 263.8311.190". Delete it if you'd rather not share it.
   - type: textarea
     id: findings
     attributes:
       label: Findings
-      description: Each row contains a stage, kind, factory rule pointer and confidence.
+      description: Each row contains a stage, kind, factory rule pointer and confidence. Finding N below is row N.
   - type: textarea
-    id: details
+    id: observed
     attributes:
-      label: What happened?
-      description: May be prefilled with the run's timeline and an AI-written explanation of each finding. Check both, then add the factory behaviour you expected and what happened instead.
+      label: Observed
+      description: May be prefilled with the run's facts and timeline, written by code, and what an AI evaluator observed for each finding. Check it, then add what you expected the factory to do.
+  - type: textarea
+    id: cause
+    attributes:
+      label: Suspected factory gap
+      description: The factory rule, prompt, check or routing choice that may have allowed it, per finding.
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: A concrete change to the factory and how to tell it worked, per finding.
   - type: checkboxes
     id: privacy
     attributes:

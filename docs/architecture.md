@@ -109,16 +109,18 @@ draft the factory can't continue goes to `hand_over`.
 **Run retrospective.** After the graph stops, `run.py retro` reads the thread's SQLite checkpoint
 and available transcripts. The compute job publishes the private Markdown to its job summary and
 keeps it with the transcripts. Its publish artifact can also carry a small stats file: the run's facts,
-the findings and their public explanations. The notify step validates that file against the factory tree,
-and checks the explanations against the names in the commits it pushed, before constructing the public
-issue-form link.
-The publisher renders the PR's provenance from the prepared base, pushed commit and run id.
+the findings and their public fields (observed, cause, proposal). The notify step validates that file
+against the factory tree, and checks each field against the names in the commits it pushed
+(`selfeval.check_finding`), before constructing the public issue-form link and its title (`fit_link`).
+The publisher renders the PR's provenance from the prepared base, pushed commit and run id, plus the
+review rounds and stop reason it reads, checked, from the stats file beside the intent (`publish.load`).
 
 **Closed PR evaluation.** After `run`, `compat-factory.yml` calls `compat-evaluate.yml` for each plugin
 ([pr_eval.py](../factory/pr_eval.py)): `gather` (read-only App token + hub `actions: read`) finds up to 3
 unlabelled factory PRs closed in the last 14 days, verifies each provenance marker against the hub's runs,
 compares the recorded factory head against the PR's final head (excluding base-only merges), and collects
-bounded human commit messages and PR comments; `evaluate` (AI logins, no GitHub token) explains non-trivial
+bounded human commit messages and PR comments (and, for an older marker, the review rounds from the App's
+run-end comment link); `evaluate` (AI logins, no GitHub token) explains non-trivial
 cases, with Claude instead of Codex while the Codex login is due for a refresh; `comment` (`issues: write`,
 `pull-requests: write`, `contents: read`, no AI login) re-checks public text with `selfeval.Guard` against the
 PR's commits and the private hub's name, skips a comment its App already marked, rechecks the PR right before
@@ -185,8 +187,8 @@ faked.
 | test_budget.py, test_quota.py | job time guard, quota readings and fallback |
 | test_platform_sources.py | source roles, download, cache |
 | test_transcripts.py | transcript copy and redaction |
-| test_selfeval.py | retrospective gate, evaluator command and failure handling, timeline, the check on public texts, report schema and URL, provenance |
-| test_pr_eval.py | closed PR evaluation: provenance verification, window and cap, head comparison, human commits and comments, guard re-check, labelling |
+| test_selfeval.py | retrospective gate, evaluator command and failure handling, timeline, the check on public texts and fields, report schema, title and URL, provenance |
+| test_pr_eval.py | closed PR evaluation: provenance verification, run-end comment fallback, window and cap, head comparison, human commits and comments, guard re-check, report link, labelling |
 | test_codex_login.py | CI login restore, refresh, save, copies |
 | test_hub.py, test_hub_workflow.py | `plugins.yml` parsing, notify; the hub workflows' trust rules, read from the YAML |
 | test_infra.py | detect, worktree, verify setup errors, coder runs and wrap-up, guards, process/git/gh plumbing |

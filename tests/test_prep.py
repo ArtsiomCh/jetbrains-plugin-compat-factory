@@ -323,6 +323,26 @@ def test_a_checked_pr_pushes_the_bundled_commit_with_its_own_text(plugin, monkey
     assert "::error::injected" not in printed and "[publish] pr_opened: https://github.com/o/r/pull/3" in printed
 
 
+@pytest.mark.parametrize("stats, rounds, stop", [
+    ({"review_rounds": 2, "stop": "held_concerns", "outcome": "held_as_draft"}, 2, "held_concerns"),
+    ({"review_rounds": -1, "stop": "Not a stop"}, None, ""),
+    ({"review_rounds": True, "stop": "x" * 40}, None, ""),
+    ({"review_rounds": 1, "stop": "because"}, 1, ""),
+    ({"review_rounds": 1, "stop": "finished", "pad": "x" * publish.MAX_STATS_BYTES}, None, ""),
+    ([1], None, ""), ("not json", None, ""), (None, None, ""),
+])
+def test_a_checked_pr_records_review_rounds_and_stop_from_the_stats_beside_it(plugin, monkeypatch, tmp_path, gh,
+                                                                             stats, rounds, stop):
+    record, out = prepared(plugin, monkeypatch, tmp_path)
+    # The intent's own values are never used: only the stats file's, checked.
+    intent, bundle, sha = forge(tmp_path, out, record, review_rounds=7, stop="finished")
+    if stats is not None:
+        intent.with_name(publish.STATS_FILE).write_text(stats if isinstance(stats, str) else json.dumps(stats))
+    assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
+    marker = publish.parse_provenance(gh[0][-1])
+    assert (marker.review_rounds, marker.stop, marker.head_sha) == (rounds, stop, sha)
+
+
 @pytest.mark.parametrize("case, why", [
     ("sha", "not the recorded"), ("orphan", "doesn't build on"), ("tag", "only on the prepared base"),
     ("kind", "doesn't fit a new run"), ("guards", "since-build changed"), ("ci", "CI config touched"),

@@ -8,9 +8,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import uuid
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
+from typing import Literal, get_args
 
 from . import pause as pause_mod
 from .repo_ops import (add_label, added_paths, comment_pr, comments_text, gh_env, guard_checks, has_label, head_prs,
@@ -21,6 +23,14 @@ PENDING = "publish_pending"
 REFUSED = "publish_refused"
 KINDS = ("pr", "resumed", "hand_over", "tag")
 LABEL_TEXT = "The factory continues this PR on a nightly run"
+# selfeval's public run stats, written next to the recorded intent.
+STATS_FILE = "retro-stats.json"
+MAX_STATS_BYTES = 16_384
+# Why a run ended (selfeval._stop). Here because selfeval imports this module.
+Stop = Literal["finished", "held_concerns", "nothing_to_change", "coder_limit", "reviewer_limit",
+               "reviewer_failed", "job_time", "attempts_used", "target_not_verified", "no_progress", "maintainer",
+               "handed_over", "error", "interrupted", "unknown"]
+_STOPS = frozenset({"", *get_args(Stop)})  # "": not recorded
 
 
 def checked_tag(build: str) -> str:
@@ -55,6 +65,9 @@ class Intent:
     comment: str = ""       # hand_over
     tag: str = ""
     attempts: int = 0
+    # For the provenance marker only; load() takes them from STATS_FILE, never from the intent itself.
+    review_rounds: int | None = None
+    stop: str = ""
 
 
 # Paused fields that come from the PR's own block at publish time, not from the run.
@@ -85,7 +98,28 @@ def load(path: str | Path) -> Intent:
     intent = Intent(**data)
     if problem := _invalid(intent):
         raise ValueError(f"{path}: {problem}")
-    return intent
+    return replace(intent, **_run_stats(Path(path)))
+
+
+def _run_stats(intent: Path) -> dict:
+    """review_rounds and stop from the run's stats beside the intent, checked; nothing else of that untrusted
+    file. A missing or unusable file leaves them unknown: it must never cost the write."""
+    unknown = {"review_rounds": None, "stop": ""}
+    path = intent.with_name(STATS_FILE)
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_STATS_BYTES or info.st_nlink != 1:
+            return unknown
+        with path.open("rb") as file:
+            raw = file.read(MAX_STATS_BYTES + 1)
+        if len(raw) > MAX_STATS_BYTES:
+            return unknown
+        data = json.loads(raw)
+        rounds, stop = data["review_rounds"], data.get("stop", "")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return unknown
+    return {"review_rounds": rounds if type(rounds) is int and 0 <= rounds <= 9999 else None,
+            "stop": stop if isinstance(stop, str) and stop in _STOPS else ""}
 
 
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -93,14 +127,14 @@ _BRANCH = re.compile(r"compat(-cleanup)?/[0-9]+(\.[0-9]+)+")
 
 
 _TYPES = {"draft": bool, "cleanup": bool, "ready": bool, "held": bool, "number": int, "progress": dict,
-          "attempts": int}
+          "attempts": int, "review_rounds": int}
 
 
 def _invalid(i: Intent) -> str:
     """What a node never records: an empty sha would make a push refspec delete the ref."""
     for f in fields(Intent):
         value, wanted = getattr(i, f.name), _TYPES.get(f.name, str)
-        if not (type(value) is wanted or (f.name == "block" and value is None)):
+        if not (type(value) is wanted or (f.name in ("block", "review_rounds") and value is None)):
             return f"{f.name} isn't a {wanted.__name__}"
     if i.kind not in KINDS:
         return f"unknown kind {i.kind!r}"
@@ -161,6 +195,9 @@ class Provenance:
     target_build: str
     github_run_id: str = ""  # the publishing workflow run's; "" outside Actions
     github_run_attempt: str = ""
+    # Absent from markers written before 2026-12-20; pr_eval then reads the run-end comment's report link.
+    review_rounds: int | None = None
+    stop: str = ""  # a Stop, or "" when unknown
 
     def __post_init__(self):
         def text(pattern: str):
@@ -169,12 +206,14 @@ class Provenance:
         checks = {"base_sha": text(_SHA.pattern), "head_sha": text(_SHA.pattern), "factory_sha": text(_SHA.pattern),
                   "run_id": text(r"[0-9a-f]{32}"), "attempts": lambda v: type(v) is int and v >= 0,
                   "mode": lambda v: v in ("compat", "cleanup"), "target_build": text(_BUILD.pattern),
-                  "github_run_id": text(r"(?:[0-9]{1,20})?"), "github_run_attempt": text(r"(?:[0-9]{1,20})?")}
+                  "github_run_id": text(r"(?:[0-9]{1,20})?"), "github_run_attempt": text(r"(?:[0-9]{1,20})?"),
+                  "review_rounds": lambda v: v is None or (type(v) is int and 0 <= v <= 9999),
+                  "stop": lambda v: isinstance(v, str) and v in _STOPS}
         if bad := [name for name, ok in checks.items() if not ok(getattr(self, name))]:
             raise ValueError(f"invalid factory provenance: {', '.join(bad)}")
 
     def render(self) -> str:
-        data = {key: value for key, value in asdict(self).items() if value != ""}
+        data = {key: value for key, value in asdict(self).items() if value not in ("", None)}
         return f"<!-- {PROVENANCE} {json.dumps(data, separators=(',', ':'))} -->"
 
 
@@ -200,7 +239,8 @@ def _pr_body(i: Intent, block: str | None) -> str:
         if i.op:
             base = rev(i.worktree, f"refs/remotes/origin/{i.base}")
             marker = Provenance(base, i.sha, factory_sha(), i.op, i.attempts, mode, i.branch.split("/", 1)[1],
-                                _run_number("GITHUB_RUN_ID"), _run_number("GITHUB_RUN_ATTEMPT")).render()
+                                _run_number("GITHUB_RUN_ID"), _run_number("GITHUB_RUN_ATTEMPT"), i.review_rounds,
+                                i.stop).render()
     except ValueError as error:
         print(f"Provenance marker omitted: {error}")
     suffix = "\n\n".join(part for part in (marker, block) if part)
@@ -433,7 +473,8 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
         issues += ready_issues(repo, base_sha, sha)  # the prepared base is the merge base
     if issues:
         raise Refused("the commits break the guards: " + "; ".join(sorted(set(issues))))
-    common = dict(worktree=str(repo), sha=sha, branch=branch, base=record["base"], title=i.title)
+    common = dict(worktree=str(repo), sha=sha, branch=branch, base=record["base"], title=i.title,
+                  review_rounds=i.review_rounds, stop=i.stop)
     if i.kind == "pr":
         if i.label and (i.label != pause_mod.LABEL or not i.draft):
             raise Refused(f"label {i.label!r} on a {'draft' if i.draft else 'ready'} PR")

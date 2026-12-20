@@ -607,23 +607,40 @@ job starts only after it. Publish is never blocked or failed by it: the step con
 falls back to the blank form.
 
 The private retrospective can cite run evidence and suggest changes. The public report link prefills an
-issue form with the factory commit, run mode and outcome, counts, finding classifications with pointers to
-factory rules, and in "What happened?" the timeline as sentences written by code, without the concerns'
-texts, and the evaluator's public explanation of each finding. Compute and publish show model specs only
-for recognised Claude and Codex model families with a valid effort. Other settings show the CLI name
-or `custom`. If a finding cites an unknown rule or evidence pointer, the evaluator drops that finding.
-If it drops every finding, the private retrospective reports that the evaluation was skipped.
+issue form with a title, the factory commit, run mode and outcome, counts, the target IDE build, finding
+classifications with pointers to factory rules, and three boxes: "Observed", "Suspected factory gap" and
+"Proposed change". Observed starts with the timeline as sentences written by code, without the concerns'
+texts. The evaluator writes three public fields per finding, one for each box: what happened (`observed`),
+the factory rule, prompt, check or routing choice that allowed it (`cause`), and a concrete change with a
+way to tell it worked (`proposal`). It orders findings by how actionable they are. Each box numbers its
+entries `Finding N (stage, kind, rule)`, so row N of the findings matches entry N in every box. Compute and
+publish show model specs only for recognised Claude and Codex model families with a valid effort. Other
+settings show the CLI name or `custom`. If a finding cites an unknown rule or evidence pointer, the
+evaluator drops that finding. If it drops every finding, the private retrospective reports that the
+evaluation was skipped.
 
-A public explanation is dropped, never edited, unless it passes one check (`selfeval.Guard`): plain
-printable text of at most 800 characters (the prompts ask for about 450, so that an overshoot still posts); no secret, link, email, mention, path, file name, code or markup,
-nor backticked text outside this document's exact terms. The check rejects the plugin's owner and repository
+The title is `[run report] ` followed by the mode, a middle dot and a summary, at most 100 characters, built
+by code from checked values only, never from model text: titles show in issue lists and searches. With
+findings, the summary names the first
+finding's kind and stage in fixed words and its rule's short name (`#<design.md heading slug>` or the
+prompt's file name), such as `Unclear rule in review (#review)`. Without findings it is a fixed phrase for
+the outcome, such as `PR merged with maintainer changes`. The form's own default title is `[run report] `.
+
+A public text is dropped, never edited, unless it passes one check (`selfeval.Guard`): plain printable
+text of at most 500 characters for each finding field (the prompts ask for about 300) and 800 for
+`pr_eval`'s explanation (the prompt asks for about 450), so that an overshoot still posts; no secret, link,
+email, mention, path, file name, code or markup, nor backticked text outside this document's exact terms.
+Each field of a finding is checked on its own, so one rejected field costs only itself. The fields that
+pass are then checked together without the length limit, because a name or secret split across two fields
+passes each check alone; if that fails, all of the finding's fields are dropped. The check rejects the
+plugin's owner and repository
 names, as well as file, directory, package and type names from both committed versions of each changed path.
 It treats case, CamelCase boundaries, spaces, hyphens, en and em dashes, underscores and dots as spelling
 variants and recognises plural endings. An unusual part of a name also matches on its own. Ordinary words
 come from the factory's docs, prompts and a list in code. A name made of ordinary words matches only in its
 exact CamelCase spelling, including its plural. If Git's output or the name list exceeds its cap, or the
-names can't be read, no explanation passes. A dropped explanation leaves its finding in place, and the
-private summary gives the reason.
+names can't be read, no text passes. A dropped text leaves its finding in place, and the private summary
+gives the reason for each field.
 
 The text check allows exact backticked terms from this document and common prose such as CI/CD, 5h/7d,
 numeric diffs, IDE versions and abbreviations such as e.g. It rejects ambiguous slash or dotted tokens
@@ -634,20 +651,26 @@ forbids them, and the maintainer reads the text before submitting.
 Compute's result is untrusted, so the publisher validates the fields against its own factory checkout and runs
 the same check again, with the plugin repository from the workflow's input and the names from the commits
 it pushed (`refs/factory/base` and `refs/factory/result` in the repository `publish.checked` rebuilt). A
-hand-over pushes no commit, so its link carries no explanations.
+hand-over pushes no commit, so its link carries no model text.
 
-Compute blanks finding explanations from the last until `retro-stats.json` fits the 16 KiB the publisher
-reads. A link is at most 6000 characters. Over that it drops explanations from the last finding first, then the
-timeline, then findings, and at last opens the blank form. The private summary shows the text its link
-carries. The PR comment says that opening the link sends that text to GitHub and that nothing is published
+A finding's three fields are one unit: they are kept or cut together, so a proposal is never shown without
+what it answers. Compute blanks whole findings' fields from the last until `retro-stats.json` fits the
+16 KiB the publisher reads. A link is at most 6000 characters, URL-encoded. Over that it drops findings'
+fields from the last down to the first finding's, then the timeline, then the first finding's fields, then
+finding rows from the last, then everything but the title, and at last opens the blank form. The private
+summary shows the text its link carries. The PR comment says that opening the link sends that text to GitHub and that nothing is published
 until the form is submitted. The form asks the reporter to confirm that the submission contains no private
 details.
 
 The publisher writes a hidden provenance marker into every PR body it creates or updates after a
 push. The marker records the base, pushed head, factory commit, run id, cumulative attempt count,
-mode and target build, plus the publishing workflow run's id and attempt on GitHub Actions. Resuming
-the PR replaces the marker when it updates the body for the push. A marker that can't be built is
-left out, and the publish log says why.
+mode and target build, plus the publishing workflow run's id and attempt on GitHub Actions, and the run's
+review rounds and stop reason. Those two come from `retro-stats.json` next to the recorded intent, checked
+(a count and a lowercase word); the intent's own values are ignored, and a missing or unusable file leaves
+them out rather than costing the write. A run that publishes itself (a local run) has no stats yet, so its
+marker has neither. Resuming the PR replaces the marker when it updates the body for the push. A marker
+that can't be built is left out, and the publish log says why. Markers written before these fields existed
+still parse.
 
 ## Evaluating closed PRs
 
@@ -676,7 +699,7 @@ after the `run` job so the two never share the Codex login or quota at once. Set
   - `comment` (`factory-github`): holds a write App token (`issues: write`, `pull-requests: write`,
     `contents: read`), with no AI login and no plugin code execution. Which PRs and repository to touch comes
     strictly from `gather`'s hash-checked record, never from AI output. It fetches the PR's commits into its
-    own checkout and re-checks the explanation and each finding's `public_text` with `selfeval.Guard`, which
+    own checkout and re-checks the explanation and each finding's public fields with `selfeval.Guard`, which
     also holds the private hub's owner and repository names, before posting. It posts one comment with the
     explanation, prefilled report link, privacy notice and hidden `<!-- compat-factory-evaluated -->` marker,
     then adds `compat-factory-evaluated` (also when merged unchanged or when nothing is posted). A comment
@@ -694,9 +717,18 @@ after the `run` job so the two never share the Codex login or quota at once. Set
   head), a missing final head, or a PR with more commits than GitHub lists (250) is reported as `unknown`.
   A base merge is recognised by its parents alone (one in the PR, the rest outside it). Known limit: edits
   made inside a conflicted merge, with no later commit or comment, are taken for a plain base merge.
+- **Report link:** the comment leads with the explanation, for the maintainer. The report carries the
+  explanation in Observed only when no finding has a public text (none found, or Guard dropped them all);
+  otherwise it would repeat Finding 1. The
+  report's facts and fields carry the review rounds and stop reason from the provenance marker. For a marker
+  written before it recorded them, `gather` takes the review rounds (and, for the evaluator only, the run
+  outcome) from the report link in the run-end comment the factory's App posted, each checked against its
+  type; nothing else of that comment is read. `gather` doesn't download the runs' `out-*` artifacts and has
+  no `contents` permission, so it never sees the maintainer's diff.
 
-History: [closed PR evaluation][h-1217-pr-eval].
+History: [closed PR evaluation][h-1217-pr-eval], [structured run reports][h-1220-report].
 
+[h-1220-report]: history.md#2026-12-20-run-reports-get-a-title-and-separate-observed-cause-and-proposal-boxes
 [h-1217-pr-eval]: history.md#2026-12-17-closed-factory-prs-are-evaluated-after-merge-or-close
 [h-1217-round]: history.md#2026-12-17-one-review-round-with-two-reviewers-replaces-the-review-loop
 [h-1216-effort]: history.md#2026-12-16-the-coder-starts-at-medium-effort-and-retries-higher-the-main-codex-reviewer-is-medium

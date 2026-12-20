@@ -29,13 +29,16 @@ from .hub import REPORT_FORM
 from .repo_ops import LAUNCH_FAILED_RC, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError, run, untrusted_env
 
 SETTING = "FACTORY_SELF_EVAL"
-STATS_FILE = "retro-stats.json"
+STATS_FILE, MAX_STATS_BYTES = publish.STATS_FILE, publish.MAX_STATS_BYTES
 MAX_URL = 6000
 MAX_FINDINGS = 5
-MAX_STATS_BYTES = 16_384
-PUBLIC_TEXT_TARGET = 450  # what the prompts ask for
+MAX_TITLE = 100
+PUBLIC_TEXT_TARGET = 450  # what the prompts ask for in pr_eval's explanation
 # Guard's ceiling, well above the target: models overshoot, and a rejected text is lost whole (run 50491003360).
 MAX_PUBLIC_TEXT = 800
+# A finding's public fields, each checked and dropped on its own: the same headroom for each.
+PUBLIC_FIELDS = ("observed", "cause", "proposal")
+PUBLIC_FIELD_TARGET, MAX_PUBLIC_FIELD = 300, 500
 MAX_EVENTS = 40
 # The concerns given to the evaluator: each one, and all together.
 MAX_CONCERN, MAX_CONCERNS = 1000, 24_000
@@ -91,11 +94,16 @@ class PublicFinding(_Model):
     kind: Literal["missing_context", "unclear_rule", "wrong_instruction", "routing", "budget", "tooling"]
     rule_pointer: str
     confidence: Literal["low", "medium", "high"]
-    # Checked by Guard, not here: a bad text must cost only itself, not the finding.
-    public_text: str = ""
+    # Checked by Guard (check_finding), not here: a bad text must cost only itself, not the finding.
+    observed: str = ""
+    cause: str = ""
+    proposal: str = ""
+
 
 class Finding(PublicFinding):
-    public_text: str  # required in the output schema
+    observed: str  # required in the output schema
+    cause: str
+    proposal: str
     evidence_pointer: str
     counterfactual: str
 
@@ -195,9 +203,8 @@ class AnswerEvent(_Model):
 
 
 Event = Annotated[AttemptEvent | VerifyEvent | ReviewEvent | AnswerEvent, Field(discriminator="event")]
-Stop = Literal["finished", "held_concerns", "nothing_to_change", "coder_limit", "reviewer_limit",
-               "reviewer_failed", "job_time", "attempts_used", "target_not_verified", "no_progress", "maintainer",
-               "handed_over", "error", "interrupted", "unknown"]
+Stop = publish.Stop
+_BUILD = r"[0-9]{1,9}(?:\.[0-9]{1,9}){1,4}"
 
 
 class ReportStats(_Model):
@@ -207,6 +214,7 @@ class ReportStats(_Model):
     attempts: Count
     review_rounds: Count
     stop: Stop = "unknown"
+    target_build: Annotated[str, Field(pattern=rf"^(?:{_BUILD})?$")] = ""
     timeline: Annotated[list[Event], Field(max_length=MAX_EVENTS)] = []
     findings: Annotated[list[PublicFinding], Field(max_length=MAX_FINDINGS)]
 
@@ -368,13 +376,13 @@ class Guard:
     # names is None because the change has too many: unlike a git failure, a retry can't help (pr_eval).
     overflow: bool = False
 
-    def problem(self, text: str) -> str:
+    def problem(self, text: str, limit: int | None = MAX_PUBLIC_TEXT) -> str:
         """Why the text can't be public, "" when it can. The caller drops it: an edited text could still
-        tell what was cut."""
+        tell what was cut. limit None: texts already checked one by one, now together."""
         if self.names is None:
             return "the plugin's names couldn't be listed"
-        if len(text) > MAX_PUBLIC_TEXT:
-            return f"it is over {MAX_PUBLIC_TEXT} characters"
+        if limit is not None and len(text) > limit:
+            return f"it is over {limit} characters"
         # ASCII and typographic punctuation: a look-alike letter or an invisible character would hide a name.
         if not re.fullmatch(r"[ -~\u2013\u2014\u2018\u2019\u201c\u201d\u2026]+", text) or not text.strip():
             return "it isn't plain text"
@@ -549,12 +557,28 @@ def _run_guard(state: dict, tree: Path, secrets: list[str]) -> Guard:
     return _guard(tree, repo, wt, f"origin/{state.get('base_branch', 'main')}", "HEAD", secrets)
 
 
-def _checked(stats: ReportStats, guard: Guard) -> tuple[ReportStats, list[str]]:
-    """Without the texts the guard rejects, and why for each finding ("": kept, or it had none)."""
-    reasons = [guard.problem(f.public_text) if f.public_text else "" for f in stats.findings]
-    findings = [f.model_copy(update={"public_text": "" if why else f.public_text})
-                for f, why in zip(stats.findings, reasons)]
-    return stats.model_copy(update={"findings": findings}), reasons
+def check_finding(finding: PublicFinding, guard: Guard) -> tuple[PublicFinding, dict[str, str]]:
+    """The finding without the public fields the guard rejects, and why, by field. Each field costs only
+    itself; those that pass are then checked together, since a name or secret split across fields passes
+    each alone, and all of them go when that fails."""
+    reasons = {key: guard.problem(text, MAX_PUBLIC_FIELD) for key in PUBLIC_FIELDS if (text := getattr(finding, key))}
+    kept = [key for key, why in reasons.items() if not why]
+    if len(kept) > 1:
+        texts = [getattr(finding, key) for key in kept]
+        why, glued = guard.problem(" ".join(texts), None), "".join(texts)
+        # A secret split inside a word. Secrets only: glued sentences ("done.Next") read as domains to Guard.
+        if not why and (transcripts.redact(glued, guard.secrets) != glued or _SECRET.search(glued)):
+            why = "it may hold a secret"
+        if why:
+            reasons |= {key: f"together with the other fields, {why}" for key in kept}
+    reasons = {key: why for key, why in reasons.items() if why}
+    return finding.model_copy(update=dict.fromkeys(reasons, "")), reasons
+
+
+def _checked(stats: ReportStats, guard: Guard) -> tuple[ReportStats, list[dict[str, str]]]:
+    """Without the texts the guard rejects, and why, by finding and field."""
+    checked = [check_finding(f, guard) for f in stats.findings]
+    return stats.model_copy(update={"findings": [f for f, _ in checked]}), [why for _, why in checked]
 
 
 def report_link(data: dict, tree: Path, expected_sha: str, guard: Guard) -> tuple[str, dict]:
@@ -568,27 +592,84 @@ def report_link(data: dict, tree: Path, expected_sha: str, guard: Guard) -> tupl
         return REPORT_FORM, {}
     stats, _ = _checked(stats, guard)
     fields = stats.model_dump(include={"factory_sha", "mode", "outcome", "attempts", "review_rounds"})
+    if stats.target_build:
+        fields["builds"] = f"target {stats.target_build}"
     return fit_link(fields, stats.findings, "\n".join(_sentences(stats.timeline, stats.stop)))
 
 
+_STAGE_TEXT = {"detect": "target detection", "prepare": "preparation", "bump": "the version bump",
+               "verify": "verification", "fix": "fix attempts", "review": "review", "gate": "the gate",
+               "publish": "publishing", "run": "the run"}
+_KIND_TEXT = {"missing_context": "Missing context", "unclear_rule": "Unclear rule",
+              "wrong_instruction": "Wrong instruction", "routing": "Routing problem", "budget": "Budget problem",
+              "tooling": "Tooling problem"}
+_OUTCOME_TEXT = {
+    "already_handled": "Target already handled", "already_compatible": "Already compatible",
+    "pr_opened": "PR opened", "held_as_draft": "PR held as a draft", "escalated": "Escalated to the maintainer",
+    "rejected": "Stopped by the maintainer", "nothing_to_fix": "Nothing to fix", "goal_not_met": "Cleanup goal not met",
+    "agent_unavailable": "Coder unavailable", "out_of_time": "Out of job time", "paused": "Paused",
+    "still_paused": "Still paused", "handed_over": "Handed over to the maintainer",
+    "publish_refused": "Publishing refused", "setup_error": "Setup error", "failed": "Run failed",
+    "aborted": "Run aborted", "in_progress": "Run interrupted",
+    # pr_eval's outcomes
+    "pr_merged_unchanged": "PR merged unchanged", "pr_merged_with_changes": "PR merged with maintainer changes",
+    "pr_merged_unknown": "PR merged, later changes unknown", "pr_closed_unmerged": "PR closed without merging",
+}
+
+
+def _rule(pointer: str) -> str:
+    """A rule pointer's short name: design.md's heading slug or the prompt's file name."""
+    if m := re.fullmatch(r"docs/design\.md#([a-z0-9_-]+)", pointer):
+        return f"#{m[1][:40]}"
+    if m := re.fullmatch(r"factory/prompts/([a-z0-9_-]+\.md)", pointer):
+        return m[1]
+    return "rule"
+
+
+def _title(fields: dict, findings: list[PublicFinding]) -> str:
+    """From fixed words and checked enums only, never model text: titles show in issue lists and searches."""
+    mode = fields.get("mode") if fields.get("mode") in ("compat", "cleanup") else "run"
+    prefix = f"[run report] {mode} · "
+    if findings:
+        f = findings[0]
+        prefix += f"{_KIND_TEXT[f.kind]} in {_STAGE_TEXT[f.stage]} "
+        rule, room = _rule(f.rule_pointer), MAX_TITLE - len(prefix) - 2
+        # Cut the name, never the closing ")".
+        if len(rule) > room:
+            rule = rule[:room].rstrip("-")
+        what = f"({rule})"
+    else:
+        what = _OUTCOME_TEXT.get(fields.get("outcome"), "Factory run")
+    return f"{prefix}{what}"[:MAX_TITLE]
+
+
 def fit_link(fields: dict, findings: list[PublicFinding], facts: str, lead: str = "") -> tuple[str, dict]:
-    """The form's URL for checked findings and code-written facts; lead: a checked text before the findings'."""
+    """The form's URL for checked findings and code-written facts. lead: a checked text for Observed, for
+    when there are no findings. Finding N is one unit across the three boxes and is cut whole."""
+    query = {"title": _title(fields, findings), **fields}
     rows = [" | ".join((f.stage, f.kind, f.rule_pointer, f.confidence)) for f in findings]
-    texts = [lead] + [f"Finding {i} ({f.stage}, {f.kind.replace('_', ' ')}): {f.public_text}" if f.public_text
-                      else "" for i, f in enumerate(findings, 1)]
-    # What to leave out until it fits: texts from the last finding, then the facts, then findings.
-    counts = range(len(texts), -1, -1)
-    for n_rows, n_texts, shown in [*((len(rows), n, facts) for n in counts),
-                                   *((n, 0, "") for n in range(len(rows), -1, -1))]:
-        query = dict(fields)
+    units = [{key: f"Finding {i} ({f.stage}, {f.kind.replace('_', ' ')}, {_rule(f.rule_pointer)}): {text}"
+              for key in PUBLIC_FIELDS if (text := getattr(f, key))} for i, f in enumerate(findings, 1)]
+    n = len(findings)
+    # What to leave out until it fits: findings' texts from the last down to the first's, then the facts,
+    # then the first finding's texts (and lead), then rows from the last.
+    plans = ([(n, k, True) for k in range(max(n, 1), 0, -1)] + [(n, 1, False), (n, 0, False)]
+             + [(r, 0, False) for r in range(n - 1, -1, -1)])
+    for n_rows, n_units, with_facts in plans:
+        boxes = {"observed": [facts if with_facts else "", lead if n_units else ""], "cause": [], "proposal": []}
+        for unit in units[:n_units]:
+            for key, text in unit.items():
+                boxes[key].append(text)
+        attempt = dict(query)
         if n_rows:
-            query["findings"] = "\n".join(rows[:n_rows])
-        if details := "\n\n".join(filter(None, [shown, *texts[:n_texts]])):
-            query["details"] = details
-        url = f"{REPORT_FORM}&{urlencode(query)}"
+            attempt["findings"] = "\n".join(rows[:n_rows])
+        attempt |= {key: text for key, texts in boxes.items() if (text := "\n\n".join(filter(None, texts)))}
+        url = f"{REPORT_FORM}&{urlencode(attempt)}"
         if len(url) <= MAX_URL:
-            return url, query
-    return REPORT_FORM, {}
+            return url, attempt
+    query = {"title": query["title"]}
+    url = f"{REPORT_FORM}&{urlencode(query)}"
+    return (url, query) if len(url) <= MAX_URL else (REPORT_FORM, {})
 
 
 def comment_url(root: Path, tree: Path, repo: str, checkout: Path | None) -> str:
@@ -767,8 +848,8 @@ class RetroError(Exception):
     pass
 
 
-def _markdown(note: str, outcome: str, result: Evaluation | None, reasons: list[str], url: str, fields: dict,
-              secrets: list[str]) -> str:
+def _markdown(note: str, outcome: str, result: Evaluation | None, reasons: list[dict[str, str]], url: str,
+              fields: dict, secrets: list[str]) -> str:
     text = ["## Factory retrospective", "", note, ""]
     if outcome in ("paused", "still_paused", "in_progress", "aborted"):
         text += ["Partial run.", ""]
@@ -776,8 +857,8 @@ def _markdown(note: str, outcome: str, result: Evaluation | None, reasons: list[
         text += [f"- **{finding.stage} / {finding.kind}** ({finding.confidence})",
                  f"  `{finding.rule_pointer}` · `{finding.evidence_pointer}`", "",
                  f"<pre>{html.escape(transcripts.redact(finding.counterfactual, secrets))}</pre>", ""]
-        if reasons[i:] and reasons[i]:
-            text += [f"Its public explanation was left out: {reasons[i]}.", ""]
+        for key, why in (reasons[i] if reasons[i:] else {}).items():
+            text += [f"Its public {key} text was left out: {why}.", ""]
     if fields:
         # <pre> with < and & escaped: GitHub renders neither markdown nor mentions inside.
         carried = "\n".join(f"{key}:{chr(10) if chr(10) in str(value) else ' '}{value}" for key, value in fields.items())
@@ -826,9 +907,9 @@ def _assess(state: dict, outcome: str, attempts: int, timeline: list[str], value
                 for i, line in enumerate(history, 1) if i <= 5 or i > len(history) - 40]
     entries += [(f"transcript:{i}", snippet) for i, snippet in enumerate(_excerpts(evidence, secrets), 1)]
     prompt = _prompt("evaluator", "rules", "outcome", "attempts", "evidence", "max_findings",
-                     "max_text").substitute(
+                     "max_field").substitute(
         rules=rules[:24_000], outcome=outcome, attempts=attempts, evidence=json.dumps(dict(entries), ensure_ascii=False),
-        max_findings=MAX_FINDINGS, max_text=PUBLIC_TEXT_TARGET,
+        max_findings=MAX_FINDINGS, max_field=PUBLIC_FIELD_TARGET,
     )
     try:
         result = _evaluate(spec, prompt, timeout)
@@ -881,10 +962,13 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
                 elif outcome == "running":
                     outcome = "in_progress"
             attempts = max(0, state.get("attempts", 0) - state.get("initial_attempts", 0))
+            build = state.get("target_build")
             stats = ReportStats(factory_sha=publish.factory_sha(tree),
                                 mode="cleanup" if state.get("also_fix") else "compat", outcome=outcome,
                                 attempts=attempts, review_rounds=_review_rounds(state.get("history", [])),
-                                stop=_stop(state, outcome), timeline=_timeline(state), findings=[])
+                                stop=_stop(state, outcome),
+                                target_build=build if isinstance(build, str) and re.fullmatch(_BUILD, build) else "",
+                                timeline=_timeline(state), findings=[])
         if state:
             value = setting(setting_override if setting_override is not None else
                             state.get("self_eval", os.environ.get(SETTING) or "auto"))
@@ -907,7 +991,7 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
     evaluation = result.model_dump() if result else None
     if evaluation:
         for finding in evaluation["findings"]:
-            for key in ("counterfactual", "public_text"):
+            for key in ("counterfactual", *PUBLIC_FIELDS):
                 finding[key] = transcripts.redact(finding[key], secrets)
     data = {"outcome": stats.outcome if stats else "unknown", "note": note, "evaluation": evaluation,
             "elapsed_seconds": round(time.monotonic() - started)}
@@ -924,7 +1008,8 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
 
 
 def _stats_json(public: dict) -> str:
-    """Blanks finding texts from the last until it fits: comment_url rejects a bigger file whole."""
+    """Blanks findings' texts, a whole finding at a time from the last, until it fits: comment_url rejects a
+    bigger file whole."""
     def dump() -> str:
         return json.dumps(public, separators=(",", ":"), ensure_ascii=False)
 
@@ -932,6 +1017,6 @@ def _stats_json(public: dict) -> str:
     for finding in reversed(public["findings"]):
         if len(text.encode("utf-8")) <= MAX_STATS_BYTES:
             break
-        finding["public_text"] = ""
+        finding.update(dict.fromkeys(PUBLIC_FIELDS, ""))
         text = dump()
     return text
