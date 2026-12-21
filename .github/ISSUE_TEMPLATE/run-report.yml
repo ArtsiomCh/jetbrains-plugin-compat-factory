@@ -5,7 +5,7 @@ labels: [run-report]
 body:
   - type: markdown
     attributes:
-      value: This report is public. Opening a prefilled link has already sent its text to GitHub, but nothing is published until you submit. Review the prefilled fields, edit or delete anything you don't want public, and describe the factory behaviour without identifying a private plugin or sharing run logs.
+      value: This report is public. Opening a prefilled link has already sent its text to GitHub, but nothing is published until you submit. The factory has replaced secrets it knows or suspects, the plugin's and the hub's owner/name (not a bare repository name) with [redacted], put mentions and issue references in code spans, and shortened long texts (they end in …); a bracketed note such as [left out to fit the link] marks text it couldn't carry. It doesn't recognise every private detail, so review the prefilled fields, edit or delete anything you don't want public, and describe the factory behaviour without identifying a private plugin or sharing run logs.
   - type: input
     id: factory_sha
     attributes:

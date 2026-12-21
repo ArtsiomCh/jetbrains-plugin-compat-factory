@@ -26,15 +26,17 @@ prose when they are unnecessary to explain the finding.
 
 Three fields explain each finding to the public: people who may use the factory but can't see the plugin, its
 code or this run, and a developer or coding agent who will change the factory from them alone. Write each in
-plain English, 1 to 3 short sentences (about 35 to 50 words, aiming for at most $max_field characters):
+plain English, 1 to 4 short sentences (aiming for at most $max_text characters; a longer one is shortened):
 - observed: what happened in the run, as symptoms and outcomes.
 - cause: the factory rule, prompt, check or routing choice that allowed it, and why it fell short.
 - proposal: the concrete change to the factory (an instruction, a check, a budget or a workflow step) and
   briefly how to tell that it worked.
-Each field is checked and dropped on its own, so make each one understandable without the others. Describe
-the plugin's side only in general terms, such as "a cosmetic colour difference". Don't name the plugin, its
-owner, or any of its files, packages, classes or functions. Don't include code, paths, file names, quotes,
-links, mentions or commit ids. A field that breaks these rules is dropped.
+Make each field understandable without the others. Be specific about the factory: name its rules, prompts,
+checks, platform APIs, settings and tools, with short inline code in backticks where that is clearer. Describe
+the plugin's own code only in general terms, such as "a cosmetic colour difference in one dialog". Don't name
+the plugin, its owner or repository, and leave out credentials, personal details and links. The maintainer
+reviews these fields before anything is published, and the factory redacts known secrets and repository
+names.
 
 Factory rules and prompts
 

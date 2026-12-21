@@ -7,15 +7,14 @@ import os
 import re
 import sqlite3
 import stat
-import subprocess
 import tempfile
 import time
+import unicodedata
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from hashlib import sha256
 from itertools import islice
 from pathlib import Path
-from threading import Timer
 from typing import Annotated, Literal
 from urllib.parse import urlencode
 
@@ -25,7 +24,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter,
 from . import budget, publish, quota, routes, transcripts
 from .agents import (_codex_failure, _prompt, agent_spec, claude_reviewer_command, is_usage_limit,
                      raise_if_login_failed, reviewer_command)
-from .hub import REPORT_FORM
+from .hub import REPO, REPORT_FORM
 from .repo_ops import LAUNCH_FAILED_RC, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError, run, untrusted_env
 
 SETTING = "FACTORY_SELF_EVAL"
@@ -33,17 +32,13 @@ STATS_FILE, MAX_STATS_BYTES = publish.STATS_FILE, publish.MAX_STATS_BYTES
 MAX_URL = 6000
 MAX_FINDINGS = 5
 MAX_TITLE = 100
-PUBLIC_TEXT_TARGET = 450  # what the prompts ask for in pr_eval's explanation
-# Guard's ceiling, well above the target: models overshoot, and a rejected text is lost whole (run 50491003360).
-MAX_PUBLIC_TEXT = 800
-# A finding's public fields, each checked and dropped on its own: the same headroom for each.
+# What the prompts ask for in each public text, and where Guard shortens one: models overshoot, and the
+# headroom keeps an overshoot whole.
+PUBLIC_TEXT_TARGET, MAX_PUBLIC_TEXT = 400, 700
 PUBLIC_FIELDS = ("observed", "cause", "proposal")
-PUBLIC_FIELD_TARGET, MAX_PUBLIC_FIELD = 300, 500
 MAX_EVENTS = 40
 # The concerns given to the evaluator: each one, and all together.
 MAX_CONCERN, MAX_CONCERNS = 1000, 24_000
-MAX_NAMES_DIFF = 50_000_000
-MAX_NAMES = 10_000
 MAX_OUTPUT_BYTES = 24_000
 TIMEOUT = 300
 # What compute still does after this step: upload the out artifact and the transcripts. Pushes and the PR are
@@ -94,7 +89,7 @@ class PublicFinding(_Model):
     kind: Literal["missing_context", "unclear_rule", "wrong_instruction", "routing", "budget", "tooling"]
     rule_pointer: str
     confidence: Literal["low", "medium", "high"]
-    # Checked by Guard (check_finding), not here: a bad text must cost only itself, not the finding.
+    # Cleaned by Guard, not validated here: a text is never rejected.
     observed: str = ""
     cause: str = ""
     proposal: str = ""
@@ -340,245 +335,257 @@ def _sentences(events: list, stop: str) -> list[str]:
     return out + ([_STOP_TEXT[stop]] if stop in _STOP_TEXT else [])
 
 
-# File, directory and type names that are ordinary words but don't occur in the factory's own docs.
-_COMMON = frozenset("""annotation changelog client color colour config controller converter data dialog editor element
-    event example folding font formatter handler helper highlight highlighter html icon image images index info
-    inspection item json key language license list listener main manager message messages module node object org
-    panel parser popup provider reader reference renderer scanner schema scheme search server src state style syntax
-    table task template text theme tool tools tree type types user util utils value version viewer writer xml
-    action annotator api assets build common completion component core fixture github gradle groovy icons impl inf
-    integration intention java kotlin lib meta notification platform plugin production public resource settings
-    shared support test ui unit""".split())
-_HUMP = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+REDACTED = "[redacted]"
+ELLIPSIS = "\u2026"
+# Fixed markers where the factory left public text out, so the reader sees that something is missing.
+NO_TEXT = "[no text]"
+LEFT_OUT_LINK = "[left out to fit the link]"
+LEFT_OUT_FILE = "[left out to fit the stats file]"
 
 
-def _singular(word: str) -> str:
-    if len(word) > 3 and word.endswith("ies"):
-        return word[:-3] + "y"
-    if word.endswith(("ches", "shes", "sses", "xes", "zzes")):
-        return word[:-2]
-    if len(word) > 2 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
-        return word[:-1]
-    return word
+def _visible(text: str) -> str:
+    """Without control and format characters (bidi overrides, zero-width and tag characters), which could hide
+    or reorder what the reader sees, and with spaces and blank lines collapsed."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n\n")
+    text = "".join(ch for ch in text if ch in "\n\t" or unicodedata.category(ch) not in ("Cc", "Cf"))
+    lines = (re.sub(r"[^\S\n]+", " ", line).strip() for line in text.split("\n"))
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
-def _name_parts(text: str) -> list[str]:
-    return [_singular(w.lower()) for w in re.findall(r"[A-Za-z0-9]+", _HUMP.sub(" ", text))]
+# Besides the known values: compute's secrets aren't known to the publisher. A long run of token characters
+# that starts like a known kind of token or switches between letters and digits as random text does. Git's
+# short and full commit ids pass; a known secret is redacted whatever it looks like.
+_TOKEN = re.compile(r"[A-Za-z0-9+=_-]{20,}")
+_TOKEN_KIND = re.compile(r"(?:gh[pousr]_|github_pat_|glpat-|sk-(?:ant|proj)-|xox[abprs]-|AKIA|ASIA|AIza|eyJ)[A-Za-z0-9]")
+_COMMIT = re.compile(r"[0-9a-f]{7,16}|[0-9a-f]{40}|[0-9a-f]{64}")
+_FLIP = re.compile(r"(?<=[0-9])[A-Za-z]|(?<=[A-Za-z])[0-9]")
 
 
-@dataclass
+def _likely_secret(token: str) -> bool:
+    core = token.strip("+=_-")
+    if _COMMIT.fullmatch(core):
+        return False
+    return bool(_TOKEN_KIND.match(core)) or len(_FLIP.findall(core)) >= max(4, len(core) // 8)
+
+
+def _split_secret(pieces: list[str]) -> bool:
+    """Whether a token glued from adjacent texts' pieces is one secret split across them. False when an end
+    piece is unrelated: a whole token of its own that passes (a commit id before the next text's first word),
+    or a plain word the rest is a secret without (a text ending in "Reason" before one starting with ghp_).
+    A known token kind's prefix too short to be redacted alone makes the rest of the run its continuation.
+    Guard.clean tries the shorter runs of texts too."""
+    if not _likely_secret("".join(pieces)):
+        return False
+    prefixed = bool(_TOKEN_KIND.match(pieces[0])) and len(pieces[0]) < 20
+    for last, end, rest in ((False, pieces[0], pieces[1:]), (True, pieces[-1], pieces[:-1])):
+        if last and prefixed:
+            continue
+        if len(end) >= 20 and not _likely_secret(end):
+            return False
+        if not _TOKEN_KIND.match(end) and len(_FLIP.findall(end)) < 2 and _likely_secret("".join(rest)):
+            return False
+    return True
+
+
+def _replace(text: str, spans: list[tuple[int, int]]) -> str:
+    """REDACTED for each span; overlapping or adjacent spans read as one."""
+    parts, at = [], 0
+    for start, end in sorted(spans):
+        if start > at:
+            parts.append(text[at:start])
+        if end > at:
+            if not parts or parts[-1] != REDACTED:
+                parts.append(REDACTED)
+            at = end
+    return "".join([*parts, text[at:]])
+
+
+def shorten(text: str, limit: int = MAX_PUBLIC_TEXT) -> str:
+    """At most limit characters, ending in an ellipsis when cut: after the last sentence in the second half,
+    else at a word, else mid-word."""
+    if len(text) <= limit:
+        return text
+    ends = [m.end() for m in re.finditer(r"[.!?](?=\s)", text[:limit - 1])]
+    if ends and ends[-1] >= limit // 2:
+        return f"{text[:ends[-1]]} {ELLIPSIS}"
+    space = max(text.rfind(" ", 0, limit), text.rfind("\n", 0, limit))
+    if space >= limit // 2:
+        return text[:space].rstrip(" \n,;:-\u2013\u2014") + ELLIPSIS
+    return text[:limit - 1] + ELLIPSIS
+
+
+# What notifies or adds a cross-reference when the form is submitted as an issue: mentions, issue numbers,
+# owner/repo#N and @sha, and GitHub URLs of an issue, PR, discussion or commit. Other URLs match as "url" so
+# nothing inside them is wrapped. ASCII, as GitHub's names are.
+# A mention may follow underscores that open italics (_@name_), not a word's own (me_@example.com). Trailing
+# underscores close the italics. pr_eval uses it too.
+MENTION = (r"(?<![a-z0-9])(?<![a-z0-9]_)(?<![a-z0-9]__)@[a-z0-9](?:[\w-]*[a-z0-9-])?"
+           r"(?:/[\w.-]*[a-z0-9.-])?")
+CROSS_REFERENCE = (
+    r"(?:[a-z0-9.-][\w.-]*/[\w.-]+(?:#[0-9]+|@[0-9a-f]{7,64})"
+    r"|(?<![a-z0-9])(?<![a-z0-9]_)(?<![a-z0-9]__)(?:(?<!&)#|gh-)[0-9]+)(?=_*\b)")
+_REFERENCE = re.compile(
+    r"(?P<ref>(?:https?://(?:www\.)?|www\.)github\.com/[\w.-]+/[\w.-]+/(?:issues|pull|discussions|commit)/\w+"
+    rf"(?:#[\w-]+)?|{MENTION}|{CROSS_REFERENCE})|(?P<url>\b[a-z][a-z0-9+.-]*://[^\s,;()<>`]+)", re.I | re.A)
+_HEADING = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
+_FENCE = re.compile(r"(`{3,})[^`]*|(~{3,}).*")
+# A line that starts a new markdown block, which no code span crosses: blank, list item, quote, table
+# row, thematic break or setext underline.
+_BLOCK = re.compile(r"$|(?:[-+*]|[0-9]+[.)])(?: |$)|>|\||(?P<rule>[-*_])(?: *(?P=rule)){2,}$|(?:=+|-+)$")
+# A "<" without an escape: it could open raw HTML, which hides text and ignores code spans; generics vanish.
+_HTML = re.compile(r"(?<!\\)((?:\\\\)*)<")
+# An escaped character, or a backtick run.
+_TICKS = re.compile(r"\\.|`+", re.S)
+
+
+def _neutral_block(text: str) -> str:
+    """One markdown block with its references as code spans and its code spans as they are. An unpaired
+    backtick run is escaped, so it can't pair with an added one."""
+    out, prose, at = [], [], 0
+
+    def flush(before_span: bool) -> None:
+        part = _HTML.sub(r"\1\\<", "".join(prose))
+        prose.clear()
+        done = 0
+        for m in _REFERENCE.finditer(part):
+            if m["url"]:
+                continue
+            head = part[done:m.start()]
+            # An odd backslash would escape the added backtick; touching backticks would merge into one run.
+            if (len(head) - len(head.rstrip("\\"))) % 2:
+                head += "\\"
+            elif not head and not done and out and out[-1].endswith("`"):
+                head = " "
+            out.extend((head, f"`{m[0]}`"))
+            done = m.end()
+        rest = part[done:]
+        if before_span and not rest and out and out[-1].endswith("`"):
+            rest = " "
+        out.append(rest)
+
+    while m := _TICKS.search(text, at):
+        prose.append(text[at:m.start()])
+        at = m.end()
+        if m[0][0] != "`":
+            prose.append(m[0])
+        elif close := re.compile(rf"(?<!`){m[0]}(?!`)").search(text, at):
+            flush(True)
+            out.append(text[m.start():close.end()])
+            at = close.end()
+        else:
+            prose.append("\\`" * len(m[0]))
+    prose.append(text[at:])
+    flush(False)
+    return "".join(out)
+
+
+def neutralize(text: str) -> str:
+    """Model prose for the issue form: mentions and cross-references become inline code, so submitting it
+    notifies nobody, and "<" is escaped. Code spans, fenced blocks and line breaks stay; a fence left open (a
+    shortened text) is closed, so it can't swallow the report after it."""
+    out, block, fence = [], [], ""
+
+    def flush() -> None:
+        if block:
+            out.append(_neutral_block("\n".join(block)))
+            block.clear()
+
+    for line in text.split("\n"):
+        if fence:
+            out.append(line)
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = ""
+        elif m := _FENCE.fullmatch(line):
+            flush()
+            fence = m[1] or m[2]
+            out.append(line)
+        elif _HEADING.match(line):
+            flush()
+            out.append(_neutral_block(line))
+        else:
+            if _BLOCK.match(line):
+                flush()
+            block.append(line)
+    flush()
+    return "\n".join([*out, fence] if fence else out)
+
+
+@dataclass(frozen=True)
 class Guard:
-    """What a public text is checked against. names None: the plugin's names are unknown, so no text passes."""
-    names: frozenset[str] | None = None
-    terms: frozenset[str] = frozenset()
-    secrets: list[str] = field(default_factory=list)
-    exact_names: frozenset[str] = frozenset()
-    # names is None because the change has too many: unlike a git failure, a retry can't help (pr_eval).
-    overflow: bool = False
+    """Cleans the model's public texts (docs/design.md, "Public text"): it replaces or shortens, never drops.
+    repos: owner/name repositories that never go public. A bare name stays: it can be an ordinary word, such
+    as "factory" in a path."""
+    secrets: tuple[str, ...] = ()
+    repos: tuple[str, ...] = ()
 
-    def problem(self, text: str, limit: int | None = MAX_PUBLIC_TEXT) -> str:
-        """Why the text can't be public, "" when it can. The caller drops it: an edited text could still
-        tell what was cut. limit None: texts already checked one by one, now together."""
-        if self.names is None:
-            return "the plugin's names couldn't be listed"
-        if limit is not None and len(text) > limit:
-            return f"it is over {limit} characters"
-        # ASCII and typographic punctuation: a look-alike letter or an invisible character would hide a name.
-        if not re.fullmatch(r"[ -~\u2013\u2014\u2018\u2019\u201c\u201d\u2026]+", text) or not text.strip():
-            return "it isn't plain text"
-        if transcripts.redact(text, self.secrets) != text:
-            return "it may hold a secret"
-        if text.count("`") % 2 or any(t not in self.terms for t in _TERM.findall(text)):
-            return "it holds code or markup"
-        prose = _TERM.sub(" ", text)
-        if _SECRET.search(prose):
-            return "it may hold a secret"
-        if "@" in prose:
-            return "it holds an email address or a mention"
-        if re.search(r"://|\bwww\.", prose, re.I):
-            return "it holds a link"
-        if _CODE.search(re.sub(r"(?<=[0-9]) +-> +(?=[+-]?[0-9])", " ", prose)):
-            return "it holds code or markup"
-        if _DOTTED.search(_DOTTED_PROSE.sub(" ", prose)) or "\\" in prose or any(
-                not _SLASH_OK.fullmatch(w.strip(".,;:()\"'")) for w in prose.split() if "/" in w):
-            return "it holds a path, a file name or a domain"
-        if (any(_singular(word) in self.exact_names for word in re.findall(r"[A-Za-z0-9]+", text))
-                or any(name in text for name in self.exact_names if not name.isalnum())):
-            return "it names the plugin or something in it"
-        parts = _name_parts(text)
-        longest = max(map(len, self.names), default=0) + 2
-        for start in range(len(parts)):
-            name = ""
-            for part in islice(parts, start, None):
-                name += part
-                if len(name) > longest:
-                    break
-                if name in self.names or _singular(name) in self.names:
-                    return "it names the plugin or something in it"
-        return ""
+    def _private(self) -> re.Pattern | None:
+        # Any case, and each name's parts joined by -, _, . or nothing (PrivateHub), but not by a space.
+        def spelling(name: str) -> str:
+            return r"[_.-]?".join(map(re.escape, re.findall(r"[A-Za-z0-9]+", name)))
 
+        pairs = [(spelling(owner), spelling(name)) for owner, _, name in (r.partition("/") for r in self.repos)]
+        alternatives = [rf"{owner}\s*/\s*{name}" for owner, name in pairs if owner and name]
+        if not alternatives:
+            return None
+        # ASCII boundaries: GitHub names are ASCII, so a letter such as é or は right after one doesn't hide it.
+        return re.compile(rf"(?<![A-Za-z0-9_.-])(?:{'|'.join(sorted(alternatives, key=len, reverse=True))})"
+                          r"(?![A-Za-z0-9_-])", re.I)
 
-# Besides the known values: compute's secrets aren't known to the publisher. A long run of letters and digits.
-_SECRET = re.compile(r"(?<![A-Za-z0-9_+=-])(?=[A-Za-z_+=-]*[0-9])[A-Za-z0-9_+=-]{20,}|[A-Za-z0-9]{32,}")
-_TERM = re.compile(r"`([^`]*)`")
-_CODE = re.compile(r"~~~|[{}<>|]|\w\((?!e?s\))|\]\(|->|=>|==|\*\*|\*\S[^*]*\*|(?<!\w)_\S.*?_(?!\w)|#\w|!\[|&\w+;")
-_DOTTED = re.compile(r"[\w.]\.[A-Za-z]|(?<!\w)\.[A-Za-z]")
-_DOTTED_PROSE = re.compile(r"(?<![\w.-])(?:e\.g\.|i\.e\.|[0-9]+\.x)(?![\w/-]|\.[\w.-])", re.I)
-_SLASH_OK = re.compile(r"CI/CD|I/O|and/or|Claude/Codex|5h/7d|main/master|[+-]?[0-9]+%?/[+-]?[0-9]+%?", re.I)
+    def clean(self, texts: list[str]) -> list[str]:
+        """Each text visible, redacted and shortened. Each text is scanned alone, then each run of adjacent
+        texts glued: a secret or name split across texts matches only there. The run ends at the texts the
+        match spans, so an unrelated next text can't hide a name or join a token."""
+        texts = [_visible(str(text)) for text in texts]
+        private = [p] if (p := self._private()) else []
+        known = [re.compile(re.escape(s)) for s in self.secrets if s]
+        spans = [[] for _ in texts]
+
+        for i, text in enumerate(texts):
+            for pattern in [*known, *private]:
+                spans[i] += (m.span() for m in pattern.finditer(text))
+            spans[i] += (m.span() for m in _TOKEN.finditer(text) if _likely_secret(m[0]))
+        for first in range(len(texts)):
+            starts = [0]
+            for last in range(first + 1, len(texts)):
+                starts.append(starts[-1] + len(texts[last - 1]))
+                glued = "".join(texts[first:last + 1])
+                for pattern in [*known, *private, _TOKEN]:
+                    for m in pattern.finditer(glued):
+                        # Only matches from the first text into the last; shorter runs found the others.
+                        if m.start() >= starts[1] or m.end() <= starts[-1]:
+                            continue
+                        pieces = [(max(m.start() - s, 0), min(m.end() - s, len(texts[first + k])))
+                                  for k, s in enumerate(starts)]
+                        if pattern is _TOKEN and not _split_secret([texts[first + k][a:b] for k, (a, b) in
+                                                                    enumerate(pieces)]):
+                            continue
+                        for k, piece in enumerate(pieces):
+                            spans[first + k].append(piece)
+        return [shorten(_replace(text, found)) for text, found in zip(texts, spans)]
 
 
-def _vocabulary(tree: Path) -> tuple[set[str], frozenset[str]]:
-    """The factory's words (its docs and prompts are ordinary English about this work) and backticked terms.
-    Not history.md or open-items.md, which name plugins."""
-    design = (tree / "docs" / "design.md").read_text(encoding="utf-8")
-    paths = [tree / "docs" / "architecture.md", tree / "docs" / "operations.md",
-             *sorted((tree / "factory" / "prompts").glob("*.md"))]
-    text = "\n".join([design, *(p.read_text(encoding="utf-8") for p in paths)])
-    words = {w.lower() for w in re.findall(r"(?<!\w)(?:[A-Z]?[a-z]+)(?!\w)", text)}
-    return {_singular(w) for w in words | _COMMON}, frozenset(re.findall(r"`([^`\n]+)`", design))
+def public_guard(repo: str = "", hub: str = "", secrets: list[str] | None = None) -> Guard:
+    """The Guard for a plugin repository and the private hub, each owner/name (anything else is ignored)."""
+    repos = tuple(r for r in (repo, hub) if REPO.fullmatch(r))
+    return Guard(tuple(transcripts.secret_values() if secrets is None else secrets), repos)
 
 
-_IDENTIFIER = r"(?:`[^`\r\n]+`|[\w$]+)"
-_DECLARATION = re.compile(
-    r'//[^\r\n]*|/\*[\s\S]*?(?:\*/|\Z)|"""[\s\S]*?(?:"""|\Z)|'
-    r'"(?:[^"\\\r\n]|\\[^\r\n])*(?:"|\\?(?=[\r\n]|\Z))|'
-    r"'(?:[^'\\\r\n]|\\[^\r\n])*(?:'|\\?(?=[\r\n]|\Z))|`[^`\r\n]*(?:`|(?=[\r\n]|\Z))|"
-    rf"(?:^|(?<=[{{;}}]))[ \t]*(?:package[ \t]+(?P<package>{_IDENTIFIER}(?:\.{_IDENTIFIER})*)|"
-    rf"(?:(?:@[\w.]+(?:\([^()\r\n]*\))?|abstract|actual|annotation|companion|data|expect|final|fun|inline|inner|internal|"
-    rf"non-sealed|open|private|protected|public|sealed|static|strictfp|value)[ \t]+)*"
-    rf"(?:enum[ \t]+(?:class|struct)[ \t]+|(?:class|interface|enum|record|object|typealias|trait|struct)[ \t]+)"
-    rf"(?P<type>{_IDENTIFIER}))", re.M,
-)
+def _run_guard(state: dict, secrets: list[str]) -> Guard:
+    """The plugin repository from the worktree's origin; on CI, the hub is the repository running the workflow."""
+    repo, wt = "", state.get("worktree") or ""
+    if wt and Path(wt).is_dir():
+        rc, out, _ = run(["git", "remote", "get-url", "origin"], cwd=wt, timeout=30, env=untrusted_env())
+        if not rc:
+            repo = "/".join(re.split(r"[/:\\]", out.strip().rstrip("/").removesuffix(".git"))[-2:])
+    hub = os.environ.get("GITHUB_REPOSITORY", "") if os.environ.get("GITHUB_ACTIONS") == "true" else ""
+    return public_guard(repo, hub, secrets)
 
 
-class _TooManyNames(ValueError):
-    pass
-
-
-def _git_output(checkout: Path,args: list[str], limit: int, timeout: float, env: dict[str, str]) -> bytes:
-    if timeout <= 0:
-        raise ValueError("the changed files can't be read in time")
-    with subprocess.Popen(["git", *args], cwd=checkout, env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as process:
-        timer = Timer(timeout, process.kill)
-        timer.start()
-        try:
-            output = process.stdout.read(limit + 1)
-            if len(output) > limit:
-                process.kill()
-                raise ValueError("too much Git output to list the names")
-            if process.wait():
-                raise ValueError("the changed files can't be read")
-            return output
-        finally:
-            if process.poll() is None:
-                process.kill()
-            timer.cancel()
-
-
-def _changed_names(checkout: Path, base: str, head: str) -> set[str]:
-    """File base names, directories, package segments and declared types of the files changed since the merge
-    base, before and after the change."""
-    remaining = MAX_NAMES_DIFF
-    deadline = time.monotonic() + 120
-    env = {**untrusted_env(), "GIT_NO_LAZY_FETCH": "1"}
-    names = set()
-
-    def git(*args: str, errors: str = "strict") -> str:
-        nonlocal remaining
-        output = _git_output(checkout, list(args), remaining, deadline - time.monotonic(), env)
-        remaining -= len(output)
-        return output.decode("utf-8", errors=errors)
-
-    def add(name: str) -> None:
-        names.add(name)
-        if len(names) > MAX_NAMES or len(name) > 4096:
-            raise _TooManyNames("too many or too long names to list")
-
-    merge_base = git("merge-base", "--", base, head).strip()
-    paths = git("diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-status", "-z", merge_base, head, "--")
-    end = 0
-    for match in re.finditer(r"([AMDT])\0([^\0]+)\0", paths):
-        if match.start() != end:
-            raise ValueError("unexpected changed path record")
-        end = match.end()
-        status, path = match.groups()
-        *dirs, file = path.split("/")
-        parts = file.split(".")
-        for name in (*dirs, *(parts[:-1] if len(parts) > 1 else parts)):
-            add(name)
-        # Diff hunks omit unchanged regions and can be absent altogether for a mode change.
-        versions = {"A": (head,), "D": (merge_base,)}.get(status, (merge_base, head))
-        for revision in versions:
-            blob = git("cat-file", "blob", f"{revision}:{path}", errors="surrogateescape")
-            for match in _DECLARATION.finditer(blob):
-                if package := match["package"]:
-                    for segment in re.finditer(_IDENTIFIER, package):
-                        add(segment[0].strip("`"))
-                elif name := match["type"]:
-                    add(name.strip("`"))
-    if end != len(paths):
-        raise ValueError("unexpected changed path record")
-    return names
-
-
-def _guard(tree: Path, repo: str, checkout: Path | None, base: str, head: str, secrets: list[str]) -> Guard:
-    try:
-        words, terms = _vocabulary(tree)
-        if checkout is None or len(own := [part for part in repo.split("/") if part]) != 2:
-            return Guard()
-        names = {"".join(_name_parts(n)) for n in own}
-        exact = set()
-        for name in _changed_names(checkout, base, head):
-            parts = _name_parts(name)
-            unusual = set(parts) - words
-            if unusual:
-                names.add("".join(parts))
-                names.update(unusual)
-            elif _HUMP.search(name):
-                exact.update(_singular(word) for word in re.findall(r"[A-Za-z0-9]+", name) if _HUMP.search(word))
-            elif name and not parts and len(name) <= MAX_PUBLIC_TEXT:
-                exact.add(name)
-            if len(names) + len(exact) > MAX_NAMES:
-                return Guard(overflow=True)
-    except _TooManyNames:
-        return Guard(overflow=True)
-    except (OSError, ValueError):
-        return Guard()
-    return Guard(frozenset(names), terms, secrets, frozenset(exact))
-
-
-def _run_guard(state: dict, tree: Path, secrets: list[str]) -> Guard:
-    wt = Path(state.get("worktree") or "")
-    if not state.get("worktree") or not wt.is_dir():
-        return Guard()
-    url = _git_output(wt, ["remote", "get-url", "origin"], 4096, 30, untrusted_env()).decode("utf-8")
-    repo = "/".join(re.split(r"[/:\\]", url.strip().rstrip("/").removesuffix(".git"))[-2:])
-    return _guard(tree, repo, wt, f"origin/{state.get('base_branch', 'main')}", "HEAD", secrets)
-
-
-def check_finding(finding: PublicFinding, guard: Guard) -> tuple[PublicFinding, dict[str, str]]:
-    """The finding without the public fields the guard rejects, and why, by field. Each field costs only
-    itself; those that pass are then checked together, since a name or secret split across fields passes
-    each alone, and all of them go when that fails."""
-    reasons = {key: guard.problem(text, MAX_PUBLIC_FIELD) for key in PUBLIC_FIELDS if (text := getattr(finding, key))}
-    kept = [key for key, why in reasons.items() if not why]
-    if len(kept) > 1:
-        texts = [getattr(finding, key) for key in kept]
-        why, glued = guard.problem(" ".join(texts), None), "".join(texts)
-        # A secret split inside a word. Secrets only: glued sentences ("done.Next") read as domains to Guard.
-        if not why and (transcripts.redact(glued, guard.secrets) != glued or _SECRET.search(glued)):
-            why = "it may hold a secret"
-        if why:
-            reasons |= {key: f"together with the other fields, {why}" for key in kept}
-    reasons = {key: why for key, why in reasons.items() if why}
-    return finding.model_copy(update=dict.fromkeys(reasons, "")), reasons
-
-
-def _checked(stats: ReportStats, guard: Guard) -> tuple[ReportStats, list[dict[str, str]]]:
-    """Without the texts the guard rejects, and why, by finding and field."""
-    checked = [check_finding(f, guard) for f in stats.findings]
-    return stats.model_copy(update={"findings": [f for f, _ in checked]}), [why for _, why in checked]
+def clean_findings(findings: list[PublicFinding], checks: Guard, *leads: str) -> tuple[list[str], list[PublicFinding]]:
+    """leads (pr_eval's explanation) and the findings' public fields, cleaned as one report."""
+    texts = checks.clean([*leads, *(getattr(f, key) for f in findings for key in PUBLIC_FIELDS)])
+    rest = iter(texts[len(leads):])
+    return texts[:len(leads)], [f.model_copy(update={key: next(rest) for key in PUBLIC_FIELDS}) for f in findings]
 
 
 def report_link(data: dict, tree: Path, expected_sha: str, guard: Guard) -> tuple[str, dict]:
@@ -590,7 +597,8 @@ def report_link(data: dict, tree: Path, expected_sha: str, guard: Guard) -> tupl
             return REPORT_FORM, {}
     except (OSError, ValueError):
         return REPORT_FORM, {}
-    stats, _ = _checked(stats, guard)
+    _, findings = clean_findings(stats.findings, guard)
+    stats = stats.model_copy(update={"findings": findings})
     fields = stats.model_dump(include={"factory_sha", "mode", "outcome", "attempts", "review_rounds"})
     if stats.target_build:
         fields["builds"] = f"target {stats.target_build}"
@@ -644,25 +652,41 @@ def _title(fields: dict, findings: list[PublicFinding]) -> str:
 
 
 def fit_link(fields: dict, findings: list[PublicFinding], facts: str, lead: str = "") -> tuple[str, dict]:
-    """The form's URL for checked findings and code-written facts. lead: a checked text for Observed, for
-    when there are no findings. Finding N is one unit across the three boxes and is cut whole."""
+    """The form's URL for cleaned findings and code-written facts. lead: a cleaned text for Observed, for
+    when there are no findings. Finding N is one unit across the three boxes and is cut whole; what is cut
+    leaves a fixed marker in its place."""
+    findings = [f.model_copy(update={key: neutralize(getattr(f, key)) for key in PUBLIC_FIELDS}) for f in findings]
+    lead = neutralize(lead)
     query = {"title": _title(fields, findings), **fields}
     rows = [" | ".join((f.stage, f.kind, f.rule_pointer, f.confidence)) for f in findings]
-    units = [{key: f"Finding {i} ({f.stage}, {f.kind.replace('_', ' ')}, {_rule(f.rule_pointer)}): {text}"
-              for key in PUBLIC_FIELDS if (text := getattr(f, key))} for i, f in enumerate(findings, 1)]
+    heads = [f"Finding {i} ({f.stage}, {f.kind.replace('_', ' ')}, {_rule(f.rule_pointer)}): " for i, f in
+             enumerate(findings, 1)]
     n = len(findings)
     # What to leave out until it fits: findings' texts from the last down to the first's, then the facts,
-    # then the first finding's texts (and lead), then rows from the last.
+    # then the first finding's texts (and lead), then rows from the last, with their markers.
     plans = ([(n, k, True) for k in range(max(n, 1), 0, -1)] + [(n, 1, False), (n, 0, False)]
              + [(r, 0, False) for r in range(n - 1, -1, -1)])
     for n_rows, n_units, with_facts in plans:
-        boxes = {"observed": [facts if with_facts else "", lead if n_units else ""], "cause": [], "proposal": []}
-        for unit in units[:n_units]:
-            for key, text in unit.items():
-                boxes[key].append(text)
+        boxes = {"observed": [facts if with_facts else facts and LEFT_OUT_LINK,
+                              lead if n_units else lead and LEFT_OUT_LINK], "cause": [], "proposal": []}
+        # A finding without any text has only its row. The cut ones share one marker line per box, which
+        # takes less of the link than a line each.
+        texts = [i for i, f in enumerate(findings[:n_rows]) if any(getattr(f, key) for key in PUBLIC_FIELDS)]
+        cut = [str(i + 1) for i in texts if i >= n_units]
+        for i in texts:
+            if i < n_units:
+                for key in PUBLIC_FIELDS:
+                    text = getattr(findings[i], key) or NO_TEXT
+                    # A fence opens only at the start of a line.
+                    head = f"{heads[i].rstrip()}\n" if _FENCE.fullmatch(text.split("\n", 1)[0]) else heads[i]
+                    boxes[key].append(head + text)
+        if cut:
+            for key in PUBLIC_FIELDS:
+                boxes[key].append(f"Finding{'s' * (len(cut) > 1)} {', '.join(cut)}: {LEFT_OUT_LINK}")
         attempt = dict(query)
         if n_rows:
-            attempt["findings"] = "\n".join(rows[:n_rows])
+            more = f"\n{LEFT_OUT_LINK[:-1]}: {_count(n - n_rows, 'more finding')}]" if n_rows < n else ""
+            attempt["findings"] = "\n".join(rows[:n_rows]) + more
         attempt |= {key: text for key, texts in boxes.items() if (text := "\n\n".join(filter(None, texts)))}
         url = f"{REPORT_FORM}&{urlencode(attempt)}"
         if len(url) <= MAX_URL:
@@ -672,9 +696,9 @@ def fit_link(fields: dict, findings: list[PublicFinding], facts: str, lead: str 
     return (url, query) if len(url) <= MAX_URL else (REPORT_FORM, {})
 
 
-def comment_url(root: Path, tree: Path, repo: str, checkout: Path | None) -> str:
-    """root: the run's output, untrusted. repo and checkout (publish.checked's, with the pushed commit) are
-    the publisher's own, so the texts are checked against names the run can't choose."""
+def comment_url(root: Path, tree: Path, repo: str) -> str:
+    """root: the run's output, untrusted. repo (the workflow's input) and the hub running the workflow are the
+    publisher's own, so the run can't choose what is redacted."""
     try:
         # The artifact layout can have a wrapping directory. Use the stats adjacent to the intent.
         intents = list(islice(root.rglob("publish-intent.json"), 2))
@@ -686,9 +710,8 @@ def comment_url(root: Path, tree: Path, repo: str, checkout: Path | None) -> str
             with path.open("rb") as file:
                 data = json.loads(file.read(MAX_STATS_BYTES + 1))
                 if file.tell() <= MAX_STATS_BYTES:
-                    guard = _guard(tree, repo, checkout, publish.BASE_REF, publish.RESULT_REF,
-                                   transcripts.secret_values())
-                    return report_link(data, tree, publish.factory_sha(tree), guard)[0]
+                    checks = public_guard(repo, os.environ.get("GITHUB_REPOSITORY", ""))
+                    return report_link(data, tree, publish.factory_sha(tree), checks)[0]
     except (OSError, ValueError, RecursionError):
         pass
     return REPORT_FORM
@@ -848,17 +871,14 @@ class RetroError(Exception):
     pass
 
 
-def _markdown(note: str, outcome: str, result: Evaluation | None, reasons: list[dict[str, str]], url: str,
-              fields: dict, secrets: list[str]) -> str:
+def _markdown(note: str, outcome: str, result: Evaluation | None, url: str, fields: dict, secrets: list[str]) -> str:
     text = ["## Factory retrospective", "", note, ""]
     if outcome in ("paused", "still_paused", "in_progress", "aborted"):
         text += ["Partial run.", ""]
-    for i, finding in enumerate(result.findings if result else ()):
+    for finding in result.findings if result else ():
         text += [f"- **{finding.stage} / {finding.kind}** ({finding.confidence})",
                  f"  `{finding.rule_pointer}` · `{finding.evidence_pointer}`", "",
                  f"<pre>{html.escape(transcripts.redact(finding.counterfactual, secrets))}</pre>", ""]
-        for key, why in (reasons[i] if reasons[i:] else {}).items():
-            text += [f"Its public {key} text was left out: {why}.", ""]
     if fields:
         # <pre> with < and & escaped: GitHub renders neither markdown nor mentions inside.
         carried = "\n".join(f"{key}:{chr(10) if chr(10) in str(value) else ' '}{value}" for key, value in fields.items())
@@ -907,9 +927,9 @@ def _assess(state: dict, outcome: str, attempts: int, timeline: list[str], value
                 for i, line in enumerate(history, 1) if i <= 5 or i > len(history) - 40]
     entries += [(f"transcript:{i}", snippet) for i, snippet in enumerate(_excerpts(evidence, secrets), 1)]
     prompt = _prompt("evaluator", "rules", "outcome", "attempts", "evidence", "max_findings",
-                     "max_field").substitute(
+                     "max_text").substitute(
         rules=rules[:24_000], outcome=outcome, attempts=attempts, evidence=json.dumps(dict(entries), ensure_ascii=False),
-        max_findings=MAX_FINDINGS, max_field=PUBLIC_FIELD_TARGET,
+        max_findings=MAX_FINDINGS, max_text=PUBLIC_TEXT_TARGET,
     )
     try:
         result = _evaluate(spec, prompt, timeout)
@@ -942,7 +962,7 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
              publish_dir: Path | None, evidence: Path | None) -> None:
     stats_path = publish_dir / STATS_FILE if publish_dir is not None else None
     note, result, stats = "No run checkpoint was available.", None, None
-    reasons, guard = [], Guard()
+    checks = Guard()
     secrets = transcripts.secret_values()
     started = time.monotonic()
     try:
@@ -979,14 +999,11 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
     if result and stats:
         stats.findings = [PublicFinding.model_validate(f.model_dump(exclude={"evidence_pointer", "counterfactual"}))
                           for f in result.findings]
-        try:
-            guard = _run_guard(state, tree, secrets)
-        except Exception:  # noqa: BLE001
-            pass  # the empty guard passes no text
-        stats, reasons = _checked(stats, guard)
+        checks = _run_guard(state, secrets)
+        _, stats.findings = clean_findings(stats.findings, checks)
     public = stats.model_dump() if stats else {}
-    url, fields = report_link(public, tree, stats.factory_sha, guard) if stats else (REPORT_FORM, {})
-    markdown = _markdown(note, outcome, result, reasons, url, fields, secrets)
+    url, fields = report_link(public, tree, stats.factory_sha, checks) if stats else (REPORT_FORM, {})
+    markdown = _markdown(note, outcome, result, url, fields, secrets)
     out.mkdir(parents=True, exist_ok=True)
     evaluation = result.model_dump() if result else None
     if evaluation:
@@ -1008,8 +1025,8 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
 
 
 def _stats_json(public: dict) -> str:
-    """Blanks findings' texts, a whole finding at a time from the last, until it fits: comment_url rejects a
-    bigger file whole."""
+    """Replaces findings' texts with a marker, a whole finding at a time from the last, until it fits:
+    comment_url rejects a bigger file whole."""
     def dump() -> str:
         return json.dumps(public, separators=(",", ":"), ensure_ascii=False)
 
@@ -1017,6 +1034,6 @@ def _stats_json(public: dict) -> str:
     for finding in reversed(public["findings"]):
         if len(text.encode("utf-8")) <= MAX_STATS_BYTES:
             break
-        finding.update(dict.fromkeys(PUBLIC_FIELDS, ""))
+        finding.update(dict.fromkeys(PUBLIC_FIELDS, LEFT_OUT_FILE))
         text = dump()
     return text

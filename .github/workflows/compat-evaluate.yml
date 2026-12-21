@@ -3,7 +3,7 @@
 # file's own repository and commit, and holds only one kind of access:
 #   gather   (factory-github): read-only App token + hub actions:read, no AI login; picks the PRs
 #   evaluate (factory-ai):     AI logins, no GitHub access; explains what happened
-#   comment  (factory-github): write App token (issues:write, pull-requests:write, contents:read), no AI login; checks public text
+#   comment  (factory-github): write App token (issues:write, pull-requests:write), no AI login; cleans public text
 # No job restores a cache.
 name: IDE compatibility factory, evaluate closed PRs
 
@@ -248,15 +248,14 @@ jobs:
       && vars.FACTORY_SELF_EVAL != 'off' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    permissions:
-      contents: read
+    # The App token does the writing.
+    permissions: {}
     environment:
       name: factory-github
       deployment: false
     steps:
-      # issues:write and pull-requests:write (a PR's comments and labels go through the issues endpoints but
-      # an App needs both; pull-requests also covers reading the PR's state) and contents:read (fetching PR
-      # commits for Guard).
+      # issues:write and pull-requests:write: a PR's comments and labels go through the issues endpoints but
+      # an App needs both; pull-requests also covers reading the PR's state.
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app
         with:
@@ -264,7 +263,6 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ inputs.owner }}
           repositories: ${{ inputs.name }}
-          permission-contents: read
           permission-issues: write
           permission-pull-requests: write
 
@@ -284,15 +282,6 @@ jobs:
             sleep $((try * 10))
           done
           git -C .factory -c advice.detachedHead=false checkout -q "$SHA"
-
-      # Full history so selfeval.Guard can list changed names from the PR's commits; no plugin code runs here.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ inputs.repo }}
-          token: ${{ steps.app.outputs.token }}
-          fetch-depth: 0
-          persist-credentials: false
-          path: plugin
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -326,6 +315,5 @@ jobs:
             echo "::error::expected one $2 in the artifact, found ${#found[@]}" >&2; exit 1; }; echo "${found[0]}"; }
           record=$(one "$RUNNER_TEMP/gather-dl" gathered.json)
           echo "$GATHERED_SHA  $record" | sha256sum -c --quiet
-          gh auth setup-git
           mkdir -p "$RUNNER_TEMP/untrusted"
-          python -I -m factory.pr_eval comment "$record" "$RUNNER_TEMP/untrusted" .factory plugin
+          python -I -m factory.pr_eval comment "$record" "$RUNNER_TEMP/untrusted" .factory

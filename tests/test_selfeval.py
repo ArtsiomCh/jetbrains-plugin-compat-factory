@@ -3,7 +3,7 @@ import re
 import sys
 from pathlib import Path
 from typing import get_args
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote_plus, urlsplit
 
 import pytest
 import yaml
@@ -43,39 +43,22 @@ def git(cwd, *args):
 
 @pytest.fixture
 def plugin(tmp_path):
-    """A checkout of someone/cool-plugin whose branch edits one class, with the refs publish.checked leaves."""
+    """A worktree of someone/cool-plugin, which _run_guard reads the repository from."""
     wt = tmp_path / "plugin"
-    source = wt / "src" / "com" / "acme" / "jdcr" / "JdcrAnnotator.java"
-    source.parent.mkdir(parents=True)
     git(tmp_path, "init", "-q", "-b", "main", str(wt))
-    source.write_text("package com.acme.jdcr;\n\nclass JdcrAnnotator {\n  int a;\n}\nclass OldHelperType {}\n")
-    (wt / "Plain.java").write_text("class Balera {}\n")
-    (wt / "Untouched.java").write_text("class UntouchedType {}\n")
-    (wt / ".gitattributes").write_text("*.java -diff\n")  # must not hide the names
-    git(wt, "add", "-A")
-    git(wt, "commit", "-q", "-m", "base")
     git(wt, "remote", "add", "origin", "https://github.com/someone/cool-plugin.git")
-    git(wt, "update-ref", "refs/remotes/origin/main", "HEAD")
-    git(wt, "update-ref", publish.BASE_REF, "HEAD")
-    source.write_text("package com.acme.jdcr;\n\nclass JdcrAnnotator {\n  int b;\n}\n// the class is here\n")
-    (wt / "src" / "Comment.java").write_text("class Comment {}\n")
-    (wt / "src" / "Example.kt").write_text(
-        "enum class Xylophonic {}\nenum struct Kestral {}\nclass `Quokka? Moon!` {}\nclass `++` {}\n"
-        'private class lowerbeacon {}\nclass ColorSettingsPage { class Innersignal {} }\n'
-        '/*\nclass irrelevantword\n*/\n@Suppress("example") class Annotatedbeacon {}\n', encoding="utf-8")
-    for path in ("src/main/resources/META-INF/plugin.xml", ".github/workflows/build.yml"):
-        file = wt / path
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.touch()
-    git(wt, "add", "-A")
-    git(wt, "update-index", "--chmod=+x", "Plain.java")
-    git(wt, "commit", "-q", "-m", "fix")
-    git(wt, "update-ref", publish.RESULT_REF, "HEAD")
     return wt
 
 
-def guard(wt, secrets=()):
-    return selfeval._guard(TREE, "someone/cool-plugin", wt, publish.BASE_REF, publish.RESULT_REF, list(secrets))
+@pytest.fixture(autouse=True)
+def no_hub(monkeypatch):
+    """Tests run on GitHub Actions too, where the hub would be this repository."""
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+
+
+def guard(secrets=()):
+    return selfeval.public_guard("someone/cool-plugin", "someone/private-hub", list(secrets))
 
 
 def link(data, sha=SHA, checks=selfeval.Guard()):
@@ -270,26 +253,35 @@ def test_url_falls_back_for_untrusted_values(change):
 
 
 def test_url_drops_findings_to_fit_then_opens_the_blank_form(monkeypatch):
-    one = link(STATS)
+    one = link(STATS) + quote_plus(f"\n{selfeval.LEFT_OUT_LINK[:-1]}: 1 more finding]")
     monkeypatch.setattr(selfeval, "MAX_URL", len(one))
     assert link({**STATS, "findings": [PUBLIC, PUBLIC]}) == one
     monkeypatch.setattr(selfeval, "MAX_URL", len(selfeval.REPORT_FORM))
     assert link(STATS) == selfeval.REPORT_FORM
 
 
-def test_link_drops_whole_findings_from_the_last_then_the_timeline_then_rows(monkeypatch, plugin):
+def test_link_drops_whole_findings_from_the_last_then_the_timeline_then_rows(monkeypatch):
     data = {**STATS, "timeline": [event()],
             "findings": [{**PUBLIC, **{key: f"{text} {n}" for key, text in FIELDS.items()}} for n in "ABC"]}
-    seen = []
-    while (url := link(data, checks=guard(plugin))) != selfeval.REPORT_FORM:
+    seen, marker = [], selfeval.LEFT_OUT_LINK
+    while (url := link(data, checks=guard())) != selfeval.REPORT_FORM:
         assert len(url) <= selfeval.MAX_URL
         query = parse_qs(urlsplit(url).query)
         shown = ["".join(n for n in "ABC" if f"{text} {n}" in details(url, key)) for key, text in FIELDS.items()]
         assert len(set(shown)) == 1, shown  # Finding N is in all three boxes or none
         for i, n in enumerate(shown[0], 1):
             assert f"Finding {i} (review, routing, #review): {TEXT} {n}" in details(url)
-        seen.append((shown[0], "Attempt 1" in details(url), len(query.get("findings", [""])[0].splitlines()),
-                     "factory_sha" in query))
+        rows = query.get("findings", [""])[0].splitlines()
+        listed = [row for row in rows if row.startswith("review |")]
+        # What was cut leaves a marker: each listed finding's texts, the timeline, the rows.
+        if cut := [str(i) for i in range(len(shown[0]) + 1, len(listed) + 1)]:
+            line = f"Finding{'s' * (len(cut) > 1)} {', '.join(cut)}: {marker}"
+            assert all(details(url, key).endswith(line) for key in FIELDS)
+        if "factory_sha" in query and "Attempt 1" not in details(url):
+            assert details(url).startswith(marker)
+        if listed and len(listed) < 3:
+            assert rows[-1] == f"{marker[:-1]}: {3 - len(listed)} more finding{'s' * (len(listed) == 1)}]"
+        seen.append((shown[0], "Attempt 1" in details(url), len(listed), "factory_sha" in query))
         assert "title" in query
         monkeypatch.setattr(selfeval, "MAX_URL", len(url) - 1)
     assert seen == [("ABC", True, 3, True), ("AB", True, 3, True), ("A", True, 3, True), ("A", False, 3, True),
@@ -297,10 +289,10 @@ def test_link_drops_whole_findings_from_the_last_then_the_timeline_then_rows(mon
                     ("", False, 0, False)]
 
 
-def test_link_counts_the_encoded_length_of_non_ascii_text(monkeypatch, plugin):
+def test_link_counts_the_encoded_length_of_non_ascii_text(monkeypatch):
     text = "\u2019\u2014 " * 80  # 3 characters, 19 once URL-encoded
     data = {**STATS, "findings": [{**PUBLIC, **dict.fromkeys(selfeval.PUBLIC_FIELDS, text)}] * selfeval.MAX_FINDINGS}
-    url, query = selfeval.report_link(data, TREE, SHA, guard(plugin))
+    url, query = selfeval.report_link(data, TREE, SHA, guard())
     assert len(url) <= selfeval.MAX_URL and len(urlsplit(url).query) > 3000
     assert {details(url, key).count("Finding ") for key in selfeval.PUBLIC_FIELDS} == {query["observed"].count("Finding ")}
 
@@ -570,55 +562,99 @@ def test_provenance_omission_is_logged(monkeypatch, capsys):
     assert "Provenance marker omitted: invalid factory provenance: base_sha" in capsys.readouterr().out
 
 
-def test_text_check_passes_an_honest_text(plugin):
-    checks = guard(plugin)
-    assert checks.problem(TEXT) == ""
-    # "comment" is a changed file's name here, and an ordinary word; the setting is a term of design.md.
-    assert checks.problem("A comment on attempt(s) 2 and 3 came from `FACTORY_REVIEWER` and/or the coder.") == ""
-    for phrase in ("CI/CD", "I/O", "and/or", "Claude/Codex", "5h/7d", "main/master", "+43/-38 -> +167/-50",
-                   "263.x", "2026.3", "e.g.", "i.e.", "resources", "GitHub", "annotator", "settings",
-                   "color settings page", "The class is here.", "irrelevantword"):
-        assert checks.problem(phrase) == "", phrase
-    design = (TREE / "docs" / "design.md").read_text(encoding="utf-8")
-    for term in re.findall(r"`[^`\n]+`", design):
-        assert checks.problem(term) == "", term
-
-
-@pytest.mark.parametrize("text, reason", [
-    ("x" * 801, "over 800 characters"), ("x " * 320 + "coolplugin", "names the plugin"),
-    ("two\nlines", "plain text"), ("zero\u200bwidth", "plain text"), ("\u0421yrillic", "plain text"), ("\x1b[31m", "plain text"),
-    ("the value hunter2hunter2hunter2 leaked", "secret"), ("token ghp_0123456789abcdefghijABCDEFGHIJ", "secret"),
-    ("the known pass-phrase-of-the-run", "secret"),
-    ("ask me@example.com", "mention"), ("ping @someone-else", "mention"),
-    ("see https://example.com", "link"), ("see www.example", "link"),
-    ("```code```", "code"), ("calls `getUserData` twice", "code"), ("it calls foo(1)", "code"), ("a <b>tag</b>", "code"),
-    ("[text](link)", "code"), ("an unpaired ` mark", "code"), ("see #12", "code"),
-    ("*odd*", "code"), ("_odd_ ", "code"), ("[a](b)", "code"),
-    ("in src/main", "path"), ("in /opt/tool", "path"), ("in some\\folder", "path"), ("edited Main.java", "path"),
-    ("at example.com", "path"), ("in a/b/c", "path"),
-    ("x.io", "path"), ("www.x.org", "link"), ("evil.example", "path"), ("evil-263.x", "path"),
-    ("by Someone", "names the plugin"), ("the cool plugin failed", "names the plugin"), ("COOL-PLUGIN", "names the plugin"),
-    ("the jdcrannotator class", "names the plugin"), ("the JDCR package", "names the plugin"),
-    ("the acme code", "names the plugin"), ("the OldHelperType", "names the plugin"),
-    ("Xylophonic", "names the plugin"), ("Kestral", "names the plugin"), ("Quokka? Moon!", "names the plugin"),
-    ("++", "names the plugin"),
-    ("lowerbeacon", "names the plugin"), ("Balera", "names the plugin"), ("BALERAs", "names the plugin"),
-    ("Innersignal", "names the plugin"), ("Annotatedbeacon", "names the plugin"),
-    ("Jdcr Annotator", "names the plugin"), ("JdcrAnnotators", "names the plugin"),
-    ("JdcrAnnotator_impl", "names the plugin"), ("ColorSettingsPage", "names the plugin"),
-    ("COOL__\u2013 \u2014PLUGIN", "names the plugin"), ("coolplugin", "names the plugin"),
+@pytest.mark.parametrize("text", [
+    TEXT, CAUSE, PROPOSAL,
+    "`ReadAction.nonBlocking(...)` returned null, so `a && b` -> c; see `CoroutineScope.launch {}`.",
+    "The coder edited src/main/kotlin/Foo.kt and plugin.xml (i.e. 2 files), then ran ./gradlew verifyPlugin.",
+    "Builds 263.x and 2026.3 differ: x * y <= z, a | b, #review, [rule], _private_, ~ and \\ stay.",
+    "Unicode stays: caf\u00e9, \u00fcber, \u03c0 \u2248 3.14, \u65e5\u672c\u8a9e, \u2014 \u2018quotes\u2019 \U0001f600.",
+    "Commits 0123abc, 0123456789abcdef and " + "0123456789" * 4 + " stay, as does " + "ab" * 32 + ".",
+    "Identifiers stay: Base64EncodedValue123, intellij-platform-gradle-plugin-2-x, kotlin_stdlib_jdk8_version.",
+    "A mention @someone-else, a link https://example.com/a?b=c and me@example.com stay for the reviewer.",
 ])
-def test_text_check_rejects(plugin, text, reason):
-    assert reason in guard(plugin, ["pass-phrase-of-the-run"]).problem(text)
+def test_guard_keeps_technical_prose(text):
+    assert guard().clean([text]) == [text]
 
 
-@pytest.mark.parametrize("length", [611, 755, 800])
-def test_text_check_passes_an_overshoot_of_the_prompts_target(plugin, length):
-    assert guard(plugin).problem(("word " * 160)[:length]) == ""
+@pytest.mark.parametrize("text, cleaned", [
+    ("the known pass-phrase-of-the-run leaked", "the known [redacted] leaked"),
+    ("a known hex " + "fe" * 20 + " too", "a known hex [redacted] too"),
+    ("token ghp_0123456789abcdefghijABCDEFGHIJ here", "token [redacted] here"),
+    ("value Xy7Qp2Lm9Rt4Vb8Nc1Kd6Ws3Ja5 here", "value [redacted] here"),
+    ("see https://github.com/someone/cool-plugin/pull/3.", "see https://github.com/[redacted]/pull/3."),
+    ("in Someone / Cool-Plugin and someone/private-hub", "in [redacted] and [redacted]"),
+    ("the private-hub repo, cool-plugin and src/private-hub/a.py stay",
+     "the private-hub repo, cool-plugin and src/private-hub/a.py stay"),
+    ("two\nlines\r\n\n\n\nkept", "two\nlines\n\nkept"),
+    ("bidi \u202egnp.exe\u202c, zero\u200bwidth, tag\U000e0041 and \x1b[31m gone", "bidi gnp.exe, zerowidth, tag and [31m gone"),
+    ("a\ttab  and   spaces", "a tab and spaces"),
+])
+def test_guard_redacts_in_place_and_removes_invisible_characters(text, cleaned):
+    assert guard(["pass-phrase-of-the-run", "fe" * 20]).clean([text]) == [cleaned]
 
 
-def test_stats_file_drops_whole_findings_from_the_last_to_stay_readable(monkeypatch, tmp_path, plugin):
-    text = "\u2019" * selfeval.MAX_PUBLIC_FIELD
+def test_guard_shortens_at_a_sentence_then_a_word_with_an_ellipsis():
+    limit, ellipsis = selfeval.MAX_PUBLIC_TEXT, selfeval.ELLIPSIS
+    assert selfeval.PUBLIC_TEXT_TARGET == 400 and limit == 700
+    sentences = "This is one sentence of the text. " * 30
+    cut = selfeval.shorten(sentences)
+    assert len(cut) <= limit and cut.endswith(f"text. {ellipsis}") and cut.count("sentence") == len(cut) // 34
+    words = "word " * 200
+    assert selfeval.shorten(words) == "word " * 139 + "word" + ellipsis
+    assert selfeval.shorten("x" * 800) == "x" * (limit - 1) + ellipsis
+    assert selfeval.shorten("y" * limit) == "y" * limit
+    assert [len(t) for t in guard().clean([sentences, words, "z" * 900])] == [len(cut), limit, limit]
+
+
+def test_a_secret_or_name_split_across_fields_is_redacted_in_each():
+    observed, cause, proposal = guard(["pass-phrase-of-the-run"]).clean(
+        ["The log showed pass-phrase", "-of-the-run in the output, from someone/", "cool-plugin."])
+    assert (observed, cause, proposal) == ("The log showed [redacted]", "[redacted] in the output, from [redacted]",
+                                           "[redacted].")
+    first, second = guard().clean(["The log showed Xy7Qp2Lm9Rt4V", "b8Nc1Kd6Ws3Ja5 in the output."])
+    assert (first, second) == ("The log showed [redacted]", "[redacted] in the output.")
+    finding = selfeval.PublicFinding(**{**PUBLIC, **FIELDS, "observed": "From someone/", "cause": "cool-plugin."})
+    (lead,), (cleaned,) = selfeval.clean_findings([finding], guard(), "The explanation.")
+    assert lead == "The explanation." and (cleaned.observed, cleaned.cause) == ("From [redacted]", "[redacted].")
+
+
+def test_a_split_match_stops_at_the_texts_it_spans():
+    sha, token = "0123456789abcdef" * 2 + "01234567", "ghp_0123456789abcdefghijABCDEFGHIJ"
+    # An unrelated next text neither hides a name nor joins a token.
+    assert guard().clean(["From someone/co", "ol-plugin", "Fix it"]) == ["From [redacted]", "[redacted]", "Fix it"]
+    assert guard().clean(["The cause: Reason", f"{token} leaked"]) == ["The cause: Reason", "[redacted] leaked"]
+    assert guard().clean([f"Fixed in {sha}", "Next step: verify."]) == [f"Fixed in {sha}", "Next step: verify."]
+    assert guard().clean(["someone/cool-plugin", "Next"]) == ["[redacted]", "Next"]
+    assert guard().clean([f"leaked {token}", "Next step"]) == ["leaked [redacted]", "Next step"]
+    # Split secrets still match, the known one whatever it looks like.
+    assert guard().clean(["token ghp_0123456789", "abcdefghijABCDEFGHIJ here"]) == ["token [redacted]",
+                                                                                   "[redacted] here"]
+    assert guard(["fe" * 20]).clean(["hex " + "fe" * 10, "fe" * 10 + "Next"]) == ["hex [redacted]", "[redacted]Next"]
+    assert guard().clean(["a Xy7Qp2Lm9", "Rt4Vb8N", "c1Kd6Ws3Ja5 b"]) == ["a [redacted]", "[redacted]", "[redacted] b"]
+
+
+def test_a_multiline_text_keeps_its_words_whole():
+    text = "The coder edited\nPluginStartupActivity across\ntwo lines, then\nverification failed."
+    assert guard().clean([text, "Next: check the\nwording."]) == [text, "Next: check the\nwording."]
+
+
+@pytest.mark.parametrize("text, cleaned", [
+    ("\u00e9someone/cool-plugin\u00e9", "\u00e9[redacted]\u00e9"),
+    ("\u306fsomeone/private-hub\u306f", "\u306f[redacted]\u306f"),
+    ("\u00absomeone/cool-plugin\u00bb", "\u00ab[redacted]\u00bb"),
+])
+def test_names_next_to_unicode_letters_are_redacted(text, cleaned):
+    assert guard().clean([text]) == [cleaned]
+
+
+def test_a_guard_without_repositories_still_redacts_secrets():
+    checks = selfeval.public_guard("not a repo", "", ["pass-phrase-of-the-run"])
+    assert checks.repos == ()
+    assert checks.clean(["pass-phrase-of-the-run in someone/cool-plugin"]) == ["[redacted] in someone/cool-plugin"]
+
+
+def test_stats_file_marks_whole_findings_left_out_from_the_last_to_stay_readable(monkeypatch, tmp_path, plugin):
+    text = "\u2019" * selfeval.MAX_PUBLIC_TEXT
     findings = [selfeval.Finding(**{**PRIVATE, **dict.fromkeys(selfeval.PUBLIC_FIELDS, text)})] * selfeval.MAX_FINDINGS
     state = {"status": "escalated", "worktree": str(plugin), "history": ["x"],
              "timeline": [event()] * selfeval.MAX_EVENTS}
@@ -628,7 +664,8 @@ def test_stats_file_drops_whole_findings_from_the_last_to_stay_readable(monkeypa
     units = [tuple(f[key] for key in selfeval.PUBLIC_FIELDS) for f in saved]
     kept = units.count((text,) * 3)
     assert len(path.read_bytes()) <= selfeval.MAX_STATS_BYTES
-    assert 0 < kept < len(findings) and units == [(text,) * 3] * kept + [("",) * 3] * (len(findings) - kept)
+    assert 0 < kept < len(findings)
+    assert units == [(text,) * 3] * kept + [(selfeval.LEFT_OUT_FILE,) * 3] * (len(findings) - kept)
 
 
 def test_evaluator_prompt_asks_for_the_target_length(monkeypatch, tmp_path):
@@ -637,72 +674,8 @@ def test_evaluator_prompt_asks_for_the_target_length(monkeypatch, tmp_path):
             evaluation=lambda spec, prompt, timeout: prompts.append(prompt)
             or selfeval.Evaluation(no_actionable_finding=True, findings=[]))
     prompt = " ".join(prompts[0].split())
-    assert "at most 300 characters" in prompt and "500 characters" not in prompt
+    assert "at most 400 characters; a longer one is shortened" in prompt and "rules is dropped" not in prompt
     assert all(f"- {key}:" in prompt for key in selfeval.PUBLIC_FIELDS) and "public_text" not in prompt
-
-
-@pytest.mark.parametrize("bad", ["observed", "cause", "proposal"])
-def test_each_public_field_is_checked_on_its_own(plugin, bad):
-    finding = selfeval.PublicFinding(**{**PUBLIC, **FIELDS, bad: "The JdcrAnnotator grew."})
-    checked, reasons = selfeval.check_finding(finding, guard(plugin))
-    assert reasons == {bad: "it names the plugin or something in it"}
-    assert checked.model_dump() == {**PUBLIC, **FIELDS, bad: ""}
-
-
-def test_fields_are_checked_together_for_a_split_name_or_their_length(plugin):
-    # The repository is cool-plugin.
-    split = selfeval.PublicFinding(**{**PUBLIC, **FIELDS, "observed": "The run was slow for the cool",
-                                      "cause": "Plugin rules weren't clear."})
-    checks = guard(plugin)
-    assert checks.problem(split.observed) == checks.problem(split.cause) == ""
-    checked, reasons = selfeval.check_finding(split, checks)
-    assert set(reasons) == set(selfeval.PUBLIC_FIELDS) and not any(getattr(checked, k) for k in selfeval.PUBLIC_FIELDS)
-    assert reasons["proposal"] == "together with the other fields, it names the plugin or something in it"
-    long = selfeval.PublicFinding(**{**PUBLIC, **dict.fromkeys(selfeval.PUBLIC_FIELDS, "word " * 99 + "end.")})
-    assert selfeval.check_finding(long, checks) == (long, {})  # 1500 together: only each field has a limit
-    over = selfeval.PublicFinding(**{**PUBLIC, **FIELDS, "cause": "x" * (selfeval.MAX_PUBLIC_FIELD + 1)})
-    assert selfeval.check_finding(over, checks)[1] == {"cause": "it is over 500 characters"}
-    assert checks.problem("word " * 159 + "end.") == ""  # pr_eval's explanation keeps its 800
-
-
-def test_a_secret_split_inside_a_word_across_fields_is_caught(plugin):
-    split = selfeval.PublicFinding(**{**PUBLIC, **FIELDS, "observed": "The log showed pass-phrase",
-                                      "cause": "-of-the-run in the output."})
-    checks = guard(plugin, ["pass-phrase-of-the-run"])
-    assert checks.problem(split.observed) == checks.problem(split.cause) == ""
-    checked, reasons = selfeval.check_finding(split, checks)
-    assert reasons == dict.fromkeys(selfeval.PUBLIC_FIELDS, "together with the other fields, it may hold a secret")
-    assert not any(getattr(checked, k) for k in selfeval.PUBLIC_FIELDS)
-    unknown = selfeval.PublicFinding(**{**PUBLIC, **FIELDS, "observed": "The log showed abcdefghij12345",
-                                        "cause": "klmnopqrst67890 in the output."})
-    plain = guard(plugin)
-    assert plain.problem(unknown.observed) == plain.problem(unknown.cause) == ""
-    checked2, reasons2 = selfeval.check_finding(unknown, plain)
-    assert reasons2 == dict.fromkeys(selfeval.PUBLIC_FIELDS, "together with the other fields, it may hold a secret")
-    assert not any(getattr(checked2, k) for k in selfeval.PUBLIC_FIELDS)
-
-
-def test_text_check_fails_closed_without_the_plugins_names(tmp_path, plugin):
-    git(plugin, "update-ref", "-d", publish.BASE_REF)
-    for checks in (selfeval.Guard(), guard(None), guard(plugin), guard(tmp_path)):
-        assert "couldn't be listed" in checks.problem(TEXT)
-
-
-@pytest.mark.parametrize("cap", ["MAX_NAMES_DIFF", "MAX_NAMES"])
-def test_name_caps_fail_closed(monkeypatch, plugin, cap):
-    monkeypatch.setattr(selfeval, cap, 100 if cap == "MAX_NAMES_DIFF" else 2)
-    assert "couldn't be listed" in guard(plugin).problem(TEXT)
-
-
-def test_blank_lines_in_changed_blob_take_linear_time(monkeypatch, tmp_path):
-    def output(_checkout, args, _limit, _timeout, _env):
-        return {"merge-base": b"a" * 40 + b"\n", "diff": b"A\0Example.kt\0",
-                "cat-file": b"\n" * 200_000 + b"package quietbeacon\n"}[args[0]]
-
-    monkeypatch.setattr(selfeval, "_git_output", output)
-    start = selfeval.time.monotonic()
-    assert "quietbeacon" in selfeval._changed_names(tmp_path, "base", "head")
-    assert selfeval.time.monotonic() - start < 5
 
 
 def test_timeline_is_typed_and_hides_a_custom_command():
@@ -785,42 +758,43 @@ def test_evaluator_gets_every_reviews_concerns_under_a_cap(monkeypatch, tmp_path
     assert "committed +43/-38 lines" in prompts[0]
 
 
-def test_private_summary_shows_the_links_text_and_why_one_was_left_out(monkeypatch, tmp_path, plugin):
+def test_private_summary_shows_the_links_cleaned_text(monkeypatch, tmp_path, plugin):
     findings = [selfeval.Finding(**{**PRIVATE, "counterfactual": "</pre> @all **x**", **FIELDS, **change})
-                for change in ({}, {"observed": "The JdcrAnnotator grew."}, {"cause": "y" * 600})]
+                for change in ({}, {"observed": "The someone/cool-plugin build grew."}, {"cause": "y" * 800})]
     state = {"status": "escalated", "worktree": str(plugin), "timeline": [event()], "history": ["x"]}
     out, path = deliver(monkeypatch, tmp_path, state, evaluation=lambda *a: selfeval.Evaluation(
         no_actionable_finding=False, findings=findings))
     md = (out / "retro.md").read_text(encoding="utf-8")
     stats = json.loads(path.read_text(encoding="utf-8"))
     assert [[f[key] for key in selfeval.PUBLIC_FIELDS] for f in stats["findings"]] == [
-        [TEXT, CAUSE, PROPOSAL], ["", CAUSE, PROPOSAL], [TEXT, "", PROPOSAL]]
-    assert "Its public observed text was left out: it names the plugin" in md
-    assert "Its public cause text was left out: it is over 500 characters" in md
+        [TEXT, CAUSE, PROPOSAL], ["The [redacted] build grew.", CAUSE, PROPOSAL],
+        [TEXT, "y" * (selfeval.MAX_PUBLIC_TEXT - 1) + selfeval.ELLIPSIS, PROPOSAL]]
+    assert "left out" not in md
     url = md.rsplit("(", 1)[1].split(")")[0]
     assert TEXT in details(url) and selfeval.html.escape(details(url)) in md
     assert details(url, "cause").count(CAUSE) == 2 and details(url, "proposal").count(PROPOSAL) == 3
-    assert "JdcrAnnotator" not in md and "&lt;/pre&gt; @all" in md and md.count("</pre>") == 4
+    assert "cool-plugin" not in md and "&lt;/pre&gt; @all" in md and md.count("</pre>") == 4
 
 
-def test_publish_rechecks_a_tampered_stats_file(monkeypatch, tmp_path, plugin):
+def test_publish_recleans_a_tampered_stats_file(monkeypatch, tmp_path):
     (tmp_path / "publish-intent.json").touch()
     path = tmp_path / selfeval.STATS_FILE
     monkeypatch.setattr(publish, "factory_sha", lambda tree: SHA)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "someone/private-hub")
 
     def carried(**change):
         path.write_text(json.dumps({**STATS, "timeline": [event()], **change}), encoding="utf-8")
-        return details(selfeval.comment_url(tmp_path, TREE, "someone/cool-plugin", plugin))
+        return details(selfeval.comment_url(tmp_path, TREE, "someone/cool-plugin"))
 
-    finding = lambda text: [{**PUBLIC, **FIELDS}, {**PUBLIC, "observed": text}]
-    for bad_text in ("Look at JdcrAnnotator", "Look at @all"):
-        text = carried(findings=finding(bad_text))
-        assert "Attempt 1" in text and TEXT in text and "Finding 2" not in text
+    text = carried(findings=[{**PUBLIC, **FIELDS}, {**PUBLIC, "observed": "Look at someone/cool-plugin and someone/private-hub"
+                                                                          "\u202e, with `JdcrAnnotator`."}])
+    assert "Attempt 1" in text and TEXT in text
+    assert "Finding 2 (review, routing, #review): Look at [redacted] and [redacted], with `JdcrAnnotator`." in text
     assert "Attempt 1 (claude;" in carried(timeline=[event(coder="claude:JdcrAnnotator:high")])
-    assert carried(findings=finding("x" * selfeval.MAX_STATS_BYTES)) == ""
+    assert carried(findings=[{**PUBLIC, "observed": "x" * selfeval.MAX_STATS_BYTES}]) == ""
 
 
-def test_hub_main_notifies_with_checked_report(monkeypatch, tmp_path, plugin):
+def test_hub_main_notifies_with_a_cleaned_report(monkeypatch, tmp_path):
     (tmp_path / "publish-intent.json").touch()
     stats = {**STATS, "timeline": [event()], "findings": [{**PUBLIC, **FIELDS}]}
     path = tmp_path / selfeval.STATS_FILE
@@ -831,20 +805,58 @@ def test_hub_main_notifies_with_checked_report(monkeypatch, tmp_path, plugin):
     monkeypatch.setenv("PLUGIN_REPO", "someone/cool-plugin")
     monkeypatch.setenv("STATUS", "escalated")
     monkeypatch.setenv("PR_URL", "https://github.com/someone/cool-plugin/pull/1")
-    assert hub.main(["notify", str(tmp_path), str(TREE), str(plugin)]) == 0
+    assert hub.main(["notify", str(tmp_path), str(TREE)]) == 0
     assert TEXT in details(calls[0][-2].split("[Report a factory run](")[1].split(")")[0])
+    assert hub.main(["notify", str(tmp_path), str(TREE), "extra"]) == 2
 
     monkeypatch.setenv("STATUS", "handed_over")
     assert hub.main(["notify"]) == 0
     assert "@someone" in calls[1][-2] and "Report a factory run" not in calls[1][-2]
-    path.write_text(json.dumps({**stats, "outcome": "handed_over", "stop": "handed_over"}), encoding="utf-8")
-    hand_over = details(selfeval.comment_url(tmp_path, TREE, "someone/cool-plugin", None))
-    assert "Attempt 1" in hand_over and "handed its paused pull request over" in hand_over and TEXT not in hand_over
 
 
-def test_comment_link_leaves_no_markdown_or_mention(plugin):
+@pytest.mark.parametrize("text, shown", [
+    ("ping @someone and @org/team, not me@example.com", "ping `@someone` and `@org/team`, not me@example.com"),
+    ("refs #12, gh-3, o/r#4 and o/r@abcdef1", "refs `#12`, `gh-3`, `o/r#4` and `o/r@abcdef1`"),
+    ("see https://github.com/o/r/issues/4#issuecomment-1.", "see `https://github.com/o/r/issues/4#issuecomment-1`."),
+    ("https://example.com/a#12 and src/factory/x.py stay", "https://example.com/a#12 and src/factory/x.py stay"),
+    ("keep `@Override` and ``a ` #1``, not @x", "keep `@Override` and ``a ` #1``, not `@x`"),
+    ("a `span over\n@two lines` then @x", "a `span over\n@two lines` then `@x`"),
+    ("one\n\n@two\n- #3 `open\n- close` @four", "one\n\n`@two`\n- `#3` \\`open\n- close\\` `@four`"),
+    ("an unpaired `@someone", "an unpaired \\``@someone`"),
+    ("`a`@x`b` and \\@y", "`a` `@x` `b` and \\\\`@y`"),
+    ("```kotlin\n@Test fun a() = #1\n```\nby @x", "```kotlin\n@Test fun a() = #1\n```\nby `@x`"),
+    ("cut:\n~~~\n@Test", "cut:\n~~~\n@Test\n~~~"),
+    ("\\# Heading stays <T> **x**", "\\# Heading stays \\<T> **x**"),
+    ("List<String> <!-- x --> \\<T> \\\\<T>", "List\\<String> \\<!-- x --> \\<T> \\\\\\<T>"),
+    ("<details>@x `<T>`\n```\n<T>\n```", "\\<details>`@x` `<T>`\n```\n<T>\n```"),
+    ("_@someone_, __@org/team__ and me_@example.com", "_`@someone`_, __`@org/team`__ and me_@example.com"),
+    ("_#12_ __gh-3__ _o/r#4_ _o/r@abcdef1_", "_`#12`_ __`gh-3`__ _`o/r#4`_ _`o/r@abcdef1`_"),
+    ("_o_x/r_y#4_ a_gh-3_b", "_`o_x/r_y#4`_ a_gh-3_b"),
+    ("a `code\n@x`", "a `code\n@x`"),
+    *((f"a `\n{indent}## @x `\n@y `", f"a \\`\n{indent}## `@x` \\`\n`@y` \\`")
+      for indent in ("", " ", "  ", "   ")),
+    ("a `\n>b` @x", "a \\`\n>b\\` `@x`"),
+    *((f"a `\n{line}\nb` @x", f"a \\`\n{line}\nb\\` `@x`")
+      for line in ("***", "___", "- - -", "_ _ _", "---", "--", "===")),
+])
+def test_neutralize_puts_only_references_in_code_spans(text, shown):
+    assert selfeval.neutralize(text) == shown
+    assert selfeval.neutralize(shown) == shown
+
+
+def test_the_form_neutralizes_each_findings_texts_and_keeps_paragraphs():
+    finding = {**PUBLIC, "observed": "Ask @someone about #12.\n\nThen stop.", "cause": "```\n@Test\n```",
+               "proposal": "Use `@JvmStatic`."}
+    url = link({**STATS, "findings": [finding]}, checks=guard())
+    assert details(url).endswith("): Ask `@someone` about `#12`.\n\nThen stop.")
+    assert details(url, "cause").endswith("):\n```\n@Test\n```")
+    assert details(url, "proposal").endswith("): Use `@JvmStatic`.")
+    _, fields = selfeval.fit_link({}, [], "", "Why: @someone")
+    assert fields["observed"] == "Why: `@someone`"
+
+
+def test_comment_link_leaves_no_markdown_or_mention():
     tricky = 'He said "stop) now" and it was odd.'
-    url = link({**STATS, "findings": [{**PUBLIC, **dict.fromkeys(selfeval.PUBLIC_FIELDS, tricky)}]},
-               checks=guard(plugin))
+    url = link({**STATS, "findings": [{**PUBLIC, **dict.fromkeys(selfeval.PUBLIC_FIELDS, tricky)}]}, checks=guard())
     assert all(tricky in details(url, key) for key in selfeval.PUBLIC_FIELDS)
     assert not set(url) & set('()[]<>*@`" ')

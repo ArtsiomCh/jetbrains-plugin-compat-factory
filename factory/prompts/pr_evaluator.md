@@ -16,23 +16,25 @@ first. For each, choose a stage, kind and confidence from the output schema. Cop
 one exact evidence pointer from below. In counterfactual, say briefly what factory behaviour could change and
 how it would address the cited event. It stays private.
 
-In explanation, tell the maintainer in one paragraph of 2 to 4 short sentences (about 50 to 70 words, aiming for
-at most $max_text characters) of plain English what people changed after the factory's last push or why the pull
-request was closed, as far as the evidence shows, and what that means for the factory.
+In explanation, tell the maintainer in one paragraph of 2 to 4 short sentences (aiming for at most $max_text
+characters; a longer one is shortened) of plain English what people changed after the factory's last push or
+why the pull request was closed, as far as the evidence shows, and what that means for the factory.
 
 Three fields explain each finding to people who may use the factory but can't see the plugin, its code or this
 pull request, and to a developer or coding agent who will change the factory from them alone. Write each in
-plain English, 1 to 3 short sentences (about 35 to 50 words, aiming for at most $max_field characters):
+plain English, 1 to 4 short sentences (aiming for at most $max_text characters; a longer one is shortened):
 - observed: what people did to the pull request, or what was wrong with it, as symptoms and outcomes.
 - cause: the factory rule, prompt, check or routing choice that allowed it, and why it fell short.
 - proposal: the concrete change to the factory (an instruction, a check, a budget or a workflow step) and
   briefly how to tell that it worked.
-Each field is checked and dropped on its own, so make each one understandable without the others.
+Make each field understandable without the others.
 
-In the explanation and these fields, describe the plugin's side only in general terms, such as "a cosmetic
-colour difference". Don't name the plugin, its owner, the private hub repository, or any of its files, packages,
-classes or functions. Don't include code, paths, file names, quotes, links, mentions or commit ids. A text that
-breaks these rules is dropped.
+In the explanation and these fields, be specific about the factory: name its rules, prompts, checks, platform
+APIs, settings and tools, with short inline code in backticks where that is clearer. Describe the plugin's own
+code only in general terms, such as "a cosmetic colour difference in one dialog". Don't name the plugin, its
+owner or repository, or the private hub repository, and leave out credentials, personal details, links and
+mentions. The explanation is posted on the pull request as plain text; the fields are reviewed by the
+maintainer before anything is published. The factory redacts known secrets and repository names.
 
 Factory rules and prompts
 

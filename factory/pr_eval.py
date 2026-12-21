@@ -3,11 +3,12 @@ in the three jobs of .github/workflows/compat-evaluate.yml, each with one kind o
 
     python -I -m factory.pr_eval gather <out dir>              # PLUGIN_REPO; GH_TOKEN (read), HUB_TOKEN, APP_SLUG
     python -I -m factory.pr_eval evaluate <gathered.json> <factory tree> <out dir>          # AI login, no GitHub
-    python -I -m factory.pr_eval comment <gathered.json> <evaluate's dir> <factory tree> <plugin checkout>
+    python -I -m factory.pr_eval comment <gathered.json> <evaluate's dir> <factory tree>
                                                                # PLUGIN_REPO; GH_TOKEN (write), no AI login
 
 gather's record is trusted: it alone names the PRs. evaluate's output is untrusted (a model read text anyone
-could write on the PR), so comment takes only explanations from it and checks them as publish does.
+could write on the PR), so comment takes only explanations from it, cleans them as publish does and posts
+them inert.
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ import os
 import re
 import stat
 import sys
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import get_args
@@ -63,7 +64,7 @@ class ApiError(EvalError):
 
 
 class PrEvaluation(selfeval.Evaluation):
-    explanation: str  # public, checked by selfeval.Guard like a finding's public fields
+    explanation: str  # public, cleaned by selfeval.Guard with the findings' public fields
 
 
 def _api(path: str, *, token: str = "GH_TOKEN", method: str = "GET", payload: dict | None = None):
@@ -372,11 +373,9 @@ def _evaluate_case(case: dict, tree: Path, value: str, secrets: list[str]) -> di
         return {"note": "Skipped because the evaluator is near its quota."}
     pointers, rules = selfeval._rules(tree)
     evidence = _evidence(case)
-    prompt = _prompt("pr_evaluator", "rules", "facts", "evidence", "max_findings", "max_text",
-                     "max_field").substitute(
+    prompt = _prompt("pr_evaluator", "rules", "facts", "evidence", "max_findings", "max_text").substitute(
         rules=rules[:24_000], facts=evidence["facts:1"], evidence=json.dumps(evidence, ensure_ascii=False),
-        max_findings=selfeval.MAX_FINDINGS, max_text=selfeval.PUBLIC_TEXT_TARGET,
-        max_field=selfeval.PUBLIC_FIELD_TARGET)
+        max_findings=selfeval.MAX_FINDINGS, max_text=selfeval.PUBLIC_TEXT_TARGET)
     try:
         result = selfeval._evaluate(spec, prompt, selfeval.TIMEOUT, PrEvaluation)
     except selfeval.RetroError as error:
@@ -435,76 +434,63 @@ def _load_evaluated(root: Path | None) -> dict:
         return {}
 
 
-def _has(checkout: Path, sha: str) -> bool:
-    return not run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=checkout, timeout=30)[0]
+# Model text in the App's comment shows as written and never acts: code spans stay (GitHub shows their content
+# literally); links, emails, mentions and issue or cross-repository references become code spans, so they
+# neither link nor notify; HTML and markdown punctuation is escaped. ASCII word characters: GitHub's names are
+# ASCII, so a letter such as é right before @name doesn't keep it from notifying. A backtick before a mention
+# outside a code span is an unmatched one, escaped below, so it doesn't protect the mention.
+_CODE_SPAN = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+_ACTIVE = re.compile(
+    rf"\b[a-z][a-z0-9+.-]*://\S+|\bwww\.\S+|[\w.+-]+@[\w-]+(?:\.[\w-]+)+|{selfeval.MENTION}"
+    rf"|{selfeval.CROSS_REFERENCE}", re.I | re.A)
+_MARKDOWN = re.compile(r"[\\`*_\[\]()#|~!<>&]")
 
 
-def _fetch(checkout: Path, number: int, required: tuple[str, ...], optional: tuple[str, ...] = ()) -> None:
-    """EvalError when the PR's head or a required commit can't be fetched. An optional one may be gone for
-    good (force-pushed away, then collected)."""
-    def fetch(ref: str) -> None:
-        rc, out, err = run(["git", "fetch", "-q", "--no-tags", "origin", ref], cwd=checkout, timeout=300)
-        if rc:
-            raise EvalError(f"couldn't fetch {ref} ({rc}): {' '.join(tail(out + err, 3).split())}")
+def _code(text: str) -> str:
+    fence = "`" * (max(map(len, re.findall("`+", text)), default=0) + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
 
-    # refs/pull/<n>/head is advertised on GitHub even after a merged or closed PR's branch is deleted.
-    fetch(f"refs/pull/{number}/head")
-    for sha in dict.fromkeys((*required, *optional)):
-        if _has(checkout, sha):
+
+def _prose(text: str) -> list[tuple[str, bool]]:
+    """text's pieces, each with whether it is a code span."""
+    out, at = [], 0
+    for m in _ACTIVE.finditer(text):
+        out += [(_MARKDOWN.sub(r"\\\g<0>", text[at:m.start()]), False), (_code(m[0]), True)]
+        at = m.end()
+    return [*out, (_MARKDOWN.sub(r"\\\g<0>", text[at:]), False)]
+
+
+def inert(text: str) -> str:
+    """text as one paragraph of markdown that shows it as written."""
+    text, pieces, at = " ".join(text.split()), [], 0
+    for m in _CODE_SPAN.finditer(text):
+        pieces += [*_prose(text[at:m.start()]), (m[0], True)]
+        at = m.end()
+    out, after_code = [], False
+    for piece, code in [*pieces, *_prose(text[at:])]:
+        if not piece:
             continue
-        try:
-            fetch(sha)
-        except EvalError:
-            if sha in required:
-                raise
-        if sha in required and not _has(checkout, sha):
-            raise EvalError(f"couldn't read {sha} after fetching it")
+        # Touching code spans' backticks would merge into one run.
+        out.append(f" {piece}" if code and after_code else piece)
+        after_code = code
+    text = "".join(out)
+    # Line-start markers a paragraph would otherwise open a list with.
+    return re.sub(r"^(?:([-+=])|([0-9]+)([.)]))", lambda m: f"\\{m[1]}" if m[1] else f"{m[2]}\\{m[3]}", text)
 
 
-def _guard(tree: Path, repo: str, checkout: Path, case: dict, secrets: list[str], hub: str = "") -> selfeval.Guard:
-    """Names from the PR's whole change, from the factory's part when its commits can still be read, and the
-    private hub's. EvalError when listing fails, so a later run retries; too many names stays a Guard that
-    passes no text."""
-    prov = case["provenance"]
-    final, pushed = (case["base_sha"], case["final_head"]), (prov["base_sha"], prov["head_sha"])
-    _fetch(checkout, case["number"], final, pushed)
-
-    def listed(base: str, head: str) -> selfeval.Guard:
-        guard = selfeval._guard(tree, repo, checkout, base, head, secrets)
-        if guard.names is None and not guard.overflow:
-            raise EvalError("couldn't list the plugin's names")
-        return guard
-
-    guard = listed(*final)
-    if guard.names is not None and all(_has(checkout, sha) for sha in pushed):
-        extra = listed(*pushed)
-        if extra.names is None:
-            return extra
-        guard = replace(guard, names=guard.names | extra.names, exact_names=guard.exact_names | extra.exact_names)
-    if guard.names is None:
-        return guard
-    hub_names = {"".join(selfeval._name_parts(part)) for part in hub.split("/")} - {""}
-    return replace(guard, names=guard.names | hub_names)
-
-
-def body(case: dict, raw, guard: selfeval.Guard, tree: Path) -> tuple[str | None, str]:
+def body(case: dict, raw, checks: selfeval.Guard, tree: Path) -> tuple[str | None, str]:
     """The comment (\"\" for nothing to say, None when there is no usable evaluation) and a note."""
     try:
         result = PrEvaluation.model_validate(raw["evaluation"])
     except (TypeError, KeyError, ValueError):
         return None, "no usable evaluation"
     pointers, _ = selfeval._rules(tree)
-    checked = [selfeval.check_finding(selfeval.PublicFinding.model_validate(
-        f.model_dump(exclude={"evidence_pointer", "counterfactual"})), guard)
-        for f in result.findings if f.rule_pointer in pointers]
-    findings = [f for f, _ in checked]
-    dropped = "".join(f" (finding {i} {key} left out: {why})"
-                      for i, (_, reasons) in enumerate(checked, 1) for key, why in reasons.items())
-    why = guard.problem(result.explanation) if result.explanation else "it is empty"
-    explanation = "" if why else result.explanation
-    generic = "; the change has too many names to list, so no model text can be posted" if guard.overflow else ""
+    findings = [selfeval.PublicFinding.model_validate(f.model_dump(exclude={"evidence_pointer", "counterfactual"}))
+                for f in result.findings if f.rule_pointer in pointers]
+    (explanation,), findings = selfeval.clean_findings(findings, checks, result.explanation)
     if not explanation and not findings:
-        return "", f"nothing to say (explanation left out: {why}){generic}"
+        return "", "nothing to say (no explanation and no findings)"
     prov = case["provenance"]
     fields = {"factory_sha": prov["factory_sha"], "mode": prov["mode"], "outcome": _outcome(case),
               "attempts": prov["attempts"]}
@@ -515,14 +501,13 @@ def body(case: dict, raw, guard: selfeval.Guard, tree: Path) -> tuple[str | None
     # The explanation leads the comment; in the report it would repeat Finding 1, so only without finding texts.
     texts = any(getattr(f, k) for f in findings for k in selfeval.PUBLIC_FIELDS)
     url, _ = selfeval.fit_link(fields, findings, "\n".join(facts(case)), "" if texts else explanation)
-    lead = explanation or (f"The factory's evaluation of how this PR ended found "
-                           f"{selfeval._count(len(findings), 'possible factory problem')}.")
+    lead = inert(explanation) if explanation else (f"The factory's evaluation of how this PR ended found "
+                                                   f"{selfeval._count(len(findings), 'possible factory problem')}.")
     text = [lead, "", f"[Report a factory problem]({url})."]
     if url != selfeval.REPORT_FORM:
         text[-1] += (" Opening the link sends the facts and explanations it carries to GitHub; nothing is "
                      "published until you submit the form.")
-    note = "commented" + (f" (explanation left out: {why})" if why else "") + dropped + generic
-    return "\n".join([*text, "", MARKER]), note
+    return "\n".join([*text, "", MARKER]), "commented"
 
 
 def _label(repo: str, number: int) -> None:
@@ -548,7 +533,7 @@ def _stale(repo: str, case: dict) -> str:
     return ""
 
 
-def comment(gathered: dict, untrusted: Path | None, tree: Path, checkout: Path, repo: str) -> list[str]:
+def comment(gathered: dict, untrusted: Path | None, tree: Path, repo: str) -> list[str]:
     """Comments and labels the PRs gather found. Returns the PRs that failed; an unlabelled PR is tried
     again on the next run while it is in the window."""
     if gathered.get("repo", "").lower() != repo.lower() or not REPO.fullmatch(repo):
@@ -557,14 +542,13 @@ def comment(gathered: dict, untrusted: Path | None, tree: Path, checkout: Path, 
     if not (bot := gathered.get("bot")):
         raise EvalError("the gathered record names no App bot")
     hub = gathered.get("hub") or os.environ.get("GITHUB_REPOSITORY", "")
-    results, secrets, failed = _load_evaluated(untrusted), transcripts.secret_values(), []
+    results, checks, failed = _load_evaluated(untrusted), selfeval.public_guard(repo, hub), []
     for case in gathered["cases"]:
         number = case["number"]
         try:
             text, note = "", ""
             if case["action"] == "evaluate":
-                guard = _guard(tree, repo, checkout, case, secrets, hub)
-                text, note = body(case, results.get(str(number)), guard, tree)
+                text, note = body(case, results.get(str(number)), checks, tree)
                 if text is None:
                     print(f"PR #{number}: left for a later run, {note}")
                     continue
@@ -572,7 +556,7 @@ def comment(gathered: dict, untrusted: Path | None, tree: Path, checkout: Path, 
             if text and any(_is_evaluation(item, bot)
                             for item in _pages(f"repos/{repo}/issues/{number}/comments", 3000)):
                 text, note = "", "already commented"
-            # After the slow listing above: as close to the writes as it can be.
+            # After the listing above: as close to the writes as it can be.
             if why := _stale(repo, case):
                 print(f"PR #{number}: skipped, {why}")
                 continue
@@ -624,12 +608,12 @@ def main(argv: list[str]) -> int:
                     file.write(markdown)
             else:
                 print(markdown)
-        elif argv[:1] == ["comment"] and len(argv) == 5:
+        elif argv[:1] == ["comment"] and len(argv) == 4:
             if os.environ.get(selfeval.SETTING) == "off":
                 print("Self-evaluation is off.")
                 return 0
             failed = comment(_read_gathered(Path(argv[1])), Path(argv[2]), Path(argv[3]).resolve(),
-                             Path(argv[4]).resolve(), os.environ.get("PLUGIN_REPO", ""))
+                             os.environ.get("PLUGIN_REPO", ""))
             if failed:
                 print(f"::error::couldn't finish PR(s) {', '.join(failed)}")
                 return 1

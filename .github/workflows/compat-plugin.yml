@@ -620,5 +620,4 @@ jobs:
           PR_URL: ${{ steps.publish.outputs.pr_url }}
           # off: no report link.
           FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
-        # The rebuilt repository: the report's texts are checked against the names in the pushed commits.
-        run: python -I -m factory.hub notify "$RUNNER_TEMP/untrusted" .factory "$RUNNER_TEMP/publish/plugin"
+        run: python -I -m factory.hub notify "$RUNNER_TEMP/untrusted" .factory

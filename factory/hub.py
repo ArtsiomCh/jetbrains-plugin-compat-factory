@@ -2,7 +2,7 @@
 maintainer's ping on a PR the run wrote. Runs in trusted jobs only.
 
     python -I -m factory.hub matrix plugins.yml [owner/name]   # $GITHUB_OUTPUT: matrix=<json>
-    python -I -m factory.hub notify [<run's output> <factory tree> <published checkout>]
+    python -I -m factory.hub notify [<run's output> <factory tree>]
                                       # STATUS, PR_URL, PLUGIN_REPO; comments with GH_TOKEN
 """
 from __future__ import annotations
@@ -73,7 +73,7 @@ def matrix(text: str, only: str = "") -> dict:
 
 
 def notify(repo: str, status: str, pr_url: str, *, retro_root: Path | None = None,
-           factory_tree: Path | None = None, checkout: Path | None = None) -> None:
+           factory_tree: Path | None = None) -> None:
     """Pings the plugin repo's owner on the PR: a mention notifies even without watching the repo. A
     personal account is assumed; an organisation's name pings nobody."""
     m = REPO.fullmatch(repo)
@@ -89,7 +89,7 @@ def notify(repo: str, status: str, pr_url: str, *, retro_root: Path | None = Non
         # The link is optional; the notification isn't.
         try:
             from .selfeval import comment_url
-            link = comment_url(retro_root, factory_tree, repo, checkout)
+            link = comment_url(retro_root, factory_tree, repo)
         except Exception:  # noqa: BLE001
             link = REPORT_FORM
         message += f" [Report a factory run]({link})."
@@ -112,8 +112,8 @@ def main(argv: list[str]) -> int:
             if out := os.environ.get("GITHUB_OUTPUT"):
                 with open(out, "a", encoding="utf-8") as f:
                     f.write(f"matrix={line}\n")
-        elif argv[:1] == ["notify"] and len(argv) in (1, 4):
-            retro = dict(zip(("retro_root", "factory_tree", "checkout"), map(Path, argv[1:])))
+        elif argv[:1] == ["notify"] and len(argv) in (1, 3):
+            retro = dict(zip(("retro_root", "factory_tree"), map(Path, argv[1:])))
             notify(os.environ.get("PLUGIN_REPO", ""), os.environ.get("STATUS", ""), os.environ.get("PR_URL", ""),
                    **retro)
         else:

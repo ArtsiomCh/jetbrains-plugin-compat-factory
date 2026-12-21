@@ -242,8 +242,8 @@ def test_retro_runs_after_compute_and_keeps_its_private_output_out_of_publish():
     assert upload["if"].startswith("${{ !cancelled() && steps.factory.outcome == 'success'") and "retro" not in upload["if"]
     notify = next(step for step in steps("publish") if step.get("name") == "Notify the maintainer")
     assert notify["env"]["FACTORY_SELF_EVAL"] == "${{ vars.FACTORY_SELF_EVAL }}"
-    # The report's texts are checked against the repository publish rebuilt, not compute's.
-    assert notify["run"].endswith('notify "$RUNNER_TEMP/untrusted" .factory "$RUNNER_TEMP/publish/plugin"')
+    # The report's texts are cleaned against the workflow's own repository input and hub, not compute's.
+    assert notify["run"].endswith('notify "$RUNNER_TEMP/untrusted" .factory')
     publish = next(step for step in steps("publish") if step.get("id") == "publish")
     assert '--repo "$RUNNER_TEMP/publish/plugin"' in publish["run"]
 
@@ -363,16 +363,16 @@ def test_evaluate_workflow_secret_split_and_job_wiring():
     assert "APP_PRIVATE_KEY" not in eval_text and "APP_CLIENT_ID" not in eval_text and "actions/checkout" not in eval_text
     assert "GATHERED_SHA" in eval_text
 
-    # 3. comment: GitHub write token (issues:write, pull-requests:write, contents:read), NO AI login, no plugin code execution
+    # 3. comment: GitHub write token (issues:write, pull-requests:write), NO AI login, no plugin code or checkout
     assert comment["environment"]["name"] == "factory-github"
-    assert comment["permissions"] == {"contents": "read"}
+    assert comment["permissions"] == {}
     comment_text = yaml.safe_dump(comment)
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in comment_text and "CODEX_AUTH_JSON" not in comment_text
     assert "GATHERED_SHA" in comment_text
-    for build in ("setup-java", "gradlew", "claude-code"):
+    for build in ("setup-java", "gradlew", "claude-code", "actions/checkout", "setup-git"):
         assert build not in comment_text
     comment_app = next(s for s in comment["steps"] if s.get("id") == "app")["with"]
-    assert comment_app["permission-issues"] == "write" and comment_app["permission-contents"] == "read"
+    assert comment_app["permission-issues"] == "write" and "permission-contents" not in comment_app
     assert comment_app["permission-pull-requests"] == "write"
 
     # Hub wiring: evaluate runs after run (even if run had no new build or was skipped via evaluate_only)

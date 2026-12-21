@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -21,10 +20,6 @@ SHA_C = "c" * 40
 SHA_D = "d" * 40
 SHA_E = "e" * 40
 RUN_ID = "1" * 32
-
-
-def _git(cwd: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
 def _prov(**overrides) -> publish.Provenance:
@@ -369,8 +364,8 @@ def test_evaluate_runs_model_and_filters_unknown_pointers(monkeypatch):
 
     out = pr_eval.evaluate({"version": 1, "repo": REPO, "cases": [_sample_case()]}, TREE, "auto")
     prompt = " ".join(prompts[0].split())
-    assert prompt.count("at most 450 characters") == 1 and prompt.count("at most 300 characters") == 1
-    assert "800 characters" not in prompt and "500 characters" not in prompt
+    assert prompt.count("at most 400 characters; a longer one is shortened") == 2
+    assert "rules is dropped" not in prompt and "is posted on the pull request as plain text" in prompt
     ev = out["results"]["5"]
     assert "Omitted 1 finding" in ev["note"]
     assert len(ev["evaluation"]["findings"]) == 1
@@ -379,72 +374,38 @@ def test_evaluate_runs_model_and_filters_unknown_pointers(monkeypatch):
 
 # ---------------------------------------------------------------- comment & Guard
 
-def _make_git_repo(tmp_path: Path, number: int = 5) -> tuple[Path, str, str]:
-    remote = tmp_path / "origin.git"
-    work = tmp_path / "work"
-    _git(tmp_path, "init", "--bare", str(remote))
-    _git(tmp_path, "clone", str(remote), str(work))
-    _git(work, "config", "user.name", "Test")
-    _git(work, "config", "user.email", "test@example.com")
-    src = work / "src" / "main" / "kotlin" / "com" / "acme" / "widget"
-    src.mkdir(parents=True)
-    f = src / "SecretGizmo.kt"
-    f.write_text("package com.acme.widget\nclass SecretGizmo { fun run() = 1 }\n", encoding="utf-8")
-    _git(work, "add", ".")
-    _git(work, "commit", "-m", "base")
-    base = _git(work, "rev-parse", "HEAD")
-    _git(work, "push", "-q", "origin", "HEAD:refs/heads/main")
-    f.write_text("package com.acme.widget\nclass SecretGizmo { fun run() = 2 }\n", encoding="utf-8")
-    _git(work, "add", ".")
-    _git(work, "commit", "-m", "change")
-    head = _git(work, "rev-parse", "HEAD")
-    _git(work, "push", "-q", "origin", f"{head}:refs/pull/{number}/head")
-    return work, base, head
-
-
-def test_comment_rechecks_public_text_posts_comment_and_labels(tmp_path, monkeypatch):
-    checkout, base, head = _make_git_repo(tmp_path)
+def test_comment_recleans_public_text_posts_comment_and_labels(monkeypatch):
     case = _sample_case(5, merged=True, action="evaluate")
-    case["base_sha"] = base
-    case["final_head"] = head
-    case["provenance"]["base_sha"] = base
-    case["provenance"]["head_sha"] = head
-
     # Also include a merged-unchanged PR #6 (label only, no comment)
     case_label = _sample_case(6, merged=True, action="label")
 
-    untrusted = tmp_path / "untrusted"
-    untrusted.mkdir()
     # AI output tries to inject an extra PR #999 (must be ignored: only gather's cases are processed)
-    # and puts a private class name ("SecretGizmo") in a finding's public_text (must be dropped by Guard).
-    evaluated = {
-        "version": 1,
-        "results": {
-            "5": {
-                "note": "Evaluated.",
-                "evaluation": {
-                    "no_actionable_finding": False,
-                    "explanation": "The maintainer added a small follow-up commit after the factory finished.",
-                    "findings": [{
-                        "stage": "fix", "kind": "missing_context", "rule_pointer": "docs/design.md#review",
-                        "confidence": "medium",
-                        "observed": "SecretGizmo needed an extra check.",
-                        "cause": "The fix rules miss runtime checks.", "proposal": "Ask for runtime checks.",
-                        "evidence_pointer": "commit:1", "counterfactual": "Private detail.",
-                    }],
-                },
+    # and puts the plugin repository in a finding's text (redacted in place by Guard).
+    results = {
+        "5": {
+            "note": "Evaluated.",
+            "evaluation": {
+                "no_actionable_finding": False,
+                "explanation": "The maintainer added a small follow-up commit to `SecretGizmo.run()`.",
+                "findings": [{
+                    "stage": "fix", "kind": "missing_context", "rule_pointer": "docs/design.md#review",
+                    "confidence": "medium",
+                    "observed": f"{REPO} needed an extra check in SecretGizmo.",
+                    "cause": "The fix rules miss runtime checks.", "proposal": "Ask for runtime checks.",
+                    "evidence_pointer": "commit:1", "counterfactual": "Private detail.",
+                }],
             },
-            "999": {
-                "note": "Evaluated.",
-                "evaluation": {
-                    "no_actionable_finding": True,
-                    "explanation": "Injected PR that gather never listed.",
-                    "findings": [],
-                },
+        },
+        "999": {
+            "note": "Evaluated.",
+            "evaluation": {
+                "no_actionable_finding": True,
+                "explanation": "Injected PR that gather never listed.",
+                "findings": [],
             },
         },
     }
-    (untrusted / pr_eval.EVALUATED).write_text(json.dumps(evaluated), encoding="utf-8")
+    monkeypatch.setattr(pr_eval, "_load_evaluated", lambda root: results)
 
     calls = []
 
@@ -455,69 +416,46 @@ def test_comment_rechecks_public_text_posts_comment_and_labels(tmp_path, monkeyp
 
     monkeypatch.setattr(pr_eval, "_api", fake_api)
     gathered = {"version": 1, "repo": REPO, "bot": BOT, "cases": [case, case_label]}
-    failed = pr_eval.comment(gathered, untrusted, TREE, checkout, REPO)
+    failed = pr_eval.comment(gathered, None, TREE, REPO)
     assert failed == []
 
     # PR #999 was never touched
     assert all("/999/" not in path for _, path, _ in calls)
 
-    # PR #5 got one comment + label, with SecretGizmo stripped from the report link
+    # PR #5 got one comment + label; the class name stays, the repository is redacted in the report link
     comment_calls = [(p, body) for m, p, body in calls if m == "POST" and p.endswith("/comments")]
     assert len(comment_calls) == 1
     assert comment_calls[0][0] == f"repos/{REPO}/issues/5/comments"
     posted = comment_calls[0][1]["body"]
-    assert "The maintainer added a small follow-up commit" in posted
-    assert "SecretGizmo" not in posted
-    assert pr_eval.MARKER in posted
-    assert "Report a factory problem" in posted
+    assert posted.startswith("The maintainer added a small follow-up commit to `SecretGizmo.run()`.")
+    query = _query(posted)
+    assert query["observed"].endswith("Finding 1 (fix, missing context, #review): [redacted] needed an extra check in "
+                                      "SecretGizmo.")
+    assert REPO not in posted and pr_eval.MARKER in posted and "Report a factory problem" in posted
 
     # Both PR #5 and PR #6 got the evaluated label
     label_calls = [p for m, p, body in calls if p.endswith("/labels") and "/issues/" in p]
     assert label_calls == [f"repos/{REPO}/issues/5/labels", f"repos/{REPO}/issues/6/labels"]
 
 
-def test_comment_drops_leaky_explanation_and_labels_silently_when_no_findings(tmp_path, monkeypatch):
-    checkout, base, head = _make_git_repo(tmp_path, 7)
+@pytest.mark.parametrize("explanation", ["", "\u202e\u200b \x1b"])
+def test_comment_labels_silently_when_there_is_nothing_to_say(monkeypatch, explanation):
     case = _sample_case(7, merged=False, action="evaluate")
-    case["base_sha"] = base
-    case["final_head"] = head
-    case["provenance"]["base_sha"] = base
-    case["provenance"]["head_sha"] = head
-
-    untrusted = tmp_path / "untrusted"
-    untrusted.mkdir()
-    evaluated = {
-        "version": 1,
-        "results": {
-            "7": {
-                "note": "Evaluated.",
-                "evaluation": {
-                    "no_actionable_finding": True,
-                    "explanation": "The maintainer closed this because SecretGizmo was replaced.",
-                    "findings": [],
-                },
-            },
-        },
-    }
-    (untrusted / pr_eval.EVALUATED).write_text(json.dumps(evaluated), encoding="utf-8")
-
+    results = {"7": {"note": "Evaluated.", "evaluation": {"no_actionable_finding": True, "explanation": explanation,
+                                                          "findings": []}}}
+    monkeypatch.setattr(pr_eval, "_load_evaluated", lambda root: results)
     calls = []
     monkeypatch.setattr(pr_eval, "_api", lambda path, **kw: calls.append((path, kw))
                         or (_live(case) if path.endswith("/pulls/7") else {}))
-    failed = pr_eval.comment({"version": 1, "repo": REPO, "bot": BOT, "cases": [case]}, untrusted, TREE, checkout, REPO)
+    failed = pr_eval.comment({"version": 1, "repo": REPO, "bot": BOT, "cases": [case]}, None, TREE, REPO)
     assert failed == []
-    # No comment posted (explanation dropped, no findings), but PR #7 IS labelled
+    # No comment posted (nothing left after cleaning, no findings), but PR #7 IS labelled
     assert not any(p.endswith("/comments") for p, _ in calls)
     assert any(p == f"repos/{REPO}/issues/7/labels" for p, _ in calls)
 
 
 def test_comment_leaves_pr_unlabelled_when_evaluation_missing(tmp_path, monkeypatch):
-    checkout, base, head = _make_git_repo(tmp_path, 8)
     case = _sample_case(8, merged=True, action="evaluate")
-    case["base_sha"] = base
-    case["final_head"] = head
-    case["provenance"]["base_sha"] = base
-    case["provenance"]["head_sha"] = head
 
     untrusted = tmp_path / "untrusted"
     untrusted.mkdir()
@@ -528,7 +466,7 @@ def test_comment_leaves_pr_unlabelled_when_evaluation_missing(tmp_path, monkeypa
 
     calls = []
     monkeypatch.setattr(pr_eval, "_api", lambda path, **kw: calls.append(path) or {})
-    failed = pr_eval.comment({"version": 1, "repo": REPO, "bot": BOT, "cases": [case]}, untrusted, TREE, checkout, REPO)
+    failed = pr_eval.comment({"version": 1, "repo": REPO, "bot": BOT, "cases": [case]}, untrusted, TREE, REPO)
     assert failed == []
     assert calls == []
 
@@ -542,13 +480,13 @@ def test_api_error_status_is_on_the_line_comment_logs(tmp_path, monkeypatch, cap
     assert str(error.value).splitlines()[0].endswith("failed (1, HTTP 403)")
 
     gathered = {"version": 1, "repo": REPO, "bot": BOT, "cases": [_sample_case(1, action="label")]}
-    assert pr_eval.comment(gathered, None, TREE, tmp_path, REPO) == ["1"]
+    assert pr_eval.comment(gathered, None, TREE, REPO) == ["1"]
     assert "HTTP 403" in capsys.readouterr().out
 
 
 def test_comment_refuses_mismatched_repo(tmp_path):
     with pytest.raises(pr_eval.EvalError, match="another repository"):
-        pr_eval.comment({"version": 1, "repo": "other/repo", "cases": []}, tmp_path, TREE, tmp_path, REPO)
+        pr_eval.comment({"version": 1, "repo": "other/repo", "cases": []}, tmp_path, TREE, REPO)
 
 
 @pytest.mark.parametrize("bot", [{}, {"bot": ""}])
@@ -557,7 +495,7 @@ def test_comment_writes_nothing_without_the_apps_login(tmp_path, monkeypatch, bo
     monkeypatch.setattr(pr_eval, "_api", lambda path, **kw: calls.append(path) or {})
     gathered = {"version": 1, "repo": REPO, "cases": [_sample_case(action="label")], **bot}
     with pytest.raises(pr_eval.EvalError, match="App bot"):
-        pr_eval.comment(gathered, None, TREE, tmp_path, REPO)
+        pr_eval.comment(gathered, None, TREE, REPO)
     assert calls == []
 
 
@@ -565,15 +503,16 @@ def test_main_comment_respects_off_switch(tmp_path, monkeypatch):
     monkeypatch.setenv(selfeval.SETTING, "off")
     called = []
     monkeypatch.setattr(pr_eval, "comment", lambda *a, **kw: called.append(a))
-    rc = pr_eval.main(["comment", str(tmp_path / "g.json"), str(tmp_path), str(TREE), str(tmp_path)])
+    rc = pr_eval.main(["comment", str(tmp_path / "g.json"), str(tmp_path), str(TREE)])
     assert rc == 0 and not called
+    monkeypatch.delenv(selfeval.SETTING)
+    assert pr_eval.main(["comment", str(tmp_path / "g.json"), str(tmp_path), str(TREE), str(tmp_path)]) == 2
 
 
 # ---------------------------------------------------------------- reruns, markers, counts, redaction
 
 def _run_comment(tmp_path, monkeypatch, case: dict, live: dict, comments: list[dict]) -> list[str]:
     """comment() on one case with a usable evaluation; returns the paths it wrote to."""
-    monkeypatch.setattr(pr_eval, "_guard", lambda *a: None)
     monkeypatch.setattr(pr_eval, "body", lambda *a: ("Explanation", "commented"))
     writes = []
 
@@ -585,7 +524,7 @@ def _run_comment(tmp_path, monkeypatch, case: dict, live: dict, comments: list[d
 
     monkeypatch.setattr(pr_eval, "_api", fake_api)
     gathered = {"version": 1, "repo": REPO, "bot": "compat-bot[bot]", "cases": [case]}
-    assert pr_eval.comment(gathered, None, TREE, tmp_path, REPO) == []
+    assert pr_eval.comment(gathered, None, TREE, REPO) == []
     return writes
 
 
@@ -711,32 +650,23 @@ def test_evaluate_redacts_every_model_text(monkeypatch):
     assert secret not in json.dumps(evaluated) + pr_eval._summary(gathered, evaluated)
 
 
-# ---------------------------------------------------------------- guard failures, hub name, listing cap
+# ---------------------------------------------------------------- cleaned and inert text, hub name
 
 def _fields(observed: str, cause: str = "The fix rules miss this case.",
             proposal: str = "Ask the coder to check it and test it.") -> dict:
     return {"observed": observed, "cause": cause, "proposal": proposal}
 
 
-def _evaluated_case(tmp_path, explanation: str, findings: tuple[str, ...] = ()):
-    """A real checkout, one case and evaluate's output for it."""
-    checkout, base, head = _make_git_repo(tmp_path)
-    case = _sample_case(5)
-    case["base_sha"], case["final_head"] = base, head
-    case["provenance"]["base_sha"], case["provenance"]["head_sha"] = base, head
-    untrusted = tmp_path / "untrusted"
-    untrusted.mkdir()
-    raw = {"evaluation": {
+def _evaluation(explanation: str, *findings: str | dict) -> dict:
+    return {"evaluation": {
         "no_actionable_finding": not findings, "explanation": explanation,
         "findings": [{"stage": "fix", "kind": "missing_context", "rule_pointer": "docs/design.md#review",
-                      "confidence": "low", **_fields(text), "evidence_pointer": "commit:1",
-                      "counterfactual": "Private."} for text in findings]}}
-    (untrusted / pr_eval.EVALUATED).write_text(json.dumps({"version": 1, "results": {"5": raw}}), encoding="utf-8")
-    return checkout, case, untrusted
+                      "confidence": "low", **(f if isinstance(f, dict) else _fields(f)),
+                      "evidence_pointer": "commit:1", "counterfactual": "Private."} for f in findings]}}
 
 
-def _comment_with_writes(monkeypatch, checkout, case, untrusted, hub=HUB):
-    posts = []
+def _comment_with_writes(monkeypatch, raw: dict, hub=HUB):
+    case, posts = _sample_case(5), []
 
     def fake_api(path, *, token="GH_TOKEN", method="GET", payload=None):
         if method == "POST":
@@ -745,17 +675,14 @@ def _comment_with_writes(monkeypatch, checkout, case, untrusted, hub=HUB):
         return [] if "/comments" in path else _live(case)
 
     monkeypatch.setattr(pr_eval, "_api", fake_api)
+    monkeypatch.setattr(pr_eval, "_load_evaluated", lambda root: {"5": raw})
     gathered = {"version": 1, "repo": REPO, "hub": hub, "bot": BOT, "cases": [case]}
-    return pr_eval.comment(gathered, untrusted, TREE, checkout, REPO), posts
+    return pr_eval.comment(gathered, None, TREE, REPO), posts
 
 
 def _body(explanation: str, *findings: str | dict, case: dict | None = None, guard=None):
-    raw = {"evaluation": {
-        "no_actionable_finding": not findings, "explanation": explanation,
-        "findings": [{"stage": "fix", "kind": "missing_context", "rule_pointer": "docs/design.md#review",
-                      "confidence": "low", **(f if isinstance(f, dict) else _fields(f)),
-                      "evidence_pointer": "commit:1", "counterfactual": "Private."} for f in findings]}}
-    return pr_eval.body(case or _sample_case(5), raw, guard or selfeval.Guard(frozenset()), TREE)
+    raw = _evaluation(explanation, *findings)
+    return pr_eval.body(case or _sample_case(5), raw, guard or selfeval.public_guard(REPO, HUB, []), TREE)
 
 
 def _query(comment: str) -> dict:
@@ -764,23 +691,25 @@ def _query(comment: str) -> dict:
     return {key: values[0] for key, values in parse_qs(urlsplit(url).query).items()}
 
 
-def test_body_notes_why_each_finding_field_was_left_out():
+def test_body_shortens_long_texts_with_an_ellipsis_instead_of_dropping_them():
     comment, note = _body("The maintainer added a commit.", "A missed case.",
-                          _fields("x" * 501, proposal="y" * 501))
-    assert note == ("commented (finding 2 observed left out: it is over 500 characters)"
-                    " (finding 2 proposal left out: it is over 500 characters)")
+                          _fields("x " * 400, proposal="y" * 801))
+    assert note == "commented"
     query = _query(comment)
-    assert "Finding 2 (fix, missing context, #review): The fix rules miss" in query["cause"]
-    assert "Finding 2" not in query["observed"] and "Finding 2" not in query["proposal"]
+    head = "Finding 2 (fix, missing context, #review): "
+    assert head + "x " * 349 + "x" + selfeval.ELLIPSIS in query["observed"]
+    assert head + "The fix rules miss" in query["cause"]
+    assert query["proposal"].endswith(head + "y" * (selfeval.MAX_PUBLIC_TEXT - 1) + selfeval.ELLIPSIS)
 
 
 def test_body_keeps_the_explanation_out_of_a_report_with_findings():
     lead = "word " * 159 + "lead."
     many = _fields("no: " * 120, "no: " * 120, "no: " * 120)  # ":" takes 3 characters in a URL
     comment, note = _body(lead, *[many] * selfeval.MAX_FINDINGS)
-    assert note == "commented" and comment.startswith(lead + "\n")
+    assert note == "commented" and comment.startswith(selfeval.shorten(lead.strip()) + "\n")
     query = _query(comment)
-    assert "lead." not in "".join(query.values()) and "Finding 5" not in query["observed"]
+    assert "lead." not in "".join(query.values()) and "Finding 5 (" not in query["observed"]
+    assert query["observed"].endswith(f": {selfeval.LEFT_OUT_LINK}")
     assert query["title"] == "[run report] compat · Missing context in fix attempts (#review)"
     assert [query["observed"].count(f"Finding {n} ") for n in (1, 2)] == [query["cause"].count(f"Finding {n} ")
                                                                          for n in (1, 2)]
@@ -796,13 +725,14 @@ def test_body_puts_the_explanation_in_observed_without_findings():
     assert "findings" not in query and "cause" not in query and "proposal" not in query
 
 
-def test_body_puts_the_explanation_in_observed_when_every_finding_text_was_dropped():
-    bad = "x" * 501
-    comment, note = _body("The maintainer replaced the change.", _fields(bad, bad, bad))
+def test_body_puts_the_explanation_in_observed_when_no_finding_has_text():
+    blank = "\u200b\u202e"  # nothing left once invisible characters are removed
+    comment, _ = _body("The maintainer replaced the change.", _fields(blank, blank, blank))
     query = _query(comment)
-    assert note.count("left out") == 3
     assert query["observed"].endswith("The maintainer replaced the change.")
     assert "findings" in query and "cause" not in query and "proposal" not in query
+    comment, _ = _body("The maintainer replaced the change.", _fields(blank))
+    assert _query(comment)["observed"].endswith(f"Finding 1 (fix, missing context, #review): {selfeval.NO_TEXT}")
 
 
 def test_body_carries_review_rounds_and_the_target_build_but_never_the_hub_run():
@@ -824,76 +754,71 @@ def test_body_takes_review_rounds_from_the_run_end_comment_for_an_older_marker()
     assert "Outcome of the run that published it last: pr_opened." in pr_eval._evidence(case)["facts:1"]
 
 
-def test_body_drops_a_name_split_across_a_findings_fields(tmp_path):
-    checkout, base, head = _make_git_repo(tmp_path)
-    case = _sample_case(5)
-    case["base_sha"], case["final_head"] = base, head
-    case["provenance"]["base_sha"], case["provenance"]["head_sha"] = base, head
-    guard = pr_eval._guard(TREE, REPO, checkout, case, [], HUB)
-    # The repository is demo-plugin: each half passes alone.
-    alone = _fields("The coder missed a check for the demo", "Plugin rules did not cover that case.")
-    assert all(guard.problem(text) == "" for text in alone.values())
-    comment, note = _body("The maintainer added a commit.", alone, case=case, guard=guard)
-    assert "finding 1 observed left out: together with the other fields, it names the plugin" in note
-    assert "finding 1 cause left out: together with the other fields" in note
-    assert "finding 1 proposal left out: together with the other fields" in note
-    assert "for+the+demo" not in comment and "Plugin+rules" not in comment
-    _, note = _body("The maintainer added a commit.", _fields("A SecretGizmo check was missing."), case=case,
-                    guard=guard)
-    assert note == "commented (finding 1 observed left out: it names the plugin or something in it)"
+def test_body_redacts_a_repository_split_across_a_findings_fields():
+    comment, note = _body("The maintainer added a commit.",
+                          _fields("The coder missed a check in owner/", "Demo_Plugin rules did not cover it."))
+    query = _query(comment)
+    assert note == "commented"
+    assert "Finding 1 (fix, missing context, #review): The coder missed a check in [redacted]" in query["observed"]
+    assert "Finding 1 (fix, missing context, #review): [redacted] rules did not cover it." in query["cause"]
 
 
-@pytest.mark.parametrize("broken", ["pull_ref", "final_head", "listing"])
-def test_git_failure_leaves_the_pr_unlabelled_for_a_later_run(tmp_path, monkeypatch, broken):
-    checkout, case, untrusted = _evaluated_case(tmp_path, "The maintainer added a follow-up commit.")
-    if broken == "pull_ref":
-        _git(checkout, "push", "-q", "origin", ":refs/pull/5/head")
-    elif broken == "final_head":
-        case["final_head"] = SHA_D
-    else:
-        def fail(*args):
-            raise OSError("git")
+@pytest.mark.parametrize("text, shown", [
+    ("Use `a && b` and `<T>` in `x*y`.", "Use `a && b` and `<T>` in `x*y`."),
+    ("a <b>bold</b> **x** _y_ ~z~ | t", r"a \<b\>bold\</b\> \*\*x\*\* \_y\_ \~z\~ \| t"),
+    ("[link](https://evil.example/x) and ![img](i.png)", r"\[link\]\(`https://evil.example/x)` and \!\[img\]\(i.png\)"),
+    ("see www.example.com, me@example.com", "see `www.example.com,` `me@example.com`"),
+    ("ping @someone and @org/team, not a@b", "ping `@someone` and `@org/team`, not a@b"),
+    ("refs #12, gh-3, owner/repo#4 and owner/repo@abcdef1", "refs `#12`, `gh-3`, `owner/repo#4` and `owner/repo@abcdef1`"),
+    ("&amp; &#64; \\ stay literal", r"\&amp; \&\#64; \\ stay literal"),
+    ("# Heading\n> quote\n\n1. one", r"\# Heading \> quote 1. one"),
+    ("1. first", r"1\. first"),
+    ("- item", r"\- item"),
+    ("unpaired ` tick", r"unpaired \` tick"),
+    ("``a`b``", "``a`b``"),
+    ("caf\u00e9 \u2014 \u03c0 \U0001f600", "caf\u00e9 \u2014 \u03c0 \U0001f600"),
+    ("an unpaired `@someone", r"an unpaired \``@someone`"),
+    ("caf\u00e9@someone and \u306f#12", "caf\u00e9`@someone` and \u306f`#12`"),
+    ("`a`@x and `a`https://e.example/", "`a` `@x` and `a` `https://e.example/`"),
+    ("@x`a` and https://e.example/`a`", "`@x` `a` and `https://e.example/` `a`"),
+    ("``a`b``@x and @x``a`b``", "``a`b`` `@x` and `@x` ``a`b``"),
+    ("``a`b``https://e.example/", "``a`b`` `https://e.example/`"),
+    ("https://e.example/``a`b``", "`https://e.example/` ``a`b``"),
+    ("me@example.com-#1", "`me@example.com-` `#1`"),
+    ("_@someone_ and __@org/team__", r"\_`@someone`\_ and \_\_`@org/team`\_\_"),
+    ("_#12_ __gh-3__ _o/r#4_ _o/r@abcdef1_", r"\_`#12`\_ \_\_`gh-3`\_\_ \_`o/r#4`\_ \_`o/r@abcdef1`\_"),
+    ("_o_x/r_y#4_ a_gh-3_b", r"\_`o_x/r_y#4`\_ a\_gh-3\_b"),
+    ("@under_score", "`@under_score`"),
+])
+def test_explanation_is_posted_inert(text, shown):
+    assert pr_eval.inert(text) == shown
 
-        monkeypatch.setattr(selfeval, "_git_output", fail)
-    failed, posts = _comment_with_writes(monkeypatch, checkout, case, untrusted)
-    assert failed == ["5"] and posts == []
 
-
-def test_missing_factory_commits_fall_back_to_the_whole_change(tmp_path, monkeypatch):
-    checkout, case, untrusted = _evaluated_case(tmp_path, "The maintainer added a follow-up commit.")
-    case["provenance"]["head_sha"] = SHA_D
-    failed, posts = _comment_with_writes(monkeypatch, checkout, case, untrusted)
-    assert failed == []
-    assert "follow-up commit" in posts[0][1]["body"]
-
-
-def test_too_many_names_posts_only_generic_text_and_labels(tmp_path, monkeypatch, capsys):
-    checkout, case, untrusted = _evaluated_case(tmp_path, "The maintainer added a follow-up commit.",
-                                                ("The coder missed an edge case.",))
-    monkeypatch.setattr(selfeval, "MAX_NAMES", 2)
-    failed, posts = _comment_with_writes(monkeypatch, checkout, case, untrusted)
+def test_the_comment_shows_the_explanation_as_written(monkeypatch):
+    raw = _evaluation("The coder's `ReadAction` fix broke <b>x</b>; see @someone and #12.")
+    failed, posts = _comment_with_writes(monkeypatch, raw)
     assert failed == []
     body = posts[0][1]["body"]
-    assert "possible factory problem" in body
-    assert "follow-up commit" not in body and "edge+case" not in body
-    assert any(path == f"repos/{REPO}/issues/5/labels" for path, _ in posts)
-    assert "too many names to list" in capsys.readouterr().out
+    assert body.startswith(r"The coder's `ReadAction` fix broke \<b\>x\</b\>; see `@someone` and `#12`.")
+    assert body.splitlines()[-1] == pr_eval.MARKER
 
 
 @pytest.mark.parametrize("from_env", [False, True])
-def test_the_private_hubs_name_is_never_public(tmp_path, monkeypatch, from_env):
-    checkout, case, untrusted = _evaluated_case(tmp_path, "The private-hub run missed an edge case.",
-                                                ("The PrivateHub settings caused it.",))
+def test_the_private_hubs_repository_is_never_public(monkeypatch, from_env):
+    raw = _evaluation("The private-hub run, from owner/private-hub, missed an edge case.",
+                      "The Owner/PrivateHub settings in src/private-hub caused it.")
     monkeypatch.setenv("GITHUB_REPOSITORY", HUB)
-    failed, posts = _comment_with_writes(monkeypatch, checkout, case, untrusted, hub="" if from_env else HUB)
+    failed, posts = _comment_with_writes(monkeypatch, raw, hub="" if from_env else HUB)
     assert failed == []
     body = posts[0][1]["body"]
-    assert "private-hub" not in body and "PrivateHub" not in body
+    assert body.startswith(r"The private-hub run, from \[redacted\], missed an edge case.")
+    assert HUB not in body.lower() and "owner/privatehub" not in body.lower()
+    assert ("Finding 1 (fix, missing context, #review): The [redacted] settings in src/private-hub caused it."
+            in _query(body)["observed"])
 
 
-def test_comment_rechecks_the_pr_after_listing_its_comments(tmp_path, monkeypatch):
+def test_comment_rechecks_the_pr_after_listing_its_comments(monkeypatch):
     case = _sample_case(5)
-    monkeypatch.setattr(pr_eval, "_guard", lambda *a: None)
     monkeypatch.setattr(pr_eval, "body", lambda *a: ("Explanation", "commented"))
     live, writes = _live(case), []
 
@@ -908,7 +833,7 @@ def test_comment_rechecks_the_pr_after_listing_its_comments(tmp_path, monkeypatc
 
     monkeypatch.setattr(pr_eval, "_api", fake_api)
     gathered = {"version": 1, "repo": REPO, "bot": BOT, "cases": [case]}
-    assert pr_eval.comment(gathered, None, TREE, tmp_path, REPO) == []
+    assert pr_eval.comment(gathered, None, TREE, REPO) == []
     assert writes == []
 
 

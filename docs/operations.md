@@ -95,10 +95,13 @@ blocks or fails publishing. The private compute summary shows the result, and `r
 The PR notification links to a public issue form prefilled with a title, the run's facts, the target IDE
 build and timeline, and for each finding an AI-written account split into "Observed", "Suspected factory
 gap" and "Proposed change" (Finding N in each box matches row N of the findings). Opening the link sends
-that text to GitHub, so read it first under "Public report" in the private summary, which also says which
-field was left out and why. Nothing is published until you submit. Before you do, check the text for
-anything that identifies a private plugin: code drops the names it knows from the branch's changed files,
-not every name in the plugin. The IDE builds field is optional; delete it if you'd rather not share it.
+that text to GitHub, so read it first under "Public report" in the private summary. Nothing is published until
+you submit. Before you do, check the text for
+anything that identifies a private plugin: code replaces secrets it knows or suspects and the plugin's and
+hub's `owner/name` with `[redacted]` and puts mentions and issue references in code spans, but keeps bare
+repository names and the plugin's class, package and file names and other
+technical prose ([design](design.md#self-evaluation)). The IDE builds field is optional; delete it if
+you'd rather not share it.
 The public factory repository needs a `run-report` label for GitHub to apply it from the form.
 
 Locally, the terminal run prints the retrospective and report link. A run at the human gate waits

@@ -626,39 +626,50 @@ finding's kind and stage in fixed words and its rule's short name (`#<design.md 
 prompt's file name), such as `Unclear rule in review (#review)`. Without findings it is a fixed phrase for
 the outcome, such as `PR merged with maintainer changes`. The form's own default title is `[run report] `.
 
-A public text is dropped, never edited, unless it passes one check (`selfeval.Guard`): plain printable
-text of at most 500 characters for each finding field (the prompts ask for about 300) and 800 for
-`pr_eval`'s explanation (the prompt asks for about 450), so that an overshoot still posts; no secret, link,
-email, mention, path, file name, code or markup, nor backticked text outside this document's exact terms.
-Each field of a finding is checked on its own, so one rejected field costs only itself. The fields that
-pass are then checked together without the length limit, because a name or secret split across two fields
-passes each check alone; if that fails, all of the finding's fields are dropped. The check rejects the
-plugin's owner and repository
-names, as well as file, directory, package and type names from both committed versions of each changed path.
-It treats case, CamelCase boundaries, spaces, hyphens, en and em dashes, underscores and dots as spelling
-variants and recognises plural endings. An unusual part of a name also matches on its own. Ordinary words
-come from the factory's docs, prompts and a list in code. A name made of ordinary words matches only in its
-exact CamelCase spelling, including its plural. If Git's output or the name list exceeds its cap, or the
-names can't be read, no text passes. A dropped text leaves its finding in place, and the private summary
-gives the reason for each field.
+Public text is cleaned, never dropped (`selfeval.Guard`): a detailed report the maintainer reviews before
+submitting is worth more than one made safe by leaving out what mattered. The texts are each finding's three
+fields and `pr_eval`'s explanation. The prompts ask for about 400 characters each; Guard shortens a longer
+text to at most 700, after its last sentence in the second half, else at a word, else mid-word, ending in an
+ellipsis. It removes control and format characters (bidi overrides, zero-width and tag characters), collapses
+spaces and blank lines, and replaces with `[redacted]`, in place: every known secret value (even one that
+looks like a commit id); a likely secret, a run of 20 or more token characters that starts like a known kind
+of token or switches between letters and digits as random text does (Git's short and full commit ids pass);
+and the plugin repository's and the hub's `owner/name` (never a bare name, which can be an ordinary word
+such as `factory` in a path). Names match in any case, with
+their parts joined by `-`, `_`, `.` or nothing, but not by a space, and only ASCII letters, digits, `_`, `.`
+and `-` around them count as part of a word, so `é` or `は` next to a name doesn't hide it. Each text is
+matched alone, then each run of adjacent texts glued, so a secret or name split across texts is redacted
+in each; a match counts only within the texts it spans, so an unrelated next text can't hide a name. A
+likely secret glued across texts is left out when an end of it stands apart: a whole token that passes on
+its own (a commit id before the next text's first word), or a plain word the rest is a secret without (a
+text ending in "Reason" before one starting with `ghp_`); a known token prefix too short to be redacted
+alone takes the next text's run with it. Code, platform APIs, operators,
+paths, links and Unicode stay in the form. Guard doesn't know the plugin's bare name or its other names (its
+classes, packages or files): the prompts ask for the plugin's own code in general terms, and the form asks the reporter to check.
 
-The text check allows exact backticked terms from this document and common prose such as CI/CD, 5h/7d,
-numeric diffs, IDE versions and abbreviations such as e.g. It rejects ambiguous slash or dotted tokens
-outside these forms because they can be paths or domains.
-The check can't recognise a plugin's other names, such as a class the branch doesn't touch; the prompt
-forbids them, and the maintainer reads the text before submitting.
+When the form's URL is built (`fit_link`), after the cleaning, what would notify someone or add a
+cross-reference once the form is submitted becomes inline code in the model's texts: mentions, `#N`, `gh-N`,
+`owner/repo#N` and `@sha`, and GitHub URLs of an issue, PR, discussion or commit, also mentions that
+underscores italicize. Outside code spans and fenced blocks an unescaped `<` is escaped, so raw HTML can't
+hide text or generics such as `List<String>`. Code spans, fenced blocks, line breaks and the rest of the text
+stay; an unpaired backtick is escaped, also one that could only pair across a block boundary (a blank line,
+list item, heading, quote, table row, thematic break or setext underline), and a fence that shortening left
+open is closed. These additions can take a text a little over 700 characters.
 
-Compute's result is untrusted, so the publisher validates the fields against its own factory checkout and runs
-the same check again, with the plugin repository from the workflow's input and the names from the commits
-it pushed (`refs/factory/base` and `refs/factory/result` in the repository `publish.checked` rebuilt). A
-hand-over pushes no commit, so its link carries no model text.
+Compute's result is untrusted, so the publisher validates the fields against its own factory checkout and
+cleans them again, with the plugin repository from the workflow's input and the hub from
+`GITHUB_REPOSITORY`. Compute cleans with the worktree's origin and, on CI, the same hub. A hand-over's
+notification carries no report link.
 
 A finding's three fields are one unit: they are kept or cut together, so a proposal is never shown without
-what it answers. Compute blanks whole findings' fields from the last until `retro-stats.json` fits the
-16 KiB the publisher reads. A link is at most 6000 characters, URL-encoded. Over that it drops findings'
-fields from the last down to the first finding's, then the timeline, then the first finding's fields, then
-finding rows from the last, then everything but the title, and at last opens the blank form. The private
-summary shows the text its link carries. The PR comment says that opening the link sends that text to GitHub and that nothing is published
+what it answers. What is cut leaves a fixed marker. Compute replaces whole findings' fields, from the last,
+with `[left out to fit the stats file]` until `retro-stats.json` fits the 16 KiB the publisher reads. A link
+is at most 6000 characters, URL-encoded. Over that it replaces findings' fields from the last down to the
+first finding's with one `Findings N, M: [left out to fit the link]` line per box, then the timeline with
+`[left out to fit the link]`, then the first finding's fields (and the lead), then drops finding rows from
+the last behind a `[left out to fit the link: N more findings]` line, then everything but the title, and at
+last opens the blank form. A field the model left empty shows `[no text]` when its finding has other text.
+The private summary shows the text its link carries. The PR comment says that opening the link sends that text to GitHub and that nothing is published
 until the form is submitted. The form asks the reporter to confirm that the submission contains no private
 details.
 
@@ -696,19 +707,20 @@ after the `run` job so the two never share the Codex login or quota at once. Set
     (issue comments, review comments and review bodies). Closing without merging is not by itself a factory
     fault. When the Codex login is due for a refresh, Codex is treated as unavailable and `auto` uses
     Claude: the job saves no login back, so a refresh would spend the stored one.
-  - `comment` (`factory-github`): holds a write App token (`issues: write`, `pull-requests: write`,
-    `contents: read`), with no AI login and no plugin code execution. Which PRs and repository to touch comes
-    strictly from `gather`'s hash-checked record, never from AI output. It fetches the PR's commits into its
-    own checkout and re-checks the explanation and each finding's public fields with `selfeval.Guard`, which
-    also holds the private hub's owner and repository names, before posting. It posts one comment with the
+  - `comment` (`factory-github`): holds a write App token (`issues: write`, `pull-requests: write`), with no
+    AI login, no checkout and no plugin code execution. Which PRs and repository to touch comes strictly from
+    `gather`'s hash-checked record, never from AI output. It cleans the explanation and each finding's public
+    fields with `selfeval.Guard`, with the plugin repository and the private hub, as publish does. The
+    explanation is posted inert, as one paragraph shown as written: code spans stay (GitHub shows their
+    content literally); links, emails, mentions and issue or cross-repository references become code spans,
+    so they neither link nor notify, also right after a non-ASCII letter, an unpaired backtick or an
+    underscore that opens italics; code spans that would touch are spaced apart, so their backticks don't
+    merge; HTML and markdown punctuation is escaped. It posts one comment with the
     explanation, prefilled report link, privacy notice and hidden `<!-- compat-factory-evaluated -->` marker,
     then adds `compat-factory-evaluated` (also when merged unchanged or when nothing is posted). A comment
     already carrying the marker from the factory's own App isn't posted again, and right before writing it
     checks that the PR is still closed, unchanged and unlabelled. A record that names no App bot is refused.
-  - A PR stays unlabelled for a later run when no usable evaluation came back, or when its commits can't be
-    fetched or its names can't be listed. The factory's own recorded commits may be gone for good, so without
-    them the whole change's names are used. A change with too many names to list would never pass, so it gets
-    only generic text and the label.
+  - A PR stays unlabelled for a later run when no usable evaluation came back.
   - Accepted limit: a PR that fails every time takes one of the 3 places each run until it leaves the
     14-day window.
 - **Head comparison:** compares the factory's recorded `head_sha` against the PR's final `head.sha`, not the
@@ -718,7 +730,7 @@ after the `run` job so the two never share the Codex login or quota at once. Set
   A base merge is recognised by its parents alone (one in the PR, the rest outside it). Known limit: edits
   made inside a conflicted merge, with no later commit or comment, are taken for a plain base merge.
 - **Report link:** the comment leads with the explanation, for the maintainer. The report carries the
-  explanation in Observed only when no finding has a public text (none found, or Guard dropped them all);
+  explanation in Observed only when no finding has a public text (none found, or none with any text);
   otherwise it would repeat Finding 1. The
   report's facts and fields carry the review rounds and stop reason from the provenance marker. For a marker
   written before it recorded them, `gather` takes the review rounds (and, for the evaluator only, the run
@@ -726,8 +738,10 @@ after the `run` job so the two never share the Codex login or quota at once. Set
   type; nothing else of that comment is read. `gather` doesn't download the runs' `out-*` artifacts and has
   no `contents` permission, so it never sees the maintainer's diff.
 
-History: [closed PR evaluation][h-1217-pr-eval], [structured run reports][h-1220-report].
+History: [closed PR evaluation][h-1217-pr-eval], [structured run reports][h-1220-report],
+[public text cleaned, not dropped][h-1221-clean].
 
+[h-1221-clean]: history.md#2026-12-21-public-report-text-is-cleaned-in-place-not-dropped
 [h-1220-report]: history.md#2026-12-20-run-reports-get-a-title-and-separate-observed-cause-and-proposal-boxes
 [h-1217-pr-eval]: history.md#2026-12-17-closed-factory-prs-are-evaluated-after-merge-or-close
 [h-1217-round]: history.md#2026-12-17-one-review-round-with-two-reviewers-replaces-the-review-loop
