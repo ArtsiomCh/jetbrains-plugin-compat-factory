@@ -38,6 +38,11 @@ even if they look wrong.
 Check claims against the code and the platform sources instead of trusting the commit messages: find
 the callers yourself before accepting a claim about who calls a function. Don't recommend an API you
 haven't checked on the oldest supported build and on the target.
+If the change relies on platform callbacks or moves work between phases, check the sources on both
+builds for guarantees about call order, skipped or repeated visits, valid inputs and ranges, and
+preconditions at each phase. Check whether a focused runtime regression test is feasible
+and, if so, whether it covers the affected behaviour, including malformed or multiline input where
+relevant.
 Be concrete: name files and lines in each concern.
 The working directory is the plugin checkout with the change applied; read files there when the
 diff alone is not enough context.

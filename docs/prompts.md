@@ -62,6 +62,7 @@ Most reasons came from a run that went wrong without the rule.
 |---|---|
 | coder_method.md as a whole | Told only to make `verifyPlugin` pass, a coder replaced a deprecated blocking read with the same blocking read under another name, which the target's Javadoc tells plugins to avoid. |
 | coder_method.md, step 2 (every caller, including indirect ones) | A coder claimed a helper's "only callers" were console filters; a link click reached it on the EDT too. |
+| coder_method.md, step 2 and reviewer.md (platform callbacks) | Plugin Verifier can't tell whether a phase runs twice or receives an invalid range. |
 | coder_method.md, step 3 exception | [Bridging sibling](design.md#fixes-follow-the-platforms-intent): a restartable replacement reruns callbacks with side effects. |
 | coder_method.md, last line (one problem at a time) | A capped attempt is wrapped up from where it stopped, so finished problems survive. |
 | coder_scope.md | Offered other notices "if small and safe", a coder fixed the blocking problem in its first attempt, then spent two capped attempts on unrequested cleanup that the reviewer kept rejecting. |

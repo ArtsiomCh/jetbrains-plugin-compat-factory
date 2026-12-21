@@ -108,6 +108,13 @@ discourage) isn't a fix, unless the notice or docs allow it at that call site an
 why. Why: a coder told only to pass the verifier swapped a deprecated blocking read for the same blocking
 read under another name, and the reviewer approved it as "behaviour unchanged".
 
+When a change relies on platform callbacks or moves work between phases, coder and reviewer check
+both builds' sources for call order, skipped or repeated visits, valid inputs and ranges, and each
+phase's preconditions. The fix relies only on what both builds' sources guarantee. The coder adds
+a focused runtime regression test where feasible, including malformed or multiline input where
+relevant. If runtime testing is impractical, the commit message states what remains unverified.
+The reviewer checks whether such a test is feasible and, if so, whether it covers the change.
+
 **Bridging sibling.** Where a caller of a call site needs exactly the old behaviour (one blocking read around
 a callback with side effects, which a restartable read would run again) and no replacement the notice names
 keeps it on the oldest supported build, a public, non-deprecated sibling may bridge the builds. The commit

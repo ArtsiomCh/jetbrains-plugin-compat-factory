@@ -26,6 +26,12 @@ the 2026-12-02 cutover.
 
 ## Log
 
+### 2026-12-21: Check callback guarantees when moving work between phases.
+
+Tracing callers for threads and locks left callback order and input validity implicit. A verifier
+pass cannot show whether a phase runs twice or receives an invalid range. The coder and reviewer
+now check those assumptions against both builds' sources and look for focused runtime coverage.
+
 ### 2026-12-21: Trace a change back to its attempt.
 
 Why: A report left a reader unable to tell why a queue had been introduced. A review before a large change
