@@ -120,7 +120,7 @@ review rounds and stop reason it reads, checked, from the stats file beside the 
 ([pr_eval.py](../factory/pr_eval.py)): `gather` (read-only App token + hub `actions: read`) finds up to 3
 unlabelled factory PRs closed in the last 14 days, verifies each provenance marker against the hub's runs,
 compares the recorded factory head against the PR's final head (excluding base-only merges), and collects
-bounded human commit messages and PR comments (and, for an older marker, the review rounds from the App's
+bounded follow-up commit messages and PR comments (and, for an older marker, the review rounds from the App's
 run-end comment link); `evaluate` (AI logins, no GitHub token) explains non-trivial
 cases, with Claude instead of Codex while the Codex login is due for a refresh; `comment` (`issues: write`,
 `pull-requests: write`, no AI login, no checkout) cleans public text with `selfeval.Guard` (secrets, the plugin's
@@ -129,6 +129,12 @@ posts one comment with the explanation made inert and the report link when appli
 `compat-factory-evaluated` ([design](design.md#evaluating-closed-prs), with the accepted limits).
 
 ## Modules
+
+`nodes.fix` snapshots the reasons for each launch with its timeline event. `selfeval` reads that private
+record for the retrospective and removes it before validating public timeline events. For closed PRs,
+`pr_eval` uses the commit list and body already fetched by gather. It walks back from the recorded push
+separately from comparing the final head, excluding human descendants and merge side branches. No diff,
+bundle or extra permission is needed. Both evaluators check citations against the evidence in their prompt.
 
 | File | Responsibility | Side effects |
 |---|---|---|

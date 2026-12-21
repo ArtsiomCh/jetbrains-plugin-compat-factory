@@ -26,6 +26,14 @@ the 2026-12-02 cutover.
 
 ## Log
 
+### 2026-12-21: Trace a change back to its attempt.
+
+Why: A report left a reader unable to tell why a queue had been introduced. A review before a large change
+could mean the reviewer asked for that design, or the coder chose it to address a narrower concern.
+What: Record overlapping triggers, the commit and the requests and answers together. Give both evaluators
+bounded evidence to explain the distinction in the existing finding, including what remains uncertain.
+The closed-PR evaluator reuses the messages and review text already available to it.
+
 ### 2026-12-21: Public report text is cleaned in place, not dropped.
 Why: Guard dropped any public text that matched a name from the plugin's changed files, or held code, a path, a line break or markup, so reports and PR comments lost the meaningful part: a valid proposal was dropped because the ordinary word `multiline` matched a fragment of a plugin identifier, and listing names took a plugin checkout, fetches and `contents: read` in the evaluation's `comment` job. The maintainer reviews every report before submitting it, and the plugin's code is already on GitHub, so a detailed report that may leak a little is worth more than a safe one that says nothing.
 What: `selfeval.Guard` now cleans instead of rejecting. It removes control and format characters (bidi, zero-width, tag), redacts known secrets (even hex ones), likely secrets (known token prefixes or letter-digit switching; Git commit ids pass) and the plugin repository's and hub's `owner/name`, inline as `[redacted]`, also across a report's texts glued together, and shortens a text over 700 characters at a sentence or word with an ellipsis; the prompts ask for about 400 and no longer forbid code, paths or APIs. A bare repository name stays, the hub's too: it can be an ordinary word, such as `factory` in a path. The form's model prose gets mentions and cross-references as inline code, since submitting the issue would otherwise notify or link them. The changed-name listing, its fetches, the `comment` job's plugin checkout, its App token's `contents: read` and its `GITHUB_TOKEN` permission (`permissions: {}`) are gone, and `hub notify` no longer takes the published checkout. `pr_eval`'s explanation is posted inert: code spans stay, links, emails, mentions and issue references become code spans, and HTML and markdown punctuation is escaped. Cut text leaves fixed markers (`[left out to fit the link]`, `[left out to fit the stats file]`, `[no text]`). The title stays built from checked values, and the form keeps its checklist.

@@ -224,7 +224,7 @@ def test_partial_progress_opens_a_pr_and_stops_when_stalled(cleanup_run):
     assert LEFTOVERS_FILE not in git(wt, "log", "--name-only", "--format=")
     assert COMMIT_MSG_FILE not in git(wt, "log", "--name-only", "--format=")
     assert git(wt, "log", "-1", "--format=%B", "HEAD").strip() == \
-        "Remove use A\n\nDeprecated in 2026.3.\n\nFactory-Attempt: 1"
+        "Remove use A\n\nDeprecated in 2026.3.\n\nFactory-Attempt: 1\nFactory-Trigger: cleanup"
     assert "Agent attempt 1: exit 0, committed: Remove use A (+0/-1)" in state["history"]
     assert "Agent attempt 2: exit 0, no changes" in state["history"]
     # The reviewer is shown the notices from before any fix, not what is left.

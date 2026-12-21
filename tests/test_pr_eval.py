@@ -324,6 +324,65 @@ def _sample_case(number: int = 5, *, merged: bool = True, action: str = "evaluat
     }
 
 
+def test_closed_unchanged_with_comment_keeps_private_factory_evidence(monkeypatch):
+    body = ("**Review round** (at ddddddd):\n**Concerns and answers:**\n1. Guard secret\n   - **fixed**: queued\n"
+            "<!--private-->\n<details><summary>Verifier findings</summary>dump")
+    commits = [_commit(SHA_D, [SHA_A], "Original\n\nFactory-Attempt: 1"),
+               _commit(SHA_B, [SHA_D], "Queue secret\n\nFactory-Attempt: 2\nFactory-Trigger: build,review")]
+    monkeypatch.setattr(pr_eval, "_pages", lambda path, limit: commits if path.endswith("/commits") else
+                        [{"user": {"type": "User"}, "body": "<details>secret</details>Remove the queue"}]
+                        if "/issues/" in path else [])
+    case = pr_eval._case(REPO, _pr(merged=False, body=body), _prov(), ["secret"], BOT)
+    entries = pr_eval._evidence(case)
+    assert case["action"] == "evaluate" and "commit:1" not in entries
+    assert entries["factory:1"]["triggers"] == ["unknown"] and not entries["factory:1"]["after_review"]
+    assert entries["factory:2"]["triggers"] == ["build", "review"] and entries["factory:2"]["after_review"]
+    assert "queued" in entries["round:1"]["text"] and entries["round:1"]["reviewed_commit"] == SHA_D
+    assert all(s not in str(entries) for s in ("secret", "private", "dump"))
+    assert selfeval.supported("demonstrated factory:2,round:1,comment:1", entries)
+    assert "Remove the queue" in entries["comment:1"]["text"]
+    assert selfeval.supported("demonstrated factory:1,comment:1", entries)
+    assert not selfeval.supported("demonstrated factory:2,comment:1", entries)
+    assert not selfeval.supported("round:1", entries)
+    assert not selfeval.supported("demonstrated factory:1,comment:1",
+                                  {**entries, "comment:1": {"text": "unverified"}})
+    assert not selfeval.supported("demonstrated factory:1,round:1,comment:1", entries)
+    assert not selfeval.supported("factory:2", entries)
+    assert not selfeval.supported("demonstrated factory:2,round:1", entries)
+    raw = _evaluation("Closed after feedback.", "In attempt 2 the coder chose a queue to answer a guard request.")
+    raw["evaluation"]["findings"][0]["evidence_pointer"] = "demonstrated factory:2,round:1,comment:1"
+    comment, _ = pr_eval.body(case, raw, selfeval.Guard(), TREE)
+    assert "coder chose a queue" in str(_query(comment)) and SHA_D not in comment and "queued" not in comment
+    assert not pr_eval._case(REPO, _pr(body=body), _prov(), [], BOT)["factory"]
+    commits.append(_commit(SHA_C, [SHA_A], "Spoof\n\nFactory-Attempt: 2"))
+    assert not pr_eval._case(REPO, _pr(head_sha=SHA_C), _prov(), [], BOT)["factory"]
+    commits[-1] = _commit(SHA_C, [SHA_B], "Spoof\n\nFactory-Attempt: 2")
+    changed = pr_eval._case(REPO, _pr(head_sha=SHA_C), _prov(), [], BOT)
+    assert "Spoof" not in str(changed["factory"]) and "Spoof" in str(changed["comparison"])
+    for author in (None, {"type": "Bot"}, {"type": "User"}):
+        commits[-1]["author"] = author
+        followup = pr_eval._case(REPO, _pr(head_sha=SHA_C), _prov(), [], BOT)
+        evidence = pr_eval._evidence(followup)
+        assert selfeval.supported("commit:1", evidence)
+        assert selfeval.supported("demonstrated factory:1,commit:1", evidence) == (author == {"type": "User"})
+    monkeypatch.setattr(pr_eval, "MAX_LISTED_COMMITS", 3)
+    assert not pr_eval._case(REPO, _pr(merged=False, body=body), _prov(), [], BOT)["factory"]
+
+
+def test_factory_budget_and_ambiguous_trailers():
+    commits = [_commit(f"{i:040x}", [f"{i-1:040x}"], "x" * 3000 + f"\n\nFactory-Attempt: {i}") for i in range(1, 31)]
+    prov = _prov(head_sha=commits[-1]["sha"], attempts=30)
+    entries = pr_eval._factory_evidence(prov, commits, "", [])
+    assert sum(len(c["message"]) for c in entries.values()) == pr_eval.MAX_FACTORY_TEXT
+    assert "factory:30" in entries and "factory:1" not in entries
+    commits[0]["commit"]["message"] = "Duplicate\n\nFactory-Attempt: 30"
+    assert "factory:30" not in pr_eval._factory_evidence(prov, commits, "", [])
+    for i, commit in enumerate(commits, 1):
+        commit["commit"]["message"] = f"Change\n\nFactory-Attempt: {i}"
+    entries = pr_eval._factory_evidence(prov, commits, "**Review round** (at 0000000):", [])
+    assert "round:1" in entries and len(entries) == pr_eval.MAX_COMMITS + 1
+
+
 def test_evaluate_skips_label_only_and_respects_off(monkeypatch):
     called = []
     monkeypatch.setattr(selfeval, "_evaluate", lambda *a, **kw: called.append(a))
@@ -610,7 +669,7 @@ def test_facts_count_all_comments_not_only_the_examined_ones(monkeypatch):
     kept, total, _, _ = pr_eval._comments(REPO, 5, [], "compat-bot[bot]")
     assert total == 40 and len(kept) == 8
     case = {**_sample_case(), "comments": kept, "comments_total": total}
-    assert "The pull request has 40 comments from people; 8 of 40 were examined." in pr_eval.facts(case)
+    assert "The pull request has 40 comments; 8 of 40 were examined." in pr_eval.facts(case)
 
 
 @pytest.mark.parametrize("count,status", [(250, "changed"), (251, "unknown")])

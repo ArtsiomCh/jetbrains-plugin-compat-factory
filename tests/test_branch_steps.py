@@ -381,7 +381,8 @@ def test_fix_commits_only_finished_work_with_a_what_and_why(branch_worktree, mon
     assert log.splitlines()[-1] == "Usage: 12 turns"  # off the first line, which the PR body shows
     if committed:
         message = git(wt, "log", "-1", "--format=%B").strip()
-        assert message.splitlines()[0] == "Guard the read" and message.endswith("Factory-Attempt: 1")
+        assert message.splitlines()[0] == "Guard the read" and message.endswith(
+            "Factory-Attempt: 1\nFactory-Trigger: unknown")
         assert len([ln for ln in message.splitlines() if ln.strip()]) >= 3  # subject, why, trailer
     else:
         assert "discarded" in log and (wt / "src" / "A.kt").read_text() == "val a = 1\n"
@@ -427,7 +428,10 @@ def test_the_timeline_records_each_attempt_verify_and_review(branch_worktree, mo
     update = nodes.fix(state)
     committed = {"event": "attempt", "attempt": 1, "coder": "claude:opus:medium", "result": "committed", "stopped": "",
                  "lines": [2, 1], "branch_lines": [3, 2], "quota": {"5h": 40}}
-    assert update["timeline"] == [committed]
+    committed["origin"] = {"triggers": ["unknown"]}
+    assert update["timeline"] == [{**committed, "origin": {
+        **committed["origin"], "commit": nodes.head_sha(wt),
+        "message": "Guard the read\n\nwhy\n\nFactory-Attempt: 1\nFactory-Trigger: unknown"}}]
     assert any(h.startswith("Agent attempt 1: exit 0, committed: Guard the read (+2/-1)") for h in update["history"])
     state = {**state, "attempts": 1}
     for stopped, kind in (("usage limit", "usage_limit"), ("exit 3", "error"), ("turn limit", "turn_limit")):
@@ -773,6 +777,9 @@ def test_a_revise_after_a_failed_review_starts_afresh(branch_worktree, monkeypat
     update = nodes.fix(state)
     assert update["review_unavailable"] == ""  # the next review or verify decides again
     assert "A.kt:1 cancellation" not in prompts[0] and "rename it" in prompts[0]
+    origin = update["timeline"][0]["origin"]
+    assert origin["triggers"] == ["revise"] and origin["note"] == "rename it"
+    assert origin["message"].endswith("Factory-Trigger: revise")
 
 
 @pytest.mark.parametrize("round_ran", [True, False])
@@ -910,6 +917,21 @@ def _owing(state):
             "reviewed_sha": "", "answers": None}
 
 
+def test_resumed_answer_also_repairs_build(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    before = nodes.head_sha(wt)
+    monkeypatch.setattr(nodes, "run_coding_agent", _answering([{"concern": 1, "answer": "fixed", "detail": "guard"}]))
+    update = nodes.fix({**_owing(state), "initial_attempts": 1, "reviewed_sha": before, "review_trusted": False,
+                        "problems": [{"kind": "build", "text": "compile failed"}], "build_ok": False})
+    origin = update["timeline"][0]["origin"]
+    assert origin["triggers"] == ["build", "review"]
+    assert origin["reviewed_sha"] == before and not origin["review_trusted"]
+    assert origin["concerns"] == CONCERNS and origin["answers"] == update["answers"]
+    assert origin["commit"] == nodes.head_sha(wt) != before
+    assert git(wt, "log", "-1", "--format=%B").strip().endswith("Factory-Attempt: 2\nFactory-Trigger: build,review")
+    assert nodes._triggers({**state, "decision": {"action": "revise"}}) == ["revise"]
+
+
 @pytest.mark.parametrize("given, raw, change, expected", [
     ([{"concern": 1, "answer": "fixed", "detail": "added the guard; GuardTest covers it"},
       {"concern": 2, "answer": "declined", "detail": "cosmetic"}], None, True,
@@ -943,6 +965,9 @@ def test_an_answer_attempt_that_is_discarded_still_owes_it(branch_worktree, monk
     monkeypatch.setattr(nodes, "run_coding_agent", _agent("x\n\ny", stopped="turn limit"))
     update = nodes.fix(_owing(state))
     assert "answers" not in update and routes.owes_answer({**_owing(state), **update})
+    origin = update["timeline"][0]["origin"]
+    assert "review" in origin["triggers"] and origin["concerns"] == CONCERNS
+    assert not {"answers", "commit", "message"} & origin.keys()
 
 
 def test_the_answer_prompt_numbers_each_concern_with_its_reviewer(branch_worktree, monkeypatch):

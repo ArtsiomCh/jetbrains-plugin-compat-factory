@@ -27,7 +27,7 @@ from urllib.parse import parse_qs
 from . import publish, quota, selfeval, transcripts
 from .agents import _prompt
 from .hub import REPO, REPORT_FORM
-from .repo_ops import run, tail
+from .repo_ops import BLOCKING_KINDS, run, tail
 
 LABEL = "compat-factory-evaluated"
 LABEL_TEXT = "The factory has evaluated how this PR ended"
@@ -40,6 +40,7 @@ MAX_LISTED_COMMITS = 250
 MAX_COMMITS, MAX_COMMIT_TEXT = 20, 2000
 MAX_COMMENTS, MAX_COMMENT_TEXT = 30, 1000
 MAX_HUMAN_TEXT = 16_000
+MAX_FACTORY_TEXT = 24_000
 MAX_EVALUATED_BYTES = 128_000
 HUB_WORKFLOW = ".github/workflows/compat-factory.yml"
 MARKER = "<!-- compat-factory-evaluated -->"
@@ -105,7 +106,7 @@ def _time(value) -> datetime | None:
 
 def _clean(text, limit: int, secrets: list[str]) -> str:
     """Human text for the evaluator: known secrets out, control characters out, then cut."""
-    text = transcripts.redact(str(text or ""), secrets)
+    text = selfeval.evidence_text(str(text or ""), secrets)
     return re.sub(r"[^\S\n]+", " ", re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text)).strip()[:limit]
 
 
@@ -167,6 +168,11 @@ def _run_report(body: str) -> dict:
         {"outcome": outcome} if outcome in _RUN_OUTCOMES else {})
 
 
+def _author_type(account: dict | None) -> str:
+    kind = (account or {}).get("type")
+    return kind if kind in ("User", "Bot") else "unknown"
+
+
 def _comments(repo: str, number: int, secrets: list[str], bot: str) -> tuple[list[dict], int, bool, dict]:
     """People's comments, review comments and review bodies, the latest that fit; how many there are in all;
     whether the factory's evaluation comment is already there (a run that died before labelling); and the
@@ -187,7 +193,8 @@ def _comments(repo: str, number: int, secrets: list[str], bot: str) -> tuple[lis
                 continue
             if not body.strip():
                 continue
-            found.append({"kind": kind, "author": str(item.get("author_association") or "NONE")[:24],
+            found.append({"kind": kind, "author_type": _author_type(user),
+                          "author": str(item.get("author_association") or "NONE")[:24],
                           "state": str(item.get("state") or "")[:24] if kind == "review" else "",
                           "at": str(item.get("submitted_at") or item.get("created_at") or ""),
                           "text": _clean(body, MAX_COMMENT_TEXT, secrets)})
@@ -246,6 +253,66 @@ def _candidate(pr: dict, repo: str, bot: str, cutoff: datetime) -> bool:
             and not any(label.get("name") == LABEL for label in pr.get("labels") or []))
 
 
+def _factory_evidence(prov: publish.Provenance, commits: list[dict], body: str, secrets: list[str]) -> dict:
+    # Only the first-parent branch ending at the recorded push. Never promote a later human trailer.
+    by_sha = {c["sha"]: c for c in commits}
+    sha, chain = prov.head_sha, {}
+    while sha in by_sha and sha != prov.base_sha:
+        if sha in chain:
+            return {}
+        chain[sha] = by_sha[sha]
+        parents = by_sha[sha].get("parents") or []
+        if not parents:
+            break
+        sha = parents[0]["sha"]
+    if not chain:
+        return {}
+    entries = {}
+    remaining = MAX_FACTORY_TEXT
+    visible = re.sub(r"<!--.*?(?:-->|\Z)", "", transcripts.redact(body, secrets), flags=re.S)
+    visible = re.split(r"<details\b", visible, maxsplit=1, flags=re.I)[0]
+    rounds = list(re.finditer(r"(?m)^\*\*Review round\*\* \(at ([0-9a-f]{7})\):\r?$", visible))
+    after_review = None
+    if len(rounds) == 1:
+        review = rounds[0]
+        section = re.split(r"(?m)^\*\*(?:Usages removed:|Left in place:)", visible[review.start():])[0]
+        matches = [s for s in chain if s.startswith(review[1])]
+        if len(matches) == 1:
+            after_review = set(list(chain)[:list(chain).index(matches[0])])
+        entries["round:1"] = {"reviewed_commit": matches[0] if len(matches) == 1 else "unknown",
+                              "text": _clean(section, remaining // 3, secrets)}
+        remaining -= len(entries["round:1"]["text"])
+    attempts = {}
+    for sha, commit in chain.items():
+        if len(commit.get("parents") or []) > 1:
+            continue
+        raw = (commit.get("commit") or {}).get("message") or ""
+        message, _, trailers = raw.rstrip().rpartition("\n\n")
+        match = re.fullmatch(r"Factory-Attempt: ([1-9][0-9]{0,8})(?:\nFactory-Trigger: ([a-z,-]+))?", trailers)
+        if not match or not message or re.search(r"(?im)^\s*Factory-(Attempt|Trigger):", message):
+            continue
+        n = int(match[1])
+        if n in attempts or n > prov.attempts:
+            attempts[n] = None
+            continue
+        triggers = (match[2] or "unknown").split(",")
+        if set(triggers) - (BLOCKING_KINDS | {"cleanup", "review", "revise"}) or len(set(triggers)) != len(triggers):
+            triggers = ["unknown"]
+        attempts[n] = {"commit": sha, "attempt": n, "result": "committed", "triggers": triggers,
+                       "message": _clean(message, MAX_COMMIT_TEXT, secrets)}
+        if after_review is not None:
+            attempts[n]["after_review"] = sha in after_review
+    commit_count = 0
+    for n, record in attempts.items():
+        if record and record["message"] and len(record["message"]) <= remaining:
+            entries[f"factory:{n}"] = record
+            remaining -= len(record["message"])
+            commit_count += 1
+            if commit_count >= MAX_COMMITS:
+                break
+    return entries
+
+
 def _case(repo: str, pr: dict, prov: publish.Provenance, secrets: list[str], bot: str) -> dict:
     number = pr["number"]
     commits = _pages(f"repos/{repo}/pulls/{number}/commits", MAX_LISTED_COMMITS)
@@ -255,8 +322,8 @@ def _case(repo: str, pr: dict, prov: publish.Provenance, secrets: list[str], bot
         count = (_api(f"repos/{repo}/pulls/{number}") or {}).get("commits")
         complete = type(count) is int and count <= MAX_LISTED_COMMITS
     comparison = compare(prov.head_sha, pr["head"]["sha"], commits, complete)
-    comparison["commits"] = [{"sha": c["sha"][:12], "message": _clean((c.get("commit") or {}).get("message"),
-                                                                      MAX_COMMIT_TEXT, secrets)}
+    comparison["commits"] = [{"sha": c["sha"][:12], "author_type": _author_type(c.get("author")),
+                              "message": _clean((c.get("commit") or {}).get("message"), MAX_COMMIT_TEXT, secrets)}
                              for c in comparison["commits"]]
     total = 0
     for i, commit in enumerate(comparison["commits"]):
@@ -269,9 +336,12 @@ def _case(repo: str, pr: dict, prov: publish.Provenance, secrets: list[str], bot
     merged = bool(pr.get("merged_at"))
     # Merged as the factory left it: nothing to explain. Closed unchanged without a word: nothing to read.
     quiet = comparison["status"] == "unchanged" and (merged or not comments)
+    factory = {}
+    if complete and comparison["status"] != "unknown" and not (quiet or commented):
+        factory = _factory_evidence(prov, commits, pr.get("body") or "", secrets)
     return {"number": number, "merged": merged, "closed_at": pr["closed_at"], "base_sha": pr["base"]["sha"],
             "final_head": pr["head"]["sha"], "provenance": asdict(prov), "comparison": comparison,
-            "comments": comments, "comments_total": total_comments,
+            "comments": comments, "comments_total": total_comments, "factory": factory,
             # Only for a marker from before it recorded review rounds.
             "run_report": report if prov.review_rounds is None else {},
             "action": "label" if quiet or commented else "evaluate"}
@@ -322,12 +392,12 @@ def facts(case: dict) -> list[str]:
         out.append(f"Its changes after the factory's last push can't be compared: {_REASONS[c['reason']]}.")
     elif c["status"] == "changed":
         n = len(c["commits"]) + c.get("omitted", 0)
-        out.append(f"After the factory's last push, people added {selfeval._count(n, 'commit')}{merges}.")
+        out.append(f"After the factory's last push, the branch gained {selfeval._count(n, 'commit')}{merges}.")
     else:
         out.append(f"It ended at the factory's last push{merges}.")
     shown, total = len(case["comments"]), case["comments_total"]
     examined = f"; {shown} of {total} were examined" if shown < total else ""
-    out.append(f"The pull request has {selfeval._count(total, 'comment')} from people{examined}.")
+    out.append(f"The pull request has {selfeval._count(total, 'comment')}{examined}.")
     rounds = _review_rounds(case)
     reviewed = f" and {selfeval._count(rounds, 'review round')}" if rounds is not None else ""
     out.append(f"The factory used {selfeval._count(prov['attempts'], 'fix attempt')}{reviewed} on it.")
@@ -351,16 +421,19 @@ def _outcome(case: dict) -> str:
 
 # ---------------------------------------------------------------- evaluate
 
-def _evidence(case: dict) -> dict[str, str]:
+def _evidence(case: dict) -> dict:
     prov = case["provenance"]
     private = [f"Mode: {prov['mode']}. Target build: {prov['target_build']}."]
     if outcome := (case.get("run_report") or {}).get("outcome"):
         private.append(f"Outcome of the run that published it last: {outcome}.")
     entries = {"facts:1": "\n".join(facts(case) + private)}
-    entries |= {f"commit:{i}": f"{c['sha']}\n{c['message']}" for i, c in enumerate(case["comparison"]["commits"], 1)}
+    entries.update(case.get("factory", {}))
+    for i, c in enumerate(case["comparison"]["commits"], 1):
+        entries[f"commit:{i}"] = {"sha": c["sha"], "author_type": c.get("author_type", "unknown"), "text": c["message"]}
     for i, c in enumerate(case["comments"], 1):
         state = f" ({c['state']})" if c["state"] else ""
-        entries[f"comment:{i}"] = f"{c['kind']} by {c['author']}{state}\n{c['text']}"
+        entries[f"comment:{i}"] = {"source": f"{c['kind']} by {c['author']}{state}",
+                                   "author_type": c.get("author_type", "unknown"), "text": c["text"]}
     return entries
 
 
@@ -380,7 +453,7 @@ def _evaluate_case(case: dict, tree: Path, value: str, secrets: list[str]) -> di
         result = selfeval._evaluate(spec, prompt, selfeval.TIMEOUT, PrEvaluation)
     except selfeval.RetroError as error:
         return {"note": f"Evaluation skipped: {error}."}
-    findings = [f for f in result.findings if f.rule_pointer in pointers and f.evidence_pointer in evidence]
+    findings = [f for f in result.findings if f.rule_pointer in pointers and selfeval.supported(f.evidence_pointer, evidence)]
     note = "Evaluated."
     if dropped := len(result.findings) - len(findings):
         note += f" Omitted {selfeval._count(dropped, 'finding')} with an unknown rule or evidence pointer."
@@ -486,8 +559,9 @@ def body(case: dict, raw, checks: selfeval.Guard, tree: Path) -> tuple[str | Non
     except (TypeError, KeyError, ValueError):
         return None, "no usable evaluation"
     pointers, _ = selfeval._rules(tree)
+    evidence = _evidence(case)
     findings = [selfeval.PublicFinding.model_validate(f.model_dump(exclude={"evidence_pointer", "counterfactual"}))
-                for f in result.findings if f.rule_pointer in pointers]
+                for f in result.findings if f.rule_pointer in pointers and selfeval.supported(f.evidence_pointer, evidence)]
     (explanation,), findings = selfeval.clean_findings(findings, checks, result.explanation)
     if not explanation and not findings:
         return "", "nothing to say (no explanation and no findings)"

@@ -21,7 +21,7 @@ from urllib.parse import urlencode
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from . import budget, publish, quota, routes, transcripts
+from . import agents, budget, publish, quota, routes, transcripts
 from .agents import (_codex_failure, _prompt, agent_spec, claude_reviewer_command, is_usage_limit,
                      raise_if_login_failed, reviewer_command)
 from .hub import REPO, REPORT_FORM
@@ -267,6 +267,7 @@ def _timeline(state: dict) -> list:
     for raw in state.get("timeline") or []:
         try:
             event = {**raw, "concerns": len(raw["concerns"])} if raw["event"] == "review" else dict(raw)
+            event.pop("origin", None)  # private attempt evidence
             events.append(_EVENT.validate_python(event))
         except (ValueError, TypeError, KeyError, AttributeError):
             continue
@@ -888,16 +889,94 @@ def _markdown(note: str, outcome: str, result: Evaluation | None, url: str, fiel
     return "\n".join(text)
 
 
-def _reviews(state: dict, secrets: list[str]) -> list[dict]:
+def evidence_text(text: str, secrets: list[str]) -> str:
+    return transcripts.redact(text, secrets).strip()
+
+
+def _attempts(state: dict, secrets: list[str]) -> dict:
+    entries = {}
+    remaining = MAX_CONCERNS
+    for event in reversed(state.get("timeline") or []):
+        if event.get("event") != "attempt" or not (origin := event.get("origin")):
+            continue
+        record = {"attempt": event["attempt"], "result": event["result"], "triggers": origin["triggers"]}
+        if event["result"] == "committed":
+            message = origin["message"].rpartition("\n\nFactory-Attempt:")[0]
+            record.update(commit=origin["commit"], message=evidence_text(message, secrets)[:2000])
+        if origin.get("note"):
+            record["note"] = evidence_text(origin["note"], secrets)[:MAX_CONCERN]
+        if concerns := origin.get("concerns"):
+            record.update(reviewed_sha=origin["reviewed_sha"], review_trusted=origin["review_trusted"], review=[])
+            limit = min(MAX_CONCERN, 6000 // len(concerns))
+            for c in concerns:
+                answer = origin.get("answers", {}).get(str(c["n"]))
+                row = {"request": evidence_text(agents.concern_line(c), secrets)[:limit]}
+                if answer:
+                    row.update(status=answer["status"], answer=evidence_text(answer["text"], secrets)[:limit])
+                record["review"].append(row)
+        size = len(json.dumps(record, ensure_ascii=False))
+        if size <= remaining:
+            entries[f"attempt:{event['attempt']}"] = record
+            remaining -= size
+    return entries
+
+
+def supported(pointer: str, entries: dict) -> bool:
+    """A specific origin needs a committed change and corroboration, never just totals or a trailer."""
+    if pointer in entries and not pointer.startswith(("attempt:", "factory:", "round:")):
+        return True
+    level, _, refs = pointer.partition(" ")
+    keys = refs.split(",")
+    if not 1 <= len(keys) <= 5 or len(set(keys)) != len(keys) or any(k not in entries for k in keys):
+        return False
+    if level == "unknown":
+        return True
+    changes = [entries[k] for k in keys if k.startswith(("attempt:", "factory:"))]
+    if not any(c.get("result") == "committed" and c.get("message") for c in changes):
+        return False
+    if ("round:1" in keys) != any(c.get("after_review") for c in changes):
+        return False
+    if level == "inferred":
+        return True
+    if level != "demonstrated":
+        return False
+    if any(k.startswith("factory:") for k in keys):
+        return any(k.startswith(("comment:", "commit:")) and isinstance(entries[k], dict)
+                   and entries[k].get("author_type") == "User" and entries[k]["text"].strip() for k in keys)
+    return any(k.startswith("transcript:") and re.match(rf"attempt-{c['attempt']}(?:-\d+)?\n.", entries[k], re.S)
+               for c in changes if c["result"] == "committed" for k in keys)
+
+
+def _reviews(state: dict, secrets: list[str], attempts: dict | None = None) -> list[dict]:
     """Every reviewer's concerns, with the answers they got. Many share the total evenly, so none is missing."""
     reviews = [e for e in state.get("timeline") or [] if e.get("event") == "review" and e.get("concerns")]
+    if not reviews and (restored := (state.get("review") or {}).get("concerns")):
+        reviews.append({"attempt": "unknown", "role": "restored",
+                        "concerns": [agents.concern_line(c) for c in restored if isinstance(c, dict)]})
+    # An omitted attempt can still have answered an earlier round. Keep its numbering local.
+    groups = []
     answers = state.get("answers") or {}
-    limit = min(MAX_CONCERN, MAX_CONCERNS // max(1, sum(len(e["concerns"]) for e in reviews) + len(answers)))
-    out = [{"attempt": e["attempt"], "reviewer": e.get("role", ""),
-            "concerns": [transcripts.redact(c, secrets)[:limit] for c in e["concerns"]]} for e in reviews]
+    for event in state.get("timeline") or []:
+        origin = event.get("origin") or {}
+        if event.get("event") != "attempt" or not origin.get("answers"):
+            continue
+        if origin["answers"] == answers and origin.get("reviewed_sha") == state.get("reviewed_sha"):
+            answers = {}
+        if f"attempt:{event['attempt']}" not in (attempts or {}):
+            groups.append((event["attempt"], origin, origin["answers"]))
     if answers:
-        out.append({"answers": {n: f"{a['status']}: {transcripts.redact(a['text'], secrets)[:limit]}"
-                                for n, a in answers.items()}})
+        groups.append(("unknown", {**(state.get("review") or {}), "reviewed_sha": state.get("reviewed_sha")}, answers))
+    count = sum(len(e["concerns"]) for e in reviews) + sum(
+        len(group) + len(source.get("concerns") or []) for _, source, group in groups)
+    limit = min(MAX_CONCERN, MAX_CONCERNS // max(1, count))
+    out = [{"attempt": e["attempt"], "reviewer": e.get("role", ""),
+            "concerns": [evidence_text(c, secrets)[:limit] for c in e["concerns"]]} for e in reviews]
+    for attempt, source, group in groups:
+        out.append({"attempt": attempt, "reviewed_sha": source.get("reviewed_sha") or "unknown",
+                    "requests": {str(c["n"]): evidence_text(agents.concern_line(c), secrets)[:limit]
+                                 for c in source.get("concerns") or [] if isinstance(c, dict) and "n" in c},
+                    "answers": {n: f"{a['status']}: {evidence_text(a['text'], secrets)[:limit]}"
+                                for n, a in group.items()}})
     return out
 
 
@@ -922,7 +1001,9 @@ def _assess(state: dict, outcome: str, attempts: int, timeline: list[str], value
     pointers, rules = _rules(tree)
     history = state.get("history", [])
     entries = [("timeline:1", timeline)] if timeline else []
-    entries += [(f"review:{i}", review) for i, review in enumerate(_reviews(state, secrets), 1)]
+    evidence_attempts = _attempts(state, secrets)
+    entries += list(evidence_attempts.items())
+    entries += [(f"review:{i}", review) for i, review in enumerate(_reviews(state, secrets, evidence_attempts), 1)]
     entries += [(f"history:{i}", transcripts.redact(line, secrets)[:500])
                 for i, line in enumerate(history, 1) if i <= 5 or i > len(history) - 40]
     entries += [(f"transcript:{i}", snippet) for i, snippet in enumerate(_excerpts(evidence, secrets), 1)]
@@ -934,7 +1015,7 @@ def _assess(state: dict, outcome: str, attempts: int, timeline: list[str], value
     try:
         result = _evaluate(spec, prompt, timeout)
         cites = dict(entries)
-        findings = [f for f in result.findings if f.rule_pointer in pointers and f.evidence_pointer in cites]
+        findings = [f for f in result.findings if f.rule_pointer in pointers and supported(f.evidence_pointer, cites)]
         dropped = len(result.findings) - len(findings)
         if dropped:
             if not findings:

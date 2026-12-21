@@ -166,6 +166,55 @@ def test_review_rounds_counts_mixed_legacy_and_round_history():
     assert selfeval._review_rounds(history) == 2 and len(selfeval._reviews_run(history)) == 3
 
 
+def test_private_attempts_survive_a_later_round_without_leaking_into_stats():
+    origin = {"triggers": ["review"], "commit": SHA, "message": "Queue work\n\nWhy\n\nFactory-Attempt: 1",
+              "reviewed_sha": "b" * 40, "review_trusted": False,
+              "concerns": [{"n": 1, "kind": "tests", "reviewer": "required", "text": "<details>secret</details>Cover"}],
+              "answers": {"1": {"status": "fixed", "text": "<!--secret--><details>why</details>Queued"}}}
+    state = {"timeline": [event(origin=origin), event(attempt=2, result="unfinished", origin={"triggers": ["build"]}),
+                          event(attempt=3, origin=None)], "answers": {"1": {"status": "declined", "text": "later"}}}
+    entries = selfeval._attempts(state, ["secret"])
+    assert set(entries) == {"attempt:1", "attempt:2"} and "commit" not in entries["attempt:2"]
+    assert entries["attempt:1"]["review"][0]["status"] == "fixed"
+    assert all(s not in str(entries) for s in ("secret", "later"))
+    assert "Cover" in str(entries) and "Queued" in str(entries)
+    assert not selfeval.supported("attempt:1", entries)
+    earlier, later = selfeval._reviews(state, ["secret"], {"attempt:2": entries["attempt:2"]})
+    assert earlier["attempt"] == 1 and "Cover" in earlier["requests"]["1"]
+    assert "Queued" in earlier["answers"]["1"] and "secret" not in str(earlier)
+    assert later["requests"] == {} and "later" in later["answers"]["1"]
+    assert selfeval._reviews(state, ["secret"], entries) == [later]
+    assert selfeval._timeline(state)[0].model_dump() == event()
+    entries["transcript:1"] = "attempt-1\nI chose a queue"
+    assert selfeval.supported("demonstrated attempt:1,transcript:1", entries)
+    assert not selfeval.supported("demonstrated attempt:1", entries)
+    assert not selfeval.supported("inferred attempt:2", entries)
+    assert selfeval.supported("unknown attempt:2", entries)
+    entries["transcript:1"] = "attempt-2\ndifferent attempt"
+    assert not selfeval.supported("demonstrated attempt:1,transcript:1", entries)
+    restored = {"review": {"concerns": origin["concerns"]}, "answers": origin["answers"]}
+    review, answers = selfeval._reviews(restored, ["secret"])
+    assert review["attempt"] == "unknown" and "Cover" in review["concerns"][0]
+    assert "Queued" in answers["answers"]["1"] and "secret" not in str(answers)
+
+
+def test_attempt_evidence_in_prompt_but_only_finding_prose_in_report(monkeypatch, tmp_path):
+    origin = {"triggers": ["revise"], "commit": "c" * 40, "note": "Private note",
+              "message": "Queue work\n\nWhy\n\nFactory-Attempt: 1\nFactory-Trigger: revise"}
+
+    def evaluate(spec, prompt, timeout):
+        assert "Private note" in prompt and "Queue work" in prompt and "attempt:1" in prompt
+        finding = {**PRIVATE, "observed": "The coder likely chose a queue on attempt 1.",
+                   "evidence_pointer": "inferred attempt:1"}
+        return selfeval.Evaluation(no_actionable_finding=False, findings=[selfeval.Finding(**finding)])
+
+    _, path = deliver(monkeypatch, tmp_path, {"status": "escalated", "timeline": [event(origin=origin)]},
+                      evaluation=evaluate)
+    public = path.read_text(encoding="utf-8")
+    assert "coder likely chose a queue" in public
+    assert all(s not in public for s in ("Private note", "Queue work", "attempt:1", origin["commit"]))
+
+
 def test_the_answers_share_the_concern_cap():
     answers = {str(n): {"status": "declined", "text": "d" * 2000} for n in range(1, 49)}
     resumed = selfeval._reviews({"answers": answers}, [])  # no review of this run's own

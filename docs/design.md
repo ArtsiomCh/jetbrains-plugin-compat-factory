@@ -151,7 +151,9 @@ clone of intellij-community (larger and slower).
   their name, which would block the tool's directory): the reviewer reads the verifier reports in `build/`
   ([build output][h-1211-build]).
 - **Commit messages** come from the coder, written to a file named per call: a subject and a body, both
-  required, checked before the factory cuts a long subject or adds its `Factory-Attempt` trailer. If either
+  required, checked before the factory cuts a long subject or adds its `Factory-Attempt` and `Factory-Trigger`
+  trailers. The latter lists every applicable blocking problem kind, cleanup, review or maintainer revise,
+  separated by commas. A resumed repair can also owe a review answer. If either message part
   is missing, the built-in claude coder's session is resumed once with no tools and asked for the message;
   otherwise, or for another coder, the edits are discarded. Each attempt stays its own commit, so a reviewer-driven reversal stays visible.
 - **Launched and charged:** every attempt started counts as launched (`attempts`); `max_fix_attempts` limits
@@ -569,6 +571,19 @@ History: [usage][h-1127-usage], [transcripts][h-1128].
 
 ## Self-evaluation
 
+Each launched attempt records its triggers and outcome. Only a committed attempt gets a commit SHA and
+message. An attempt answering a review carries the reviewed SHA, numbered requests and its own accepted
+answers, including after a resume. A discarded attempt has no accepted answers. The evaluator sees up to
+24,000 characters of these redacted records, newest first. If a record does not fit, its numbered
+requests and answers stay together under the review text allowance. An old checkpoint can lack them.
+
+Both evaluators distinguish why an attempt ran, what a reviewer requested and what the coder chose to
+implement. Origin citations mark a demonstrated link, an inference or an unknown. Code checks the cited
+keys, requires a committed change for an inference and also a corresponding attempt transcript or human
+PR evidence for a demonstrated link. The evaluator checks whether their contents actually agree. Counts,
+order and editable trailers alone cannot establish origin. The public finding explains the mechanism and
+any uncertainty in its existing prose. The evidence, citations and private reasoning stay out of the form.
+
 A retrospective looks for factory behaviour that caused avoidable friction. It runs after two or more
 fix attempts in this run, an escalation, fallback, a failed second reviewer, budget stop, pause, failure,
 review concerns, a held draft, or a maintainer
@@ -703,8 +718,16 @@ after the `run` job so the two never share the Codex login or quota at once. Set
   - `evaluate` (`factory-ai`): holds only the AI logins, with `permissions: {}` and no GitHub token. It runs
     only when at least one gathered PR needs AI explanation; a PR merged unchanged (or closed unchanged with
     no human comments) is label-only and makes no AI call. Code computes all facts; the model explains what
-    people changed or why the PR was closed from bounded, redacted human commit messages and PR comments
-    (issue comments, review comments and review bodies). Closing without merging is not by itself a factory
+    changed or why the PR was closed from bounded, redacted follow-up commit messages and PR comments
+    (issue comments, review comments and review bodies). A separate 24,000-character allowance covers
+    messages with attempt trailers on the recorded factory head's first-parent history and the visible
+    review section, including on an unchanged PR closed with comments. The reviewed SHA must match uniquely
+    to place a commit before or after review. A demonstrated or inferred origin cites `round:1` exactly
+    when a cited commit follows that round (`after_review` true). False means present at review and
+    an absent field means unknown timing. A demonstrated origin also needs independent feedback or
+    a follow-up commit attributed to a GitHub User account. Bot and unknown authors cannot corroborate
+    it. Only the factory PR body loses hidden sections and details. Legacy triggers can be unknown. Rewritten or incomplete
+    histories supply no factory attribution. Closing without merging is not by itself a factory
     fault. When the Codex login is due for a refresh, Codex is treated as unavailable and `auto` uses
     Claude: the job saves no login back, so a refresh would spend the stored one.
   - `comment` (`factory-github`): holds a write App token (`issues: write`, `pull-requests: write`), with no

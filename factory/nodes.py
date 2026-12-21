@@ -482,10 +482,31 @@ def coder_spec(state) -> str:
 _STOPPED = {USAGE_LIMIT: "usage_limit", "timeout": "timeout", "turn limit": "turn_limit"}
 
 
+def _triggers(state) -> list[str]:
+    kinds = {p["kind"] for p in state.get("problems", [])} & BLOCKING_KINDS
+    triggers = sorted(kinds)
+    if state.get("build_ok") is False and not kinds:
+        triggers.append("build")
+    if asks_for_cleanup(state) and routes.removal_round(state) and goal_usages(state):
+        triggers.append("cleanup")
+    if routes.owes_answer(state):
+        triggers.append("review")
+    if (state.get("decision") or {}).get("action") == "revise":
+        triggers.append("revise")
+    return triggers or ["unknown"]
+
+
 def _attempt_event(state, attempt: int, spec: str | None, reading: quota.Quota, start: str, result: str,
                    stopped: str = "") -> dict:
     wt = state["worktree"]
+    origin = {"triggers": _triggers(state)}
+    if routes.owes_answer(state):
+        origin.update(reviewed_sha=state.get("reviewed_sha", ""), concerns=state["review"]["concerns"],
+                      review_trusted=state.get("review_trusted", True))
+    if "revise" in origin["triggers"]:
+        origin["note"] = state["decision"].get("note") or ""
     return {"event": "attempt", "attempt": attempt, "coder": spec or "custom", "result": result, "stopped": stopped,
+            "origin": origin,
             "lines": changed_lines(wt, f"{start}..HEAD"), "quota": quota.percentages(reading),
             "branch_lines": changed_lines(wt, f"origin/{_base(state)}...HEAD")}
 
@@ -569,7 +590,7 @@ def fix(state):
     reasons = (read_leftovers(Path(wt) / LEFTOVERS_FILE, goal_usages(state))
                if asks_for_cleanup(state) else {})
     text = read_message_file(Path(wt) / msg_file)
-    trailer = f"Factory-Attempt: {attempt}"
+    trailer = f"Factory-Attempt: {attempt}\nFactory-Trigger: {','.join(_triggers(state))}"
     wrapped = " after a turn-limit wrap-up" if agent.wrapped_up else ""
     limited = agent.stopped == USAGE_LIMIT
     discarded, result, stopped = True, "unfinished", ""
@@ -604,6 +625,8 @@ def fix(state):
     if not free:
         charged += 1
     event = _attempt_event(state, attempt, spec, reading, start, result, stopped)
+    if result == "committed":
+        event["origin"].update(commit=head_sha(wt), message=message)
     update.update(timeline=[event], attempt_result=result, charged_attempts=charged)
     if result == "committed" and event["lines"]:
         outcome += " (+{}/-{})".format(*event["lines"])
@@ -629,6 +652,7 @@ def fix(state):
     if answering and not discarded:
         # A discarded attempt's answers were about edits that are gone: the answer stays owed.
         answers = _answers(concerns, given, result == "committed")
+        event["origin"]["answers"] = answers
         update["answers"] = answers
         update["timeline"].append({"event": "answer", "attempt": attempt,
                                    **{k: sum(a["status"] == k for a in answers.values()) for k in routes.ANSWER_STATUSES}})
