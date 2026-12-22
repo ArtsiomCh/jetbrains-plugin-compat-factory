@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal, get_args
 
 from . import pause as pause_mod
-from .repo_ops import (add_label, added_paths, comment_pr, comments_text, gh_env, guard_checks, has_label, head_prs,
+from .repo_ops import (add_label, added_paths, comment_pr, comments_text, current_remote, gh_env, guard_checks, has_label, head_prs,
                        parse_pr_url, pr_view, protected_paths, remove_label, rev, run, sh, sh_stdout, tail, update_pr)
 
 VERSION = 1
@@ -237,7 +237,7 @@ def _pr_body(i: Intent, block: str | None) -> str:
     marker = ""
     try:
         if i.op:
-            base = rev(i.worktree, f"refs/remotes/origin/{i.base}")
+            base = rev(i.worktree, f"refs/remotes/{current_remote()}/{i.base}")
             marker = Provenance(base, i.sha, factory_sha(), i.op, i.attempts, mode, i.branch.split("/", 1)[1],
                                 _run_number("GITHUB_RUN_ID"), _run_number("GITHUB_RUN_ATTEMPT"), i.review_rounds,
                                 i.stop).render()
@@ -261,13 +261,13 @@ def status(i: Intent) -> str:
 def execute(i: Intent, lease: str | None = None) -> dict:
     """The node's update: status, pr_url and the log line. Idempotent, so NET_RETRY (or `run.py publish`'s
     own retry) can repeat it after any step succeeded. lease: a new PR branch's expected tip ("" = must
-    not exist), from a prepared run (checked()); None leaves it to the fetched origin/<branch>."""
+    not exist), from a prepared run (checked()); None leaves it to the fetched <remote>/<branch>."""
     # Every write, not only a loaded one: checked() and an in-process run build their own, and on a plan
     # without branch protection nothing on GitHub keeps the token's push off the default branch.
     if problem := _invalid(i):
         raise Refused(f"not a factory write: {problem}")
     if i.kind == "tag":
-        sh(["git", "push", "--no-follow-tags", "origin", f"{i.sha}:refs/tags/{i.tag}"], cwd=i.worktree,
+        sh(["git", "push", "--no-follow-tags", current_remote(), f"{i.sha}:refs/tags/{i.tag}"], cwd=i.worktree,
            check=True, timeout=300)
         return {"status": status(i), "history": [i.done]}
     if i.kind == "hand_over":
@@ -327,10 +327,12 @@ def _push_and_pr(i: Intent, lease: str | None = None) -> str:
                            "not overwriting it")
     # The lease: a branch left by a run that died before opening its PR is factory-owned (detect_target
     # found no PR for it) and is replaced; the lease still refuses if the branch moved since
-    # prepare_worktree's fetch (origin/<branch>, or none). The recorded commit, not whatever HEAD is now.
+    # prepare_worktree's fetch (<remote>/<branch>, or none). The recorded commit, not whatever HEAD is now.
     # 5 min, not sh's hour: the job's time guard leaves budget.PUBLISH for the push and the PR calls.
-    expect = f"refs/heads/{i.branch}:{lease}" if lease is not None else i.branch
-    sh(["git", "push", "--no-follow-tags", f"--force-with-lease={expect}", "origin",
+    if lease is None:
+        lease = rev(wt, f"refs/remotes/{current_remote()}/{i.branch}")
+    expect = f"refs/heads/{i.branch}:{lease}"
+    sh(["git", "push", "--no-follow-tags", f"--force-with-lease={expect}", current_remote(),
         f"{i.sha}:refs/heads/{i.branch}"], cwd=wt, check=True, timeout=300)
     if existing := [p for p in _branch_prs(i) if p.get("baseRefName", i.base) == i.base]:
         return existing[0]["url"]
@@ -384,7 +386,7 @@ def _publish_resumed(i: Intent) -> str:
     if remote != local:
         update_pr(number, wt, body=pause_mod.with_block(pr["body"], _progress_block(i, prior, i.lease, local)))
         # The lease: the PR head this run started from. A merge commit or new commits fast-forward it.
-        sh(["git", "push", "--no-follow-tags", f"--force-with-lease={i.branch}:{i.lease}", "origin",
+        sh(["git", "push", "--no-follow-tags", f"--force-with-lease={i.branch}:{i.lease}", current_remote(),
             f"{local}:refs/heads/{i.branch}"], cwd=wt, check=True, timeout=300)
     body = _pr_body(i, i.block or _progress_block(i, prior, local))
     if i.block is None:

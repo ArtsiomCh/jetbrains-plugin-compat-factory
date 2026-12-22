@@ -11,14 +11,14 @@ import shutil
 import stat
 from pathlib import Path
 
-from .repo_ops import SetupError, public_url, rev, sh, sh_stdout
+from .repo_ops import SetupError, check_remote, public_url, require_github_repo, rev, sh, sh_stdout
 
 VERSION = 1
 RECORD, BUNDLE = "prep.json", "work.bundle"
 _KEYS = ("origin", "base", "base_sha", "branch", "head", "branch_sha", "verify_only", "bundle_sha256", "state")
 # Bound to the preparing runner, or set by the run that continues: never carried over.
-LOCAL_KEYS = frozenset({"repo_path", "repo_url", "worktree", "intent_file", "verify_cmd", "max_fix_attempts",
-                        "auto_gate", "platform_version"})
+LOCAL_KEYS = frozenset({"remote", "remote_identity", "repo_path", "repo_url", "worktree", "intent_file",
+                        "verify_cmd", "max_fix_attempts", "auto_gate", "platform_version"})
 
 
 def _sha256(path: Path) -> str:
@@ -40,20 +40,25 @@ def write(values: dict, out: Path, verify_only: bool = False) -> dict:
     when it didn't exist) is the lease a later push needs; `head` may be a merge commit of the base
     into a resumed PR, whose own pre-merge head stays `resume.head`."""
     repo, wt, out = Path(values["repo_path"]), Path(values["worktree"]), out.resolve()
-    base, branch = values.get("base_branch", "main"), values["branch"]
+    base, branch = values.get("base_branch") or "main", values["branch"]
+    remote = values.get("remote") or "origin"
+    check_remote(repo, remote, values.get("remote_identity") or "", values.get("repo_url"))
     check_full_history(repo)
-    head, base_sha = rev(wt, "HEAD"), rev(repo, f"refs/remotes/origin/{base}")
+    head, base_sha = rev(wt, "HEAD"), rev(repo, f"refs/remotes/{remote}/{base}")
     if rev(repo, f"refs/heads/{branch}") != head:
         raise RuntimeError(f"the worktree's HEAD isn't {branch}")
     if sh(["git", "merge-base", "--is-ancestor", base_sha, head], cwd=repo)[0] != 0:
-        raise RuntimeError(f"{branch} doesn't contain origin/{base}")
-    branch_sha = rev(repo, f"refs/remotes/origin/{branch}")
+        raise RuntimeError(f"{branch} doesn't contain {remote}/{base}")
+    branch_sha = rev(repo, f"refs/remotes/{remote}/{branch}")
     out.mkdir(parents=True, exist_ok=True)
     bundle = out / BUNDLE
-    refs = [f"refs/heads/{branch}", f"refs/remotes/origin/{base}"] + ([f"refs/remotes/origin/{branch}"] if branch_sha else [])
+    refs = [f"refs/heads/{branch}", f"refs/remotes/{remote}/{base}"]
+    if branch_sha:
+        refs.append(f"refs/remotes/{remote}/{branch}")
     # --tags: a plugin build may read them (git describe for its version).
     sh(["git", "bundle", "create", str(bundle), *refs, "--tags"], cwd=repo, check=True, timeout=1800)
-    record = {"version": VERSION, "origin": public_url(sh_stdout(["git", "remote", "get-url", "origin"], cwd=repo)),
+    record = {"version": VERSION, "origin": public_url(sh_stdout(["git", "remote", "get-url", remote], cwd=repo)),
+              "bundle_remote": remote,
               "base": base, "base_sha": base_sha, "branch": branch, "head": head, "branch_sha": branch_sha,
               "verify_only": verify_only, "bundle_sha256": _sha256(bundle),
               "state": {k: v for k, v in values.items() if k not in LOCAL_KEYS}}
@@ -114,11 +119,15 @@ def _rebuild(record: dict, prep_dir: Path, bundle: Path, repo: Path, wt: Path | 
     sh(["git", "init", "-q", str(repo)], check=True)
     sh(["git", "bundle", "verify", "-q", str(bundle)], cwd=repo, check=True)
     sh(["git", "fetch", "-q", "--no-tags", str(bundle), f"+refs/heads/{branch}:refs/heads/{branch}",
-        "+refs/remotes/origin/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"], cwd=repo, check=True, timeout=1800)
+        f"+refs/remotes/{record.get('bundle_remote') or 'origin'}/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"],
+       cwd=repo, check=True, timeout=1800)
     expected = {f"refs/heads/{branch}": record["head"], f"refs/remotes/origin/{base}": record["base_sha"],
                 f"refs/remotes/origin/{branch}": record["branch_sha"]}
     if wrong := [ref for ref, sha in expected.items() if rev(repo, ref) != sha]:
         raise SetupError(f"the bundle's {', '.join(wrong)} don't match {prep_dir / RECORD}")
+    identity = require_github_repo(record["origin"], "prepared origin").lower()
     sh(["git", "remote", "add", "origin", record["origin"]], cwd=repo, check=True)
     if wt:
         sh(["git", "worktree", "add", str(wt), branch], cwd=repo, check=True)
+    else:
+        check_remote(repo, "origin", identity)

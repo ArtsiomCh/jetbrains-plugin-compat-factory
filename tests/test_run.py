@@ -5,6 +5,8 @@ import pytest
 import run
 from factory.repo_ops import SetupError
 
+pytestmark = pytest.mark.usefixtures("plugin_cwd")
+
 ARGS = ["--repo", ".", "--base", "master", "--channel", "eap", "--target-build", "263.1", "--also-fix", "deprecated"]
 
 
@@ -30,12 +32,14 @@ def test_detect_prints_a_preview_and_writes_nothing(tmp_path, monkeypatch, capsy
 
 
 def test_detect_names_the_paused_pr_it_would_pick(monkeypatch, capsys):
-    monkeypatch.setattr(run, "detect_target", lambda inp: {
+    seen = {}
+    monkeypatch.setattr(run, "detect_target", lambda inp: seen.update(inp) or {
         "status": "running", "target_build": "263.1", "target_version": "2026.3",
         "resume": {"number": 7, "url": "u", "head": "a" * 40}, "history": []})
     monkeypatch.setattr(sys, "argv", ["run.py", "detect", "--repo", ".", "--paused", "due"])
     run.main()
     assert "paused_pr=7" in capsys.readouterr().out
+    assert "base_branch" not in seen
 
 
 @pytest.mark.parametrize("extra", [["--paused", "due"], ["--auto-gate", "--verify-only", "--paused", "due"]])
@@ -54,6 +58,8 @@ def test_detect_and_start_decide_on_the_same_input(monkeypatch, tmp_path):
     run.main()
     monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", *ARGS, "--auto-gate"])
     run.main()
+    assert seen["detect"].pop("remote") == seen["start"]["remote"] == "origin"
+    assert seen["detect"].pop("remote_identity") == seen["start"]["remote_identity"]
     assert seen["detect"] == {"repo_path": ".", "base_branch": "master", "product_code": "IIU", "channel": "eap",
                               "target_build": "263.1", "also_fix": ["deprecated"]}
     assert {k: seen["start"][k] for k in seen["detect"]} == seen["detect"]

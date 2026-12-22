@@ -8,12 +8,13 @@ claude /login && codex login    # once; both run on your subscription
 cp .env.example .env            # FACTORY_AGENT, FACTORY_REVIEWER, ...
 export $(grep -v '^#' .env | xargs)
 
-python run.py start --repo ../my-plugin --base main --verify-only   # check only: no agent, no PR
-python run.py start --repo ../my-plugin --base main                 # full run; asks you at the gate
-python run.py start --repo ../my-plugin --base main --no-wait       # pause at the gate and exit
-python run.py start --repo ../my-plugin --base main --channel eap   # track EAP builds instead
-python run.py start --repo ../my-plugin --base main --verify-cmd "./gradlew verifyPlugin"
-python run.py start --repo ../my-plugin --base main --also-fix deprecated   # cleanup PR from compat-cleanup/<build>
+python run.py start --repo ../my-plugin --verify-only   # check the GitHub default branch without an agent or PR
+python run.py start --repo ../my-plugin                 # full run, asks you at the gate
+python run.py start --repo ../my-plugin --remote private --base main   # override both choices
+python run.py start --repo ../my-plugin --no-wait       # pause at the gate and exit
+python run.py start --repo ../my-plugin --channel eap   # track EAP builds instead
+python run.py start --repo ../my-plugin --verify-cmd "./gradlew verifyPlugin"
+python run.py start --repo ../my-plugin --also-fix deprecated   # cleanup PR from compat-cleanup/<build>
 python run.py resume --thread compat-1a2b3c4d --action revise --note "use the new ProjectActivity API"   # fix, verify, back to the gate; no review
 python run.py resume --thread compat-1a2b3c4d --action retry_review   # a new review round, e.g. after the reviewer failed
 pytest
@@ -28,8 +29,11 @@ pytest
 - **Stopping a run on Windows:** stopping the parent shell leaves `python run.py` and a running `claude -p` agent alive; find them by command line and stop them by process ID.
 - Worktrees go to `<plugin repo>/../.compat-worktrees/<repo>-<build>` (cleanup runs: `<repo>-cleanup-<build>`), recreated on every new run. `start --thread` takes only a new thread ID; continue an existing one with `resume`.
 - **A split run** ([design](design.md#agent-code-runs-without-publish-rights)): `run.py prepare --repo ../my-plugin --target-build <build> --out prep/` does the GitHub part (without `--base` it asks GitHub for the default branch) and publishes a hand-over itself. Then `run.py start --from-prep prep/ --repo <new dir>/my-plugin --auto-gate --intent w.json` continues offline in a repository rebuilt from `prep/work.bundle`, and writes `w.json.bundle` next to the intent when the write pushes a commit. `run.py publish --intent w.json --prep prep/ --bundle w.json.bundle --repo <another new dir>/my-plugin` (a new directory each attempt) does the write as the record allows it (exit 2, `status=publish_refused`, when it doesn't fit). Only a prepared run records its write: `--intent` needs `--from-prep`, and `publish` needs `--prep`, `--bundle` and `--repo` (the bundle is absent when nothing is pushed). The new directory and the worktree next to it (`<new dir>/.compat-worktrees/my-plugin-<build>`) must not exist or must be empty.
-- **On a fork:** origin must be your fork; the PRs go there, never to the parent named by `upstream`. With origin on github.com, a `GH_REPO` you set must name the same repository, and an origin with a push URL to another repository (`remote.origin.pushurl`) is refused (exit 2, `status=setup_error`).
-- **A preview:** `run.py detect --repo ../my-plugin --base <default branch>` (`--base` defaults to `main`) runs only the first node, which asks GitHub what a run would pick (a new build, a cleanup with `--also-fix`, a paused draft with `--paused any`) and changes nothing.
+- **Choose the destination.** For `start`, `detect` and `prepare`, pass `--remote NAME` to select a configured remote. Otherwise the factory uses `origin`, then the sole remote. If neither applies, run `git remote -v` and choose or configure a remote. Fetch and every push URL must point to the same github.com repository over HTTPS or SSH. Omit `--base` to use its default branch. Resume reuses the recorded destination and refuses a changed repository.
+- **Overlapping names.** If you have both `team` and `team/fork`, the factory refuses either one because their tracking refs can collide. Rename one remote or use a separate checkout. You can still select an unrelated remote.
+- **Blocked fetch.** If a local tracking ref such as `refs/remotes/origin/release` blocks `release/2026`, inspect the reported ref and remove it only if you know it is stale. Otherwise use a fresh checkout.
+- **On a fork**, select the fork explicitly if needed. For example, `python run.py detect --repo ../my-plugin --remote private` checks the repository named by `private`. On github.com, any inherited `GH_REPO` and every push URL must name that same repository (exit 2, `status=setup_error` on mismatch).
+- **A preview.** `run.py detect --repo ../my-plugin` runs only the first node, which asks GitHub what a run would pick (a new build, a cleanup with `--also-fix`, a paused draft with `--paused any`) and changes nothing.
 - `langgraph dev` opens the same graph in LangGraph Studio, where you can step through nodes and resume the interrupt. Its API runs whatever repository, verify command and agents a caller passes, with your logins: keep it on localhost (its default), and don't share the address.
 
 ## Replay a past PR locally
@@ -42,7 +46,23 @@ To see what the factory makes of a change a human already fixed, without touchin
    git -C origin.git update-ref refs/heads/main <PR base commit>
    git clone origin.git my-plugin
    ```
-2. A wrapper next to them that stubs GitHub and calls the runner: `nodes.open_prs` and `nodes.branch_prs` return `[]`, `publish.execute` raises (every push and PR call goes through it), then `sys.exit(run.main())` (put the factory repo on `sys.path` first).
+2. Save this isolated wrapper as `replay.py` next to the clones. Put the factory repository on `PYTHONPATH` and unset `GH_REPO`. Only this process treats the bare clone as GitHub. Keep publication disabled.
+   ```python
+   import sys
+   from pathlib import Path
+   import run
+   from factory import nodes, publish, repo_ops
+
+   remote = Path(__file__).resolve().with_name("origin.git")
+
+   def refuse(*args, **kwargs):
+       raise RuntimeError("Publication disabled during replay")
+
+   publish.execute = refuse
+   nodes.open_prs = nodes.branch_prs = lambda *args, **kwargs: []
+   repo_ops.github_repo = lambda url: "replay/plugin" if Path(url) == remote else ""
+   sys.exit(run.main())
+   ```
 3. Run it like CI, from Git Bash: `JAVA_HOME` set, `FACTORY_AGENT=claude:opus:medium`, `FACTORY_AGENT_RETRY=claude:opus:high`, `FACTORY_REVIEWER=codex:gpt-6.2-sol:medium`, `FACTORY_REVIEWER_SECOND=claude:opus:medium`, then `python replay.py --db replay.sqlite start --repo my-plugin --base main --target-build <build> --target-version <version> --also-fix deprecated --no-wait`.
 4. It stops at `human_gate` with nothing pushed; compare `git diff origin/main...HEAD` in the worktree (`.compat-worktrees/` next to the clone) and the commit messages with the human fix.
 

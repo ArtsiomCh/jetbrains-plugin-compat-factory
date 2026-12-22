@@ -33,7 +33,7 @@ flowchart TD
     G -->|revise + note: fix, verify, back here| F
     G -->|retry_review: a new round| R
     G -->|reject| DONE
-    P -->|local: the guards refuse the ready PR's commit| G
+    P -->|local: commit or destination refused| G
     V & R -.->|CI: usage limit or job time, work on the branch| PA([pause])
     F -.->|CI: job time, or usage limit without a new commit| PA
     V & F & R -.->|job time, nothing worth a PR| OT([out_of_time])
@@ -47,14 +47,19 @@ codes (0 done, 1 `goal_not_met` / `agent_unavailable` / `out_of_time` / `verify_
 
 ## Flows
 
-**Detect.** `detect_target` picks the target: the latest build on the channel (or `--target-build`), skipped
+**Detect.** `detect_target` accepts only github.com over HTTPS or SSH. It checks a hosted URL before cloning
+and saves the remote name, repository identity and base branch in the checkpoint. Hosted threads keep the
+URL so detection can rebuild a missing cache with the saved remote name. A local thread keeps its explicit checkout path.
+It asks GitHub for the default branch when the caller omits the base. It picks the latest build on the channel (or `--target-build`), skipped
 when its tag or a PR from its branch exists or a same-version compat PR is open ([Targets](design.md#targets-every-new-build-recorded-per-build)).
 A cleanup run (`also_fix`) uses its own branch prefix and skips only an open cleanup PR. With nothing new and
 `resume_mode` set, it picks a paused draft instead (`_pick_paused`).
 `run.py detect` runs the same node alone: a preview of what a run would pick.
 
-**Prepare and bump.** `prepare_worktree` makes a fresh git worktree next to the plugin repo
-(`.compat-worktrees/<repo>-[cleanup-]<build>`) from `origin/<base>`, or, when resuming, from the paused PR's
+**Prepare and bump.** `prepare_worktree` checks for conflicting local tracking refs before fetching
+the base and, if present, the factory branch without pruning unrelated tracking refs.
+It makes a fresh git worktree next to the plugin repo
+(`.compat-worktrees/<repo>-[cleanup-]<build>`) from `refs/remotes/<remote>/<base>`, or, when resuming, from the paused PR's
 head, merging a moved base in. `bump_versions` widens `pluginUntilBuild` (and `platformVersion` when given)
 in `gradle.properties` and commits that.
 
@@ -188,7 +193,7 @@ faked.
 | test_prompt_golden.py | every prompt, byte for byte against tests/golden/ |
 | test_pause.py | state block, routes, pick-up, resumed worktree, publishing |
 | test_publish.py | publish intents: record, load, status, `run.py publish` |
-| test_gh_repo.py | gh calls pinned to origin's repository; `check_origin`'s refusals |
+| test_gh_repo.py | Remote selection, pinned gh calls and refusal of changed destinations |
 | test_prep.py | `prepare` then `start --from-prep` then checked `publish`: record, bundles, rebuilt repositories, hand-over in prepare, refused writes |
 | test_budget.py, test_quota.py | job time guard, quota readings and fallback |
 | test_platform_sources.py | source roles, download, cache |

@@ -19,7 +19,7 @@ def git(cwd, *args):
 
 
 @pytest.fixture
-def repo(tmp_path: Path):
+def repo(tmp_path: Path, bare_github):
     """A plugin checkout with origin = a bare repo holding main."""
     remote, checkout = tmp_path / "remote.git", tmp_path / "plugin"
     git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
@@ -336,13 +336,13 @@ def test_parse_pr_url():
     (False, False, ["compat/263.7000.1"], "waiting for the open PR"),
     (False, False, ["compat/253.1.1", "feature/x"], None),
 ])
-def test_detect_target_per_build(monkeypatch, tag, pr, open_heads, handled):
+def test_detect_target_per_build(monkeypatch, plugin_cwd, tag, pr, open_heads, handled):
     monkeypatch.setattr(nodes, "_repo", lambda s: Path("."))
     monkeypatch.setattr(nodes, "remote_ref_exists", lambda remote, ref, cwd: tag and "compat-checked/263.7307.200" in ref)
-    monkeypatch.setattr(nodes, "branch_prs", lambda branch, cwd, repo:
+    monkeypatch.setattr(nodes, "branch_prs", lambda branch, cwd, repo=None:
                         [{"state": "CLOSED", "labels": []}] if pr and branch == "compat/263.7307.200" else [])
     monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [{"headRefName": h, "url": f"u/{h}"} for h in open_heads])
-    out = nodes.detect_target({"repo_path": ".", "target_build": "263.7307.200", "target_version": "2026.3"})
+    out = nodes.detect_target({"repo_path": ".", "base_branch": "main", "target_build": "263.7307.200", "target_version": "2026.3"})
     if handled:
         assert out["status"] == "already_handled" and handled in out["history"][0]
     else:
@@ -362,12 +362,12 @@ IGNORED = [{"name": "compat-factory-ignore"}]
     ([{"state": "CLOSED", "labels": IGNORED, "url": "u/1"}], True, "rename it"),  # its branch is still there
     ([{"state": "CLOSED", "labels": IGNORED}, {"state": "CLOSED", "labels": []}], False, "already exists"),
 ])
-def test_only_a_closed_ignored_pr_lets_its_build_rerun(monkeypatch, prs, branch_left, handled):
+def test_only_a_closed_ignored_pr_lets_its_build_rerun(monkeypatch, plugin_cwd, prs, branch_left, handled):
     monkeypatch.setattr(nodes, "_repo", lambda s: Path("."))
     monkeypatch.setattr(nodes, "remote_ref_exists", lambda remote, ref, cwd: branch_left and ref.startswith("refs/heads/"))
-    monkeypatch.setattr(nodes, "branch_prs", lambda branch, cwd, repo: prs)
+    monkeypatch.setattr(nodes, "branch_prs", lambda branch, cwd, repo=None: prs)
     monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [])
-    out = nodes.detect_target({"repo_path": ".", "target_build": "263.7307.200", "target_version": "2026.3"})
+    out = nodes.detect_target({"repo_path": ".", "base_branch": "main", "target_build": "263.7307.200", "target_version": "2026.3"})
     if handled:
         assert out["status"] == "already_handled" and handled in out["history"][0]
     else:
@@ -398,13 +398,13 @@ def test_pr_lists_leave_out_fork_prs(monkeypatch, call):
     assert [p["number"] for p in call(repo_ops)] == [2]
 
 
-def test_newer_builds_dont_wait_for_an_ignored_open_pr(monkeypatch):
+def test_newer_builds_dont_wait_for_an_ignored_open_pr(monkeypatch, plugin_cwd):
     monkeypatch.setattr(nodes, "_repo", lambda s: Path("."))
     monkeypatch.setattr(nodes, "remote_ref_exists", lambda remote, ref, cwd: False)
-    monkeypatch.setattr(nodes, "branch_prs", lambda branch, cwd, repo: [])
+    monkeypatch.setattr(nodes, "branch_prs", lambda branch, cwd, repo=None: [])
     monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [
         {"headRefName": "compat/263.7000.1", "url": "u", "labels": IGNORED}])
-    out = nodes.detect_target({"repo_path": ".", "target_build": "263.7307.200", "target_version": "2026.3"})
+    out = nodes.detect_target({"repo_path": ".", "base_branch": "main", "target_build": "263.7307.200", "target_version": "2026.3"})
     assert out["status"] == "running"
 
 
@@ -415,14 +415,14 @@ def test_newer_builds_dont_wait_for_an_ignored_open_pr(monkeypatch):
     ("2026.3", "release", "2026.3.0.1", SetupError),        # would verify 263.7307.200 instead
     (None, "eap", "never asked", "build 263.7307.353"),
 ])
-def test_detect_target_takes_a_release_builds_version_from_the_feed(monkeypatch, given, channel, listed, version):
+def test_detect_target_takes_a_release_builds_version_from_the_feed(monkeypatch, plugin_cwd, given, channel, listed, version):
     monkeypatch.setattr(nodes, "_repo", lambda s: Path("."))
     monkeypatch.setattr(nodes, "remote_ref_exists", lambda remote, ref, cwd: False)
-    monkeypatch.setattr(nodes, "branch_prs", lambda branch, cwd, repo: [])
+    monkeypatch.setattr(nodes, "branch_prs", lambda branch, cwd, repo=None: [])
     monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [])
     monkeypatch.setattr(nodes, "release_version", lambda product, build:
                         pytest.fail("EAP builds aren't in the releases feed") if channel == "eap" else listed)
-    state = {"repo_path": ".", "target_build": "263.7307.353", "channel": channel,
+    state = {"repo_path": ".", "base_branch": "main", "target_build": "263.7307.353", "channel": channel,
              **({"target_version": given} if given else {})}
     if version is SetupError:
         with pytest.raises(SetupError, match="doesn't match"):
@@ -443,6 +443,79 @@ def test_untrusted_env_drops_an_inherited_target_ide(monkeypatch):
 def _state(checkout):
     return {"repo_path": str(checkout), "base_branch": "main", "branch": "compat/263.1",
             "target_build": "263.1", "target_version": "2026.3", "auto_gate": True}
+
+
+@pytest.mark.parametrize("selected, added", [("team", "team/fork"), ("team/fork", "team")])
+def test_prepare_rechecks_remote_overlap_before_fetching(repo, selected, added):
+    checkout, remote = repo
+    git(checkout, "remote", "add", selected, str(remote))
+    identity = nodes.check_remote(checkout, selected)
+    git(checkout, "remote", "add", added, str(remote))
+    sibling = "refs/remotes/team/fork/keep"
+    git(checkout, "update-ref", sibling, "HEAD")
+    with pytest.raises(SetupError, match="overlap"):
+        nodes.prepare_worktree({"repo_path": str(checkout), "target_build": "263.1",
+                                "remote": selected, "remote_identity": identity})
+    assert git(checkout, "rev-parse", "--verify", sibling) == git(checkout, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("stale, requested, present", [
+    ("release", "release/2026", True),
+    ("release/2026", "release", True),
+    ("Release", "release/2026", True),
+    ("compat", "compat/263.1", True),
+    ("compat/263.1/old", "compat/263.1", True),
+    ("compat", "compat/263.1", False),
+    ("compat/263.1/old", "compat/263.1", False),
+])
+def test_prepare_reports_tracking_conflicts_without_changing_refs(repo, stale, requested, present):
+    checkout, remote = repo
+    state = _state(checkout)
+    if requested != state["branch"]:
+        state["base_branch"] = requested
+    if present:
+        git(remote, "update-ref", f"refs/heads/{requested}", "main")
+    # Make an early base fetch visible to the snapshot assertion.
+    git(checkout, "update-ref", "-d", "refs/remotes/origin/main")
+    git(checkout, "config", "core.ignorecase", "true")
+    conflict = f"refs/remotes/origin/{stale}"
+    git(checkout, "update-ref", conflict, "HEAD")
+    before = git(checkout, "show-ref")
+    with pytest.raises(SetupError) as error:
+        nodes.prepare_worktree(state)
+    assert conflict in str(error.value) and f"branch {requested} " in str(error.value)
+    assert "fresh checkout" in str(error.value) and not transient(error.value)
+    assert git(checkout, "show-ref") == before
+
+
+def test_prepare_allows_similarly_named_tracking_refs(repo):
+    checkout, remote = repo
+    git(remote, "update-ref", "refs/heads/release", "main")
+    sibling = "refs/remotes/origin/release-old/2026"
+    git(checkout, "update-ref", sibling, "HEAD")
+    nodes.prepare_worktree({**_state(checkout), "base_branch": "release"})
+    assert git(checkout, "rev-parse", "--verify", sibling) == git(checkout, "rev-parse", "HEAD")
+
+
+def test_prepare_preserves_pr_refs_and_clears_only_the_missing_factory_tip(repo):
+    checkout, remote = repo
+    git(remote, "update-ref", "refs/pull/7/head", "main")
+    git(checkout, "config", "--add", "remote.origin.fetch", "+refs/pull/*/head:refs/remotes/origin/pr/*")
+    git(checkout, "config", "fetch.prune", "true")
+    git(checkout, "fetch", "origin")
+    stale = "refs/remotes/origin/compat/263.1"
+    git(checkout, "update-ref", stale, "HEAD")
+    nodes.prepare_worktree(_state(checkout))
+    assert git(checkout, "rev-parse", "--verify", "refs/remotes/origin/pr/7") == git(checkout, "rev-parse", "HEAD")
+    assert sh(["git", "show-ref", "--verify", "--quiet", stale], cwd=checkout)[0] == 1
+
+
+def test_prepare_cannot_use_a_stale_base(repo):
+    checkout, remote = repo
+    git(remote, "update-ref", "-d", "refs/heads/main")
+    with pytest.raises(RuntimeError, match="fetch") as error:
+        nodes.prepare_worktree(_state(checkout))
+    assert transient(error.value)
 
 
 def test_prepare_worktree_starts_fresh(repo):

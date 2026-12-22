@@ -16,7 +16,7 @@ def git(cwd, *args):
 
 
 @pytest.fixture
-def plugin(tmp_path, monkeypatch):
+def plugin(tmp_path, monkeypatch, bare_github):
     """A CI-like checkout of a plugin whose origin is a bare repo holding main, with no PRs on GitHub."""
     for k in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
         monkeypatch.setenv(k, "factory")
@@ -113,9 +113,26 @@ def test_a_missing_or_partial_record_is_a_setup_error(tmp_path):
 def test_prepare_asks_github_for_the_base_only_when_not_given(plugin, monkeypatch, tmp_path):
     checkout, remote = plugin
     asked = []
-    monkeypatch.setattr(run, "default_branch", lambda repo: asked.append(repo) or "main")
+    monkeypatch.setattr(nodes, "default_branch", lambda repo: asked.append(str(repo)) or "main")
     main(monkeypatch, "prepare", "--repo", checkout, *TARGET, "--out", tmp_path / "prep")
     assert prep.read(tmp_path / "prep")["base"] == "main" and asked == [str(checkout)]
+
+
+def test_named_remote_and_discovered_base_rebuild_as_origin(plugin, monkeypatch, tmp_path):
+    checkout, remote = plugin
+    git(checkout, "remote", "rename", "origin", "private")
+    git(checkout, "remote", "add", "origin", str(tmp_path / "missing.git"))
+    git(checkout, "push", "private", "main:refs/heads/dev", "main:refs/heads/compat/263.1")
+    monkeypatch.setattr(nodes, "default_branch", lambda repo: "dev")
+    out, rebuilt = tmp_path / "prep", tmp_path / "rebuilt"
+    main(monkeypatch, "prepare", "--repo", checkout, "--remote", "private", *TARGET, "--out", out)
+    record = prep.read(out)
+    assert record["base"] == "dev" and record["branch_sha"] == record["base_sha"]
+    assert "remote" not in record["state"] and "remote_identity" not in record["state"]
+    prep.materialize(record, out, rebuilt, None)
+    assert git(rebuilt, "remote") == "origin"
+    assert git(rebuilt, "remote", "get-url", "origin") == git(checkout, "remote", "get-url", "private")
+    assert git(rebuilt, "rev-parse", "origin/dev") == git(rebuilt, "rev-parse", "origin/compat/263.1")
 
 
 def test_a_resumed_pr_reaches_compute_with_its_merge_and_progress(plugin, monkeypatch, tmp_path):
@@ -217,6 +234,7 @@ def test_a_shallow_checkout_cant_be_prepared(plugin, monkeypatch, tmp_path):
     git(checkout, "push", "-q", "origin", "main")
     shallow = tmp_path / "shallow"
     git(tmp_path, "clone", "-q", "--depth", "1", f"file://{remote.as_posix()}", str(shallow))
+    git(shallow, "remote", "set-url", "origin", str(remote))
     with pytest.raises(run.SetupError, match="shallow"):
         main(monkeypatch, "prepare", "--repo", shallow, "--base", "main", *TARGET, "--out", tmp_path / "prep")
 
@@ -227,6 +245,7 @@ def test_a_shallow_checkout_cant_be_prepared(plugin, monkeypatch, tmp_path):
     ["start", "--repo", "w", "--from-prep", "p", "--auto-gate", "--intent", "i.json", *TARGET],
     ["start", "--repo", "w", "--from-prep", "p", "--auto-gate", "--intent", "i.json", "--verify-only"],
     ["start", "--repo", "w", "--from-prep", "p", "--auto-gate", "--intent", "i.json", "--base", "master"],
+    ["start", "--repo", "w", "--from-prep", "p", "--auto-gate", "--intent", "i.json", "--remote", "private"],
     ["prepare", "--repo", ".", "--out", "p", "--verify-only", "--paused", "due"],      # can't touch a paused PR
 ])
 def test_refused_combinations(monkeypatch, argv):

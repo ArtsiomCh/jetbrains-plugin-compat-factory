@@ -283,9 +283,11 @@ new review round, whose concerns get a new answer. In CI (`--auto-gate`) there i
 change opens a PR, ready or held as a draft ([Review](#review)), and merging it is the gate. Escalations are
 drafts titled `[needs human]`. An `approve` overrides the reviewers' concerns, not the guards: a ready PR
 whose commit fails them (one the maintainer made at the gate) is refused, as CI's checked publishing refuses
-it. The refusal writes nothing and goes back to a new, checkpointed gate that shows why (`publish_refused`);
+it. A failed destination check after approval also sends the PR back for a fresh decision.
+The refusal writes nothing and goes back to a new, checkpointed gate that shows why (`publish_refused`);
 that `run.py` call exits 2 with `status=publish_refused`. The next `resume` is answered as any gate:
-`approve` checks the guards again on the new HEAD, and `reject`, `revise` and `retry_review` work as usual.
+Restore the original destination before resuming. `approve` checks the guards again on the current HEAD,
+and `reject`, `revise` and `retry_review` work as usual.
 Under `--auto-gate` there is no gate to go back to: the refusal ends the run.
 
 History: [normal PRs][h-1120-prs], [one round][h-1217-round].
@@ -390,13 +392,34 @@ variable named as one (`*_TOKEN`, `*_PASSWORD`, `*_PRIVATE_KEY` and the like, no
 the Codex login's strings, verbatim, JSON-escaped and line by line. Not covered: values under 16
 characters, credentials the run doesn't know, and the code the coder commits.
 
-gh's writes and reads go to origin's repository, the one the run pushes to: each gh call that names no
-repository gets `GH_REPO` from origin's URL and `GH_HOST=github.com` (`repo_ops.gh_env`), in that call's
+`start`, `detect` and `prepare` use the configured remote named by `--remote`, otherwise `origin`, otherwise
+the sole remote. With no remote or an ambiguous choice they stop at setup. A tracking branch or the name
+`upstream` gives no preference. An explicit `--base` wins. Otherwise detection asks GitHub for the selected
+repository's default branch with `gh api repos/{owner}/{repo} --jq .default_branch`. Only github.com over
+HTTPS or SSH is supported, even with an explicit base. Hosted runs validate `repo_url` before cloning
+and check it against the selected remote. Detection recreates a missing hosted clone with the saved remote name.
+An explicit local path always identifies the checkout to use.
+The selected remote cannot be a slash-delimited prefix of another remote or vice versa. The factory
+checks this again before fetching because the remotes would share a tracking namespace.
+Preparation fetches the exact base and factory branch with pruning disabled, even if configured locally.
+Before fetching, it checks each destination for a local tracking ref above or below it in the ref
+hierarchy, respecting `core.ignorecase`. A conflict stops setup and names the ref and requested branch.
+The maintainer decides whether the ref is safe to remove.
+A missing base stops preparation. When the remote has no factory branch, a new run clears only that
+branch's tracking ref so a stale tip cannot become the push lease. A paused run needs its branch to exist.
+A checkpoint keeps both choices and a credential-free repository identity
+(lowercase owner/name). Resume, worktree
+preparation and local publication recheck it. Older checkpoints retain `origin` and have no saved identity to compare.
+
+In split runs the trusted preparation record supplies the URL and bundle ref namespace. Rebuilding maps
+the prepared refs to `refs/remotes/origin/` and sets up only `origin`. The intent cannot choose a destination.
+
+gh's writes and reads go to the selected repository. Each gh call that names no
+repository gets `GH_REPO` from the selected URL and `GH_HOST=github.com` (`repo_ops.gh_env`), in that call's
 environment only, never the process's or the agents'. Left to itself, gh picks among the checkout's remotes,
-and in a fork's clone that's the parent (`gh repo fork` marks upstream `gh-resolved=base`). github.com only
-(its `www.` and `ssh.` aliases included):
-for another host gh resolves the repository itself, from an inherited `GH_REPO` too. User info in the URL
-is skipped; a github.com URL naming no owner/repository fails the run, as does a failed `git remote get-url`. `check_origin`
+and in a fork's clone that's the parent (`gh repo fork` marks upstream `gh-resolved=base`).
+The `www.` and `ssh.` aliases of github.com are recognized. User info in the URL
+is skipped. A github.com URL naming no owner/repository fails the run, as does a failed `git remote get-url`. `check_remote`
 refuses (exit 2) an inherited `GH_REPO` naming another repository and a push URL to another one; run.py runs
 it before `start`, `detect`, `prepare` and `resume`, and `detect_target` again for `langgraph dev`. Errors
 print URLs without user info.
@@ -680,7 +703,7 @@ open is closed. These additions can take a text a little over 700 characters.
 
 Compute's result is untrusted, so the publisher validates the fields against its own factory checkout and
 cleans them again, with the plugin repository from the workflow's input and the hub from
-`GITHUB_REPOSITORY`. Compute cleans with the worktree's origin and, on CI, the same hub. A hand-over's
+`GITHUB_REPOSITORY`. Compute cleans with the selected remote and saved GitHub identity when available, and on CI the same hub. A hand-over's
 notification carries no report link.
 
 A finding's three fields are one unit: they are kept or cut together, so a proposal is never shown without

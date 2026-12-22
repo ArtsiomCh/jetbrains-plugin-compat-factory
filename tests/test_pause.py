@@ -162,8 +162,9 @@ def picking(monkeypatch, tmp_path):
     monkeypatch.setattr(pause, "now", lambda: NOW)
     monkeypatch.setattr(nodes, "_detect_build", lambda s: {"status": "already_handled", "history": ["checked"]})
     prs = []
-    monkeypatch.setattr(nodes, "labelled_prs", lambda label, cwd, repo: prs)
-    monkeypatch.setattr(nodes, "check_origin", lambda cwd: None)  # tmp_path isn't a repository
+    monkeypatch.setattr(nodes, "labelled_prs", lambda label, cwd, repo=None: prs)
+    monkeypatch.setattr(nodes, "select_remote", lambda *args: "origin")
+    monkeypatch.setattr(nodes, "check_remote", lambda *args: "o/r")
     return prs, {"repo_path": str(tmp_path), "resume_mode": "due", "base_branch": "main"}
 
 
@@ -206,7 +207,7 @@ def git(cwd, *args):
 
 
 @pytest.fixture
-def paused_branch(tmp_path, monkeypatch):
+def paused_branch(tmp_path, monkeypatch, bare_github):
     for k in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
         monkeypatch.setenv(k, "factory")
     for k in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
@@ -506,9 +507,10 @@ def test_a_hand_over_retried_after_its_comment_doesnt_comment_again(gh, paused_p
     assert nodes.hand_over(state)["status"] == "handed_over" and gh == [("label-", 9, pause.LABEL)]
 
 
-def test_every_run_gets_its_id_at_detect(monkeypatch):
+def test_every_run_gets_its_id_at_detect(monkeypatch, plugin_cwd):
     monkeypatch.setattr(nodes, "_detect", lambda state: {"status": "already_handled", "history": []})
-    first, given = nodes.detect_target({}), nodes.detect_target({"run_id": RUN})
+    state = {"repo_path": ".", "base_branch": "main"}
+    first, given = nodes.detect_target(state), nodes.detect_target({**state, "run_id": RUN})
     assert len(first["run_id"]) == 32 and given["run_id"] == RUN
 
 

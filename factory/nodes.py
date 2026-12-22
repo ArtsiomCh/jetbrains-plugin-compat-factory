@@ -25,16 +25,21 @@ from .platform_sources import branch_of_coord, ensure_sources, is_complete, sour
 from .publish import LABEL_TEXT, checked_tag
 from .repo_ops import (BLOCKING_KINDS, GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_IDE, TIMEOUT_RC,
                        TRANSCRIPTS_ENV, SetupError, branch_guards, build_scripts_changed, branch_prs, bump_gradle_properties,
-                       branch_of, build_tuple, changed_lines, check_origin, commit_all, commits_ahead, discard_changes,
-                       get_prop, goal_texts, handles_build, has_blocking, head_sha, ignored, labelled_prs,
-                       open_prs,reason_for, parse_verifier_reports, remote_ref_exists, sh, sh_stdout,
-                       stage_all, tail, target_verified, untrusted_env, verified_builds, verified_ides)
+                       branch_of, build_tuple, changed_lines, check_remote, check_tracking_refs, commit_all, commits_ahead, default_branch,
+                       discard_changes, get_prop, goal_texts, handles_build, has_blocking, head_sha,
+                       ignored, labelled_prs, open_prs, reason_for, parse_verifier_reports, remote_ref_exists,
+                       require_github_repo, select_remote, sh, sh_stdout, stage_all, tail, target_verified, untrusted_env, using_remote,
+                       verified_builds, verified_ides)
 
 WORK_ROOT = Path(os.environ.get("FACTORY_WORK_ROOT", "/tmp/compat-factory"))
 
 
 def _base(state) -> str:
-    return state.get("base_branch", "main")
+    return state.get("base_branch") or "main"
+
+
+def _tracking(state, branch=None) -> str:
+    return f"refs/remotes/{state.get('remote') or 'origin'}/{branch or _base(state)}"
 
 
 def _repo(state) -> Path:
@@ -42,10 +47,17 @@ def _repo(state) -> Path:
     if state.get("repo_path"):
         return Path(state["repo_path"]).resolve()
     url = state["repo_url"]
-    dest = WORK_ROOT / Path(url.rstrip("/").removesuffix(".git")).name
+    name = require_github_repo(url, "repo_url")
+    dest = (WORK_ROOT / name.split("/")[1]).resolve()
     if not dest.exists():
+        if state.get("remote_identity") and state["remote_identity"] != name.lower():
+            raise SetupError("The requested repo_url differs from the checkpoint's repository.")
+        remote = state.get("remote")
+        if remote is not None and (not remote or remote.startswith("-") or
+                                   sh(["git", "check-ref-format", f"refs/remotes/{remote}/HEAD"])[0]):
+            raise SetupError("Invalid hosted remote name.")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        sh(["git", "clone", url, str(dest)], check=True)
+        sh(["git", "clone", *(["--origin", remote] if remote else []), url, str(dest)], check=True)
     return dest
 
 
@@ -64,9 +76,16 @@ def detect_target(state):
     """New work first; with none, a paused draft whose limit has reset (resume_mode, nightly and empty
     manual CI runs). Also the run's id, here so every way into the graph has one before any write
     (publish.done_marker)."""
+    repo = _repo(state)
+    remote = select_remote(repo, state.get("remote"))
+    identity = check_remote(repo, remote, state.get("remote_identity") or "", state.get("repo_url"))
+    # A hosted cache can disappear between invocations. Only an explicit local path is durable.
+    target = {"remote": remote, "remote_identity": identity}
     if state.get("repo_path"):
-        check_origin(state["repo_path"])  # here too: `langgraph dev` runs the graph without run.py
-    return {**_detect(state), "run_id": state.get("run_id") or publish.new_op()}
+        target["repo_path"] = str(repo)
+    with using_remote(remote, identity):
+        target["base_branch"] = state.get("base_branch") or default_branch(repo)
+        return {**target, **_detect({**state, **target}), "run_id": state.get("run_id") or publish.new_op()}
 
 
 def _detect(state):
@@ -115,10 +134,9 @@ def _resume_update(pr: dict, base: str, now: float, any_time: bool) -> dict | No
 def _pick_paused(state) -> dict | None:
     """The oldest paused draft that is due (or due for a hand-over). Only drafts: one marked ready
     was taken over."""
-    repo_url = state.get("repo_url")
-    cwd = None if repo_url else _repo(state)
+    cwd = _repo(state)
     any_time = state.get("resume_mode") == "any"
-    for pr in labelled_prs(pause_mod.LABEL, cwd, repo_url):
+    for pr in labelled_prs(pause_mod.LABEL, cwd):
         if pr.get("isDraft") and _PAUSED_BRANCH.fullmatch(pr["headRefName"]):
             if update := _resume_update(pr, _base(state), pause_mod.now(), any_time):
                 return update
@@ -141,8 +159,7 @@ def _detect_build(state):
             raise SetupError(f"Target version {version} doesn't match build {build}, which is {listed}.")
         version = version or listed
     version = version or f"build {build}"
-    repo_url = state.get("repo_url")
-    remote, cwd = repo_url or "origin", (None if repo_url else _repo(state))
+    remote, cwd = state["remote"], _repo(state)
 
     if state.get("also_fix"):
         # A manual cleanup run stays out of the daily bookkeeping: its own branch prefix (so its PR
@@ -150,7 +167,7 @@ def _detect_build(state):
         # compatible at the default level), and it never pushes one. An open cleanup PR is skipped,
         # not reused: prepare_worktree starts from base, so pushing would drop commits added to it.
         branch = f"compat-cleanup/{build}"
-        if open_cleanup := [p for p in open_prs(cwd, repo_url) if p["headRefName"] == branch]:
+        if open_cleanup := [p for p in open_prs(cwd) if p["headRefName"] == branch]:
             return {"status": "already_handled", "target_build": build, "target_version": version,
                     "history": [f"cleanup PR {open_cleanup[0]['url']} is still open; nothing to do"]}
         return {"status": "running", "target_build": build, "target_version": version,
@@ -161,13 +178,13 @@ def _detect_build(state):
     branch = f"compat/{build}"
     if remote_ref_exists(remote, f"refs/tags/{checked_tag(build)}", cwd):
         handled = f"build {build} was already checked (tag {checked_tag(build)})"
-    elif any(map(handles_build, prs := branch_prs(branch, cwd, repo_url))):
+    elif any(map(handles_build, prs := branch_prs(branch, cwd))):
         handled = f"a PR from {branch} already exists (open, merged or closed)"
     elif prs and remote_ref_exists(remote, f"refs/heads/{branch}", cwd):
         # Only ignored PRs, but the rerun would push over the branch one of them was kept on.
         handled = (f"{branch} still exists for the ignored PR {prs[0].get('url', '')}; "
                    "rename it to rerun the build (docs/operations.md, \"Rerun a build\")")
-    elif pending := [p for p in open_prs(cwd, repo_url)
+    elif pending := [p for p in open_prs(cwd)
                      if _same_ide_version(p["headRefName"], build) and not ignored(p)]:
         handled = f"waiting for the open PR {pending[0]['url']} for the same IDE version"
     else:
@@ -194,7 +211,24 @@ def worktree_path(state, repo: Path) -> Path:
 def prepare_worktree(state):
     repo = _repo(state)
     wt = worktree_path(state, repo)
-    sh(["git", "fetch", "--prune", "origin"], cwd=repo, check=True)
+    remote = state.get("remote") or "origin"
+    check_remote(repo, remote, state.get("remote_identity") or "", state.get("repo_url"))
+    # A wildcard prune also deletes tracking refs populated from refs/pull/* by the maintainer.
+    base, branch = _base(state), state["branch"]
+    for name in (base, branch):
+        if sh(["git", "check-ref-format", f"refs/heads/{name}"], cwd=repo)[0]:
+            raise SetupError(f"Invalid branch name: {name}")
+    # Even deleting an absent factory tip needs an unblocked ref path.
+    destinations = {base: _tracking(state), branch: _tracking(state, branch)}
+    check_tracking_refs(repo, destinations)
+    present = remote_ref_exists(remote, f"refs/heads/{branch}", repo)
+    refs = [f"+refs/heads/{name}:{ref}" for name, ref in destinations.items() if name == base or present]
+    sh(["git", "fetch", "--no-prune", "--refmap=", remote, *refs], cwd=repo, check=True)
+    if not present:
+        if state.get("resume") or not branch.startswith(("compat/", "compat-cleanup/")):
+            raise SetupError(f"Missing remote branch: {branch}")
+        # A stale tip would become the new run's force-with-lease expectation.
+        sh(["git", "update-ref", "--no-deref", "-d", destinations[branch]], cwd=repo, check=True)
     # Always fresh: a leftover worktree holds an older run's commits on an older base. A resumed
     # run never gets here again, because the checkpoint is past this node.
     if wt.exists():
@@ -203,7 +237,7 @@ def prepare_worktree(state):
     sh(["git", "worktree", "prune"], cwd=repo, check=True)
     if state.get("resume"):
         return _prepare_resume(state, repo, wt)
-    sh(["git", "worktree", "add", "-B", state["branch"], str(wt), f"origin/{_base(state)}"],
+    sh(["git", "worktree", "add", "-B", state["branch"], str(wt), _tracking(state)],
        cwd=repo, check=True)
     # The name, not the path: history reaches the PR body, and the path holds the runner's or the
     # maintainer's home directory.
@@ -214,8 +248,8 @@ def _prepare_resume(state, repo: Path, wt: Path) -> dict:
     """The paused PR's branch instead of the base. Its head must be the factory's last push (or the
     push a crashed run had recorded as about to happen); anything else means someone pushed to it.
     A base that moved meanwhile is merged in, not rebased: the reviewed commits stay as they were."""
-    branch, base = state["branch"], f"origin/{_base(state)}"
-    sh(["git", "worktree", "add", "-B", branch, str(wt), f"origin/{branch}"], cwd=repo, check=True)
+    branch, base = state["branch"], _tracking(state)
+    sh(["git", "worktree", "add", "-B", branch, str(wt), _tracking(state, branch)], cwd=repo, check=True)
     head = head_sha(wt)
     update = {"worktree": str(wt), "resume": {**state["resume"], "head": head}, "history": [f"Worktree {wt.name} at {branch}"],
               # The PR head before any base merge: no attempt ran since its counts (goal_progress).
@@ -328,7 +362,7 @@ def verify(state):
     # tests pass, often after a fix. A block the agent may have broken goes back to it as a build
     # problem. A custom command may print the phrase from a step that isn't the verdict.
     if (rc != 0 and not state.get("verify_cmd") and NO_VERIFIER_IDE.search(out)
-            and not build_scripts_changed(wt, f"origin/{_base(state)}")):
+            and not build_scripts_changed(wt, _tracking(state))):
         raise SetupError("verifyPlugin has no IDE to check. Add or fix the pluginVerification { ides { ... } } "
                          "block: the target from the compatFactoryTargetIde property, and the since-build's branch "
                          "(docs/operations.md, \"Verify against your setup\"). Then start a new run:\n"
@@ -345,7 +379,7 @@ def verify(state):
                          f"compatFactoryTargetIde property ({target_ide(state)}) in pluginVerification ides "
                          "(docs/operations.md, \"Verify against your setup\")."})
     # Here, not in the review: a violation is repaired like a failed build, before and after the review round.
-    problems += branch_guards(wt, f"origin/{_base(state)}")
+    problems += branch_guards(wt, _tracking(state))
 
     counts: dict[str, int] = {}
     for p in problems:
@@ -355,7 +389,7 @@ def verify(state):
     if any(p["kind"] == "build" for p in problems):
         history.append(build_failure_excerpt(out))  # the run log is often all a CI run leaves
     update = {"build_ok": rc == 0, "problems": problems, "verified_sha": head_sha(wt), "keep_goal_prev": False,
-              "has_changes": commits_ahead(wt, f"origin/{_base(state)}") > 0}
+              "has_changes": commits_ahead(wt, _tracking(state)) > 0}
     # What the fixes answer, for the reviewer: the first verify, plus the first verifier notices when
     # the build failed before the verifier ran (a cleanup's deprecations only show up then).
     start, found = state.get("start_problems"), [p for p in problems if p["kind"] != "guard"]
@@ -508,7 +542,7 @@ def _attempt_event(state, attempt: int, spec: str | None, reading: quota.Quota, 
     return {"event": "attempt", "attempt": attempt, "coder": spec or "custom", "result": result, "stopped": stopped,
             "origin": origin,
             "lines": changed_lines(wt, f"{start}..HEAD"), "quota": quota.percentages(reading),
-            "branch_lines": changed_lines(wt, f"origin/{_base(state)}...HEAD")}
+            "branch_lines": changed_lines(wt, f"{_tracking(state)}...HEAD")}
 
 
 def fix(state):
@@ -715,7 +749,7 @@ def _save_edits(wt: str, attempt: int) -> str:
 def _work_to_ship(state) -> bool:
     """Worth a draft PR after the coder stopped: not an empty branch, nor only the factory's bump, whose
     open draft would stop scheduled runs from trying the build again (detect_target)."""
-    base = f"origin/{_base(state)}"
+    base = _tracking(state)
     changed = sh_stdout(["git", "diff", "--name-only", f"{base}...HEAD"], cwd=state["worktree"]).strip()
     return bool(changed) and not _is_factory_bump(state, base)
 
@@ -749,7 +783,7 @@ def review(state):
     """The run's one review round (docs/design.md, "Review"): the required reviewer and, when configured and
     its quota has room, a second one, in parallel and blind to each other. A retry_review runs a new round."""
     wt, attempt = state["worktree"], state.get("attempts", 0)
-    head, base = head_sha(wt), f"origin/{_base(state)}"
+    head, base = head_sha(wt), _tracking(state)
     if guards := branch_guards(wt, base):
         # Commits made at the gate before a retry_review: verify's to repair (routes.after_review), and a
         # flagged instruction file could steer a reviewer.
@@ -954,7 +988,7 @@ def human_gate(state):
     # Nothing with side effects before interrupt(): the node re-runs from the top on resume.
     upgraded = _upgraded_review(state)
     state = {**state, **upgraded}
-    _, stat = sh(["git", "diff", "--stat", f"origin/{_base(state)}...HEAD"], cwd=state["worktree"])
+    _, stat = sh(["git", "diff", "--stat", f"{_tracking(state)}...HEAD"], cwd=state["worktree"])
     decision = interrupt({
         "question": f"Open a PR for {state['target_version']} compatibility?",
         "branch": state["branch"],
@@ -1091,7 +1125,7 @@ def _publish(state, intent: publish.Intent, **update) -> dict:
         return {**update, "status": publish.PENDING, "history": [f"Recorded the {intent.kind} write for run.py publish"]}
     # As run.py publish's checked() does in CI. Only the hard guards: approving over the model's concerns
     # stays the maintainer's call.
-    if publish.is_ready(intent) and (issues := publish.ready_issues(intent.worktree, f"origin/{intent.base}",
+    if publish.is_ready(intent) and (issues := publish.ready_issues(intent.worktree, _tracking(state, intent.base),
                                                                     intent.sha)):
         refusal = "the commits break the guards: " + "; ".join(issues)
         if state.get("auto_gate"):
@@ -1099,7 +1133,17 @@ def _publish(state, intent: publish.Intent, **update) -> dict:
         # Back to a fresh gate (routes.after_open_pr): left pending in open_pr, the next resume's action
         # was ignored and the old approve published whatever HEAD then was.
         return {"status": publish.REFUSED, "history": [f"{REFUSED_PREFIX}{refusal}"]}
-    done = publish.execute(intent)
+    remote = state.get("remote") or "origin"
+    identity = state.get("remote_identity") or ""
+    if identity or state.get("repo_path") or state.get("repo_url") or state.get("remote"):
+        try:
+            identity = check_remote(intent.worktree, remote, identity, state.get("repo_url"))
+        except SetupError as e:
+            if state.get("auto_gate") or not publish.is_ready(intent) or (state.get("decision") or {}).get("action") != "approve":
+                raise
+            return {"status": publish.REFUSED, "history": [f"{REFUSED_PREFIX}{e}"]}
+    with using_remote(remote, identity):
+        done = publish.execute(intent)
     return done if done["status"] == "already_handled" else {**update, **done}
 
 

@@ -8,6 +8,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 # Problems that must be gone before the change can ship. invalid-plugin is blocking here because
@@ -459,54 +461,113 @@ def public_url(url: str) -> str:
     return re.sub(r"^([a-z][a-z0-9+.-]*://)[^/]*@", r"\1", url.strip(), flags=re.I)
 
 
-# git's URL forms on github.com: https/http (user info allowed), ssh:// (with a port) and scp-like.
+# git's URL forms on github.com: HTTPS, ssh:// (with a port) and scp-like.
 # ssh.github.com is GitHub's SSH-over-443 host; gh takes neither alias for github.com by itself.
 _HOST = r"(?:(?:www|ssh)\.)?github\.com"
-_GITHUB_URL = re.compile(rf"(?:(?:https?|ssh)://(?:[^/]*@)?{_HOST}(?::\d+)?/|(?:[^/@:]*@)?{_HOST}:)"
+_GITHUB_URL = re.compile(rf"(?:(?:https|ssh)://(?:[^/?#\s]*@)?{_HOST}(?::\d+)?/|(?:[^/@:\s]*@)?{_HOST}:)"
                          r"([\w.-]+)/([\w.-]+?)(?:\.git)?/?", re.I)
 # A URL or the scp form only: git reads `github.com/o/r` as a local path.
-_GITHUB_HOST = re.compile(rf"[a-z][a-z0-9+.-]*://(?:[^/]*@)?{_HOST}(?:[:/]|$)|(?:[^/@:]*@)?{_HOST}:", re.I)
+_GITHUB_HOST = re.compile(rf"(?:https|ssh)://(?:[^/]*@)?{_HOST}(?:[:/]|$)|(?:[^/@:]*@)?{_HOST}:", re.I)
 
 
 def github_repo(url: str) -> str:
     """owner/name of a github.com remote URL, "" for any other remote (notgithub.com, github.com.evil.com)."""
     m = _GITHUB_URL.fullmatch(url.strip())
-    return f"{m.group(1)}/{m.group(2)}" if m else ""
+    if not m or any(part in (".", "..") for part in m.groups()):
+        return ""
+    return f"{m.group(1)}/{m.group(2)}"
 
 
-def _origin_urls(cwd: str | Path | None, *flags: str) -> list[str]:
-    """[] when there is no origin. A failed lookup raises (RuntimeError, retried in the graph): read as
-    "no origin", it would silently drop gh_env's pin."""
-    rc, out, err = run(["git", "remote", "get-url", *flags, "origin"], cwd=cwd, timeout=60)
+# Detection and publication each make nested gh calls. Scope the remote to the synchronous
+# operation so concurrent graph runs never share a process-wide destination.
+_active_remote = ContextVar("factory_remote", default=("origin", ""))
+
+
+@contextmanager
+def using_remote(remote: str, identity: str):
+    token = _active_remote.set((remote, identity))
+    try:
+        yield
+    finally:
+        _active_remote.reset(token)
+
+
+def current_remote() -> str:
+    return _active_remote.get()[0]
+
+
+def _ignore_case(cwd: str | Path) -> bool:
+    default = "true" if os.name == "nt" else "false"
+    return sh_stdout(["git", "config", "--bool", "--default", default, "--get", "core.ignorecase"],
+                     cwd=cwd, timeout=60).strip() == "true"
+
+
+def check_tracking_refs(cwd: str | Path, destinations: dict[str, str]) -> None:
+    # Check before fetching: git can update one destination even when another is blocked.
+    ignore_case = _ignore_case(cwd)
+    refs = sh_stdout(["git", "for-each-ref", "--format=%(refname)", "refs/remotes/"], cwd=cwd)
+    for branch, destination in destinations.items():
+        target = destination.casefold() if ignore_case else destination
+        for ref in refs.splitlines():
+            existing = ref.casefold() if ignore_case else ref
+            if existing.startswith(target + "/") or target.startswith(existing + "/"):
+                raise SetupError(f"Local tracking ref {ref} blocks preparing branch {branch} at {destination}. "
+                                 "Inspect and remove the conflicting ref if stale, or use a fresh checkout.")
+
+
+def select_remote(cwd: str | Path, requested: str | None) -> str:
+    names = sh_stdout(["git", "remote"], cwd=cwd, timeout=60).splitlines()
+    if not names:
+        raise SetupError("No remotes configured. Configure a remote first with git remote add NAME URL.")
+    if requested is None:
+        requested = "origin" if "origin" in names else names[0] if len(names) == 1 else None
+    if not requested or requested.startswith("-") or requested not in names:
+        raise SetupError(f"Choose a configured remote with --remote NAME (available: {', '.join(names)}).")
+    if len(names) == 1:
+        return requested
+    ignore_case = _ignore_case(cwd)
+    selected = requested.casefold() if ignore_case else requested
+    for other in names:
+        if other == requested:
+            continue
+        candidate = other.casefold() if ignore_case else other
+        if candidate == selected or candidate.startswith(selected + "/") or selected.startswith(candidate + "/"):
+            raise SetupError(f"Remotes {requested} and {other} overlap under refs/remotes/. "
+                             "Rename one with git remote rename or use a separate checkout.")
+    return requested
+
+
+def _remote_urls(cwd: str | Path | None, remote: str, *flags: str) -> list[str]:
+    """A failed lookup must never silently drop gh_env's pin."""
+    rc, out, err = run(["git", "remote", "get-url", *flags, remote], cwd=cwd, timeout=60)
     if rc == 2:  # git: no such remote
         return []
     if rc != 0:
-        raise RuntimeError(f"reading origin's URL in {cwd} failed ({rc}):\n{tail(err)}")
+        raise RuntimeError(f"reading {remote}'s URL in {cwd} failed ({rc}):\n{tail(err)}")
     return [u.strip() for u in out.splitlines() if u.strip()]  # lines: a local path may hold spaces
 
 
-def _github_name(url: str) -> str:
-    """github_repo, failing closed on a github.com URL it can't read: gh would fall back to its own pick."""
+def require_github_repo(url: str, remote: str) -> str:
     name = github_repo(url)
     if not name and _GITHUB_HOST.match(url.strip()):
-        raise SetupError(f"origin's URL {public_url(url)} is on github.com, but names no owner/repository.")
+        raise SetupError(f"{remote}'s URL {public_url(url)} is on github.com, but names no owner/repository.")
+    if not name:
+        raise SetupError(f"{remote} must use a github.com repository over HTTPS or SSH.")
     return name
 
 
-def origin_repo(cwd: str | Path | None) -> str:
-    """owner/name of cwd's origin on github.com, "" when there's none or it's another host."""
-    urls = _origin_urls(cwd)
-    return _github_name(urls[0]) if urls else ""
-
-
-def gh_env(cwd: str | Path | None) -> dict[str, str] | None:
-    """The environment for a gh call that names no repository: origin's repository on github.com. Without
+def gh_env(cwd: str | Path | None) -> dict[str, str]:
+    """The environment for a gh call that names no repository: the selected remote's repository on github.com. Without
     it gh picks among all of the checkout's remotes, and in a fork's clone (`gh repo fork` marks upstream
     gh-resolved=base) that's the parent, which would get the run's PRs and labels (docs/design.md, "Agent
-    code runs without publish rights"). GH_HOST too: an inherited one redirects gh even with GH_REPO set.
-    None (gh's own resolution, an inherited GH_REPO included) when origin isn't on github.com."""
-    name = origin_repo(cwd)
-    return {**os.environ, "GH_REPO": name, "GH_HOST": "github.com"} if name else None
+    code runs without publish rights"). GH_HOST too: an inherited one redirects gh even with GH_REPO set."""
+    remote, identity = _active_remote.get()
+    if "/" in identity:
+        name = identity
+    else:
+        urls = _remote_urls(cwd, remote)
+        name = require_github_repo(urls[0] if urls else "", remote)
+    return {**os.environ, "GH_REPO": name, "GH_HOST": "github.com"}
 
 
 def _gh_repo_name(spec: str) -> str:
@@ -519,33 +580,42 @@ def _gh_repo_name(spec: str) -> str:
     return "/".join(parts).lower() if len(parts) == 2 and all(parts) else ""
 
 
-def check_origin(cwd: str | Path) -> None:
-    """Before a run reaches GitHub: its pushes go to origin and its gh calls to origin's repository
-    (gh_env), so a GH_REPO and origin's push URLs must name that one too. github.com only: off it, gh_env
-    pins nothing, and a GH_REPO is how gh finds a GHES repository."""
-    try:
-        fetch = _origin_urls(cwd)
-        pushes = _origin_urls(cwd, "--push", "--all") if fetch else []
-    except RuntimeError as e:
-        raise SetupError(str(e)) from e
-    if not fetch or not (origin := _github_name(fetch[0])):
-        return  # no origin: the run fails on its own first fetch, with git's message
+def check_remote(cwd: str | Path, remote: str, expected: str = "", repo_url: str | None = None) -> str:
+    """Return a credential-free identity. Legacy checkpoints have no expected identity."""
+    fetch = _remote_urls(cwd, remote)
+    pushes = _remote_urls(cwd, remote, "--push", "--all") if fetch else []
+    if not fetch or not pushes:
+        raise SetupError(f"Missing remote {remote}; check --remote and the checkout.")
+    # A new remote can overlap the selected tracking namespace without changing either URL.
+    select_remote(cwd, remote)
+    name = require_github_repo(fetch[0], remote)
+    # Hosted clones are cached by repository name, which different owners can share.
+    if repo_url:
+        requested = require_github_repo(repo_url, "repo_url")
+        if requested.lower() != name.lower():
+            raise SetupError("The cached checkout's remote does not match repo_url.")
+    identity = name.lower()
+    if expected and expected != identity:
+        raise SetupError(f"Remote {remote} changed since detection; restore the original repository.")
     pinned = os.environ.get("GH_REPO", "").strip()
-    if pinned and _gh_repo_name(pinned) != origin.lower():
-        raise SetupError(f"GH_REPO is {public_url(pinned)}, but the run pushes to origin ({origin}); unset "
-                         f"GH_REPO or set it to {origin}.")
+    if pinned and _gh_repo_name(pinned) != name.lower():
+        raise SetupError(f"GH_REPO is {public_url(pinned)}, but the run pushes to {remote} ({name}); unset "
+                         f"GH_REPO or set it to {name}.")
     # The strict parser: git reads `a/fork` or `github.com/a/fork.git` as a local path.
-    if other := [u for u in pushes if github_repo(u).lower() != origin.lower()]:
-        raise SetupError(f"origin pushes to {public_url(other[0])} but fetches from {origin}; the run reads "
-                         f"PRs from one and pushes to the other. Remove remote.origin.pushurl or point it "
+    if other := [u for u in pushes if github_repo(u).lower() != name.lower()]:
+        raise SetupError(f"{remote} pushes to {public_url(other[0])} but fetches from {name}; the run reads "
+                         f"PRs from one and pushes to the other. Remove remote.{remote}.pushurl or point it "
                          f"at the same repository.")
+    return identity
 
 
 def default_branch(cwd: str | Path) -> str:
     """From the API: a scheduled run's event payload doesn't reliably carry the repository, and a CI
     checkout has no origin/HEAD."""
-    name = sh_stdout(["gh", "repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"],
-                     cwd=cwd, timeout=300, env=gh_env(cwd)).strip()
+    # gh repo view can ignore GH_REPO in a fork checkout (docs/history.md, 2026-12-22).
+    env = gh_env(cwd)
+    name = sh_stdout(["gh", "api", "repos/{owner}/{repo}", "--jq", ".default_branch // empty"],
+                     cwd=cwd, timeout=300, env=env).strip()
     if not name:
         raise SetupError(f"No default branch found for the repository in {cwd}; pass --base.")
     return name
@@ -629,7 +699,7 @@ def has_label(pr: dict, name: str) -> bool:
 def gh_api(path: str, cwd: str | Path, method: str = "GET", payload: dict | None = None) -> str:
     """REST, not `gh pr edit`, which needs a read:project scope (docs/gotchas.md). The payload goes on
     stdin: a PR body can exceed the Windows command-line limit. `{owner}/{repo}` in the path is the
-    repository of cwd's origin (gh_env)."""
+    selected repository (gh_env)."""
     cmd = ["gh", "api", "-X", method, path] + (["--input", "-"] if payload is not None else [])
     return sh_stdout(cmd, cwd=cwd, timeout=300, input=json.dumps(payload) if payload is not None else None,
                      env=gh_env(cwd))

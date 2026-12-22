@@ -572,14 +572,19 @@ def public_guard(repo: str = "", hub: str = "", secrets: list[str] | None = None
 
 
 def _run_guard(state: dict, secrets: list[str]) -> Guard:
-    """The plugin repository from the worktree's origin; on CI, the hub is the repository running the workflow."""
+    """Keep the original plugin identity even if the worktree is gone or has been retargeted."""
     repo, wt = "", state.get("worktree") or ""
     if wt and Path(wt).is_dir():
-        rc, out, _ = run(["git", "remote", "get-url", "origin"], cwd=wt, timeout=30, env=untrusted_env())
+        rc, out, _ = run(["git", "remote", "get-url", state.get("remote") or "origin"],
+                         cwd=wt, timeout=30, env=untrusted_env())
         if not rc:
             repo = "/".join(re.split(r"[/:\\]", out.strip().rstrip("/").removesuffix(".git"))[-2:])
     hub = os.environ.get("GITHUB_REPOSITORY", "") if os.environ.get("GITHUB_ACTIONS") == "true" else ""
-    return public_guard(repo, hub, secrets)
+    guard = public_guard(repo, hub, secrets)
+    saved = state.get("remote_identity") or ""
+    if REPO.fullmatch(saved) and saved not in guard.repos:
+        return Guard(guard.secrets, (*guard.repos, saved))
+    return guard
 
 
 def clean_findings(findings: list[PublicFinding], checks: Guard, *leads: str) -> tuple[list[str], list[PublicFinding]]:

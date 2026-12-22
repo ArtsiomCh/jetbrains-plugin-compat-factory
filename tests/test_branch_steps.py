@@ -16,7 +16,7 @@ def git(cwd, *args):
 
 
 @pytest.fixture
-def branch_worktree(tmp_path: Path, monkeypatch):
+def branch_worktree(tmp_path: Path, monkeypatch, bare_github):
     remote, wt = tmp_path / "remote.git", tmp_path / "wt"
     git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
     git(tmp_path, "clone", "-q", str(remote), str(wt))
@@ -117,7 +117,7 @@ def test_a_local_ready_pr_refuses_build_output_committed_after_the_review(branch
     assert nodes._publish(state, nodes._new_pr(state, "t", "b", draft=True, done=""))["status"] == "escalated"
 
 
-@pytest.mark.parametrize("second", ["reject", "approve"])
+@pytest.mark.parametrize("second", ["reject", "approve", "restore_then_reject"])
 def test_a_refused_local_publish_goes_back_to_a_fresh_gate(branch_worktree, monkeypatch, tmp_path, capsys, second):
     """A refusal left open_pr pending: the next resume's action was ignored, and the earlier approve
     published whatever HEAD then was."""
@@ -132,23 +132,30 @@ def test_a_refused_local_publish_goes_back_to_a_fresh_gate(branch_worktree, monk
     with SqliteSaver.from_conn_string(str(tmp_path / "f.sqlite")) as saver:
         graph = run.build_graph().compile(checkpointer=saver)
         config = {"configurable": {"thread_id": "t"}}
-        graph.update_state(config, {**state, "auto_gate": False, "status": "running", "history": [],
+        graph.update_state(config, {**state, "remote": "origin", "remote_identity": "example/plugin",
+                                    "auto_gate": False, "status": "running", "history": [],
                                     "review": {"verdict": "approve", "concerns": [], "summary": ""}},
                            as_node="review")
         assert run.drive(graph, None, config, interactive=False) is None  # at the gate
-        (wt / ".kotlin").mkdir()
-        (wt / ".kotlin" / "x.salive").write_text("")
-        git(wt, "add", "-A")
-        git(wt, "commit", "-q", "-m", "at the gate")
+        if second == "restore_then_reject":
+            git(wt, "remote", "set-url", "origin", "https://github.com/other/plugin")
+        else:
+            (wt / ".kotlin").mkdir()
+            (wt / ".kotlin" / "x.salive").write_text("")
+            git(wt, "add", "-A")
+            git(wt, "commit", "-q", "-m", "at the gate")
         resume = lambda action: run.drive(graph, Command(resume={"action": action, "note": ""}), config,
                                           interactive=True)
         assert resume("approve") == publish.REFUSED and writes == []
         assert "status=publish_refused" in capsys.readouterr().err
         assert graph.get_state(config).next == ("human_gate",)
-        git(wt, "rm", "-q", "-r", ".kotlin")
-        git(wt, "commit", "-q", "-m", "drop it")
+        if second == "restore_then_reject":
+            git(wt, "remote", "set-url", "origin", str(tmp_path / "remote.git"))
+        else:
+            git(wt, "rm", "-q", "-r", ".kotlin")
+            git(wt, "commit", "-q", "-m", "drop it")
         head = git(wt, "rev-parse", "HEAD").strip()
-        if second == "reject":
+        if second != "approve":
             assert resume("reject") == "rejected" and writes == []
             assert graph.get_state(config).values["history"][-2:] == ["Maintainer: reject", "Stopped by maintainer"]
         else:

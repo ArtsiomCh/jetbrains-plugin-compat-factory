@@ -85,8 +85,13 @@ quote the old commit IDs; [docs/commit-map.txt](docs/commit-map.txt) maps them t
 
 ```bash
 pip install -e ".[dev]" && pytest
-python run.py start --repo ../my-plugin --base main --verify-only   # needs JAVA_HOME
+python run.py start --repo ../my-plugin --verify-only   # needs JAVA_HOME
 ```
+
+The factory supports github.com repositories over HTTPS or SSH. It uses `origin` if present, otherwise
+the only configured remote. With several remotes and no
+`origin`, choose one with `--remote NAME`. The base defaults to that repository's GitHub default branch.
+Use `--base BRANCH` to override it.
 
 To run it every night on your own plugins, set up a hub: a private repository with a copy of the hub
 workflow, your `plugins.yml` and a GitHub App. [Set up the hub](docs/operations.md#set-up-the-hub) lists what

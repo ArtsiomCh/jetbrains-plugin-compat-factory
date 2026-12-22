@@ -1,6 +1,26 @@
 import pytest
 
 
+@pytest.fixture
+def bare_github(tmp_path, monkeypatch):
+    """Only this fixture's bare repository stands in for GitHub."""
+    from pathlib import Path
+    from factory import repo_ops
+    parse = repo_ops.github_repo
+    remote = tmp_path / "remote.git"
+    monkeypatch.setattr(repo_ops, "github_repo",
+                        lambda url: "example/plugin" if Path(url) == remote else parse(url))
+
+
+@pytest.fixture
+def plugin_cwd(tmp_path, monkeypatch):
+    """Tests passing --repo . must not depend on the factory checkout's remotes."""
+    from factory.repo_ops import sh
+    monkeypatch.chdir(tmp_path)
+    sh(["git", "init", "-q"], check=True)
+    sh(["git", "remote", "add", "origin", "https://github.com/example/plugin.git"], check=True)
+
+
 @pytest.fixture(autouse=True)
 def no_release_feed(monkeypatch):
     """detect_target checks a given release build against the feed; tests of that set their own."""
@@ -10,7 +30,7 @@ def no_release_feed(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_gh_target(monkeypatch):
-    """An exported GH_REPO or GH_HOST would fail check_origin in tests that don't set their own."""
+    """An exported GH_REPO or GH_HOST would interfere with tests that don't set their own."""
     monkeypatch.delenv("GH_REPO", raising=False)
     monkeypatch.delenv("GH_HOST", raising=False)
 

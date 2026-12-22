@@ -20,7 +20,9 @@ class FactoryState(TypedDict):
     # ---- input -------------------------------------------------------------
     repo_path: NotRequired[str]        # local checkout of the plugin repo ...
     repo_url: NotRequired[str]         # ... or a URL to clone (for hosted runtimes)
-    base_branch: NotRequired[str]      # default "main"
+    remote: NotRequired[str]
+    remote_identity: NotRequired[str]
+    base_branch: NotRequired[str]      # discovered from GitHub when omitted
     product_code: NotRequired[str]     # JetBrains product to track, default "IIU"
     channel: NotRequired[str]          # "release" or "eap"
     target_build: NotRequired[str]     # e.g. "253.28294.334"; detected when absent

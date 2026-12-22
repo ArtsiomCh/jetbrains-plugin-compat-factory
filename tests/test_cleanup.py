@@ -116,12 +116,12 @@ def test_goal_progress_counts_clean_verifies_only():
     (["compat-cleanup/263.7307.200"], True),
     (["compat/263.7000.1", "compat-cleanup/263.1.1"], False),  # a compat PR doesn't hold it back
 ])
-def test_detect_target_cleanup_ignores_daily_bookkeeping(monkeypatch, open_heads, handled):
+def test_detect_target_cleanup_ignores_daily_bookkeeping(monkeypatch, plugin_cwd, open_heads, handled):
     monkeypatch.setattr(nodes, "_repo", lambda s: Path("."))
     monkeypatch.setattr(nodes, "remote_ref_exists", lambda *a: pytest.fail("the tag must not be checked"))
     monkeypatch.setattr(nodes, "branch_prs", lambda *a: pytest.fail("closed PRs must not count"))
     monkeypatch.setattr(nodes, "open_prs", lambda cwd, repo=None: [{"headRefName": h, "url": f"u/{h}"} for h in open_heads])
-    out = nodes.detect_target({"repo_path": ".", "target_build": "263.7307.200", "target_version": "2026.3",
+    out = nodes.detect_target({"repo_path": ".", "base_branch": "main", "target_build": "263.7307.200", "target_version": "2026.3",
                                "also_fix": ["deprecated"]})
     if handled:
         assert out["status"] == "already_handled" and "still open" in out["history"][0]
@@ -143,7 +143,7 @@ VERIFY = [sys.executable, "-c", "\n".join([
 
 
 @pytest.fixture
-def cleanup_run(tmp_path: Path, monkeypatch):
+def cleanup_run(tmp_path: Path, monkeypatch, bare_github):
     remote, checkout = tmp_path / "remote.git", tmp_path / "plugin"
     git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
     git(tmp_path, "clone", "-q", str(remote), str(checkout))

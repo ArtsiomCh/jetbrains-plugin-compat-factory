@@ -3,6 +3,28 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-22 — Report tracking ref conflicts before fetching
+
+After a remote replaces `release` with `release/2026` or the reverse, the old local tracking ref
+can block an exact fetch. Retrying cannot resolve that conflict. Preparation now reports the blocking
+ref and requested branch before either destination changes, leaving cleanup to the maintainer.
+
+## 2026-12-22 — Select the plugin remote and discover its default branch
+
+Local clones can use another name for the plugin remote and a default branch other than `main`.
+`start`, `detect` and `prepare` now share remote selection and GitHub default-branch discovery.
+In a fork checkout, `gh repo view` ignored `GH_REPO` in a probe. Discovery uses `gh api` with
+the selected repository's `GH_REPO` and `GH_HOST` so a parent cannot supply the fork's base.
+The factory now accepts only github.com over HTTPS or SSH. An explicit base skipped discovery but
+left later PR calls on other hosts vulnerable to an inherited `GH_REPO` redirecting them elsewhere.
+Hosted threads retain the URL and remote name so detection can recreate a missing clone and recheck its identity.
+Checkpoints bind local writes to the selected repository so a configuration change while the gate waits
+cannot silently redirect publication. Split runs continue to rebuild the prepared repository as `origin`.
+A destination refusal after approval returns to a fresh gate so restoring the remote cannot reuse the approval.
+Selection and revalidation reject overlapping tracking namespaces like `team` and `team/fork`.
+Wildcard pruning also deleted unrelated tracking refs such as those fetched from `refs/pull/*`.
+Preparation now fetches exact branches without pruning and clears a stale factory tip only after checking absence.
+
 ## Status (2026-12-03; the hub, 2026-12-10)
 
 Since 2026-12-10 the factory is developed in this repository, and the maintainer's private hub holds only

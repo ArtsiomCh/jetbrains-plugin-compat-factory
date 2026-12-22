@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Run the factory locally with a SQLite checkpointer, so a paused run can be resumed later.
 
-  python run.py start  --repo ../my-plugin --base main   # detect latest IDE, run, ask at the gate
-  python run.py start  --repo ../my-plugin --base main --target-build 253.28294.334 --target-version 2025.3
+  python run.py start  --repo ../my-plugin   # use the GitHub default branch, detect latest IDE, ask at the gate
+  python run.py start  --repo ../my-plugin --remote private --base main   # override both choices
+  python run.py start  --repo ../my-plugin --target-build 253.28294.334 --target-version 2025.3
   python run.py start  --repo . --auto-gate   # unattended: no prompt; merging the PR is the gate
-  python run.py start  --repo ../my-plugin --base main --no-wait   # pause at the gate and exit
-  python run.py start  --repo ../my-plugin --base main --also-fix deprecated   # manual cleanup run
+  python run.py start  --repo ../my-plugin --no-wait   # pause at the gate and exit
+  python run.py start  --repo ../my-plugin --also-fix deprecated   # manual cleanup run
   python run.py resume --thread <id> --action approve|revise|reject|retry_review [--note "..."]
   python run.py start  --repo . --auto-gate --paused due   # continue a paused draft when nothing is new
-  python run.py detect --repo . --base main   # a preview: is there work? Prints work=true|false
+  python run.py detect --repo .   # a preview: is there work? Prints work=true|false
   python run.py prepare --repo . --paused due --out prep/   # detect, fetch, worktree: the part that needs GitHub ...
   python run.py start --from-prep prep/ --repo work/plugin --auto-gate --intent w.json   # ... the rest, offline ...
   python run.py publish --intent w.json --prep prep/ --bundle w.json.bundle --repo pub/plugin   # ... its write, checked
@@ -30,6 +31,7 @@ import shlex
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from langgraph.checkpoint.memory import MemorySaver
@@ -41,7 +43,7 @@ from factory.agents import (SAME_VENDOR_REVIEW_NOTE, agent_spec, ci_reviewer_spe
                             same_vendor_review)
 from factory.graph import build_graph, transient
 from factory.nodes import detect_target, worktree_path
-from factory.repo_ops import (CLEANUP_KINDS, TRANSCRIPTS_ENV, SetupError, check_origin, default_branch, has_blocking,
+from factory.repo_ops import (CLEANUP_KINDS, TRANSCRIPTS_ENV, SetupError, check_remote, select_remote, has_blocking,
                               parse_also_fix, sh)
 from factory.routes import DEFAULT_MAX_FIX_ATTEMPTS
 
@@ -108,8 +110,7 @@ def drive(graph, inp, config, interactive: bool) -> str | None:
 
         print("\n=== Waiting for you ===\n" + json.dumps(transcripts.redact_data(paused), indent=2, default=str))
         if refusal := paused.get("publish_refused"):
-            # The fix is a commit outside the run, so no prompt; the gate waits for the next resume.
-            print(f"\nFix the branch, then: python run.py resume --thread {thread} --action approve")
+            print(f"\nFix the branch or restore the destination, then: python run.py resume --thread {thread} --action approve")
             print(transcripts.redact(f"\nstatus={publish.REFUSED}\n{refusal_line(refusal)}"), file=sys.stderr)
             return publish.REFUSED
         if not interactive:
@@ -258,10 +259,11 @@ def step_output(outputs: dict[str, str]) -> None:
             f.writelines(f"{k}={v}\n" for k, v in outputs.items())
 
 
-def add_target_args(p: argparse.ArgumentParser, base: str | None = "main") -> None:
+def add_target_args(p: argparse.ArgumentParser) -> None:
     """What decides the target: shared by start, detect and prepare, so all decide the same way."""
     p.add_argument("--repo", required=True)
-    p.add_argument("--base", default=base)
+    p.add_argument("--remote", help="configured remote name (origin, otherwise the only remote)")
+    p.add_argument("--base", help="base branch (default from GitHub)")
     p.add_argument("--product", default="IIU")
     p.add_argument("--channel", default="release", choices=["release", "eap"])
     p.add_argument("--target-build", type=build_arg)
@@ -274,9 +276,22 @@ def add_target_args(p: argparse.ArgumentParser, base: str | None = "main") -> No
                         "whose usage limit has reset (due), or the oldest regardless (any)")
 
 
+@contextmanager
+def _remote_preflight():
+    # CLI preflight runs outside the graph's retry policy.
+    try:
+        yield
+    except SetupError:
+        raise
+    except (RuntimeError, OSError) as e:
+        raise SetupError(str(e)) from e
+
+
 def target_input(args) -> dict:
-    inp = {"repo_path": args.repo, "base_branch": args.base, "product_code": args.product,
-           "channel": args.channel}
+    inp = {"repo_path": args.repo, "remote": args.remote, "remote_identity": args.remote_identity,
+           "product_code": args.product, "channel": args.channel}
+    if args.base is not None:
+        inp["base_branch"] = args.base
     for key in ("target_build", "target_version"):
         if getattr(args, key):
             inp[key] = getattr(args, key)
@@ -316,7 +331,7 @@ def main() -> int:
                         "comes from DIR. Needs --auto-gate and --intent: nothing here reaches GitHub")
 
     p = sub.add_parser("prepare")
-    add_target_args(p, base=None)
+    add_target_args(p)
     p.add_argument("--verify-only", action="store_true", help="the continuing run stops after verify")
     p.add_argument("--out", required=True, metavar="DIR", help="where the record and the bundle go")
 
@@ -368,8 +383,8 @@ def main() -> int:
         if not (args.auto_gate and args.intent):
             ap.error("--from-prep needs --auto-gate and --intent: the continuing run has no GitHub access")
         if (args.target_build or args.target_version or args.also_fix or args.paused
-                or args.verify_only or (args.base, args.product, args.channel) != ("main", "IIU", "release")):
-            ap.error("with --from-prep, the base, the target, the paused PR and --verify-only come from the "
+                or args.remote is not None or args.verify_only or (args.base, args.product, args.channel) != (None, "IIU", "release")):
+            ap.error("with --from-prep, the remote, the base, the target, the paused PR and --verify-only come from the "
                      "prepared run")
         record = prep.read(Path(args.from_prep))
         if not record["verify_only"]:
@@ -405,15 +420,15 @@ def main() -> int:
         except ValueError as e:
             ap.error(f"{selfeval.SETTING}: {e}")
     if args.cmd in ("start", "detect", "prepare") and not record:
-        check_origin(args.repo)
+        with _remote_preflight():
+            args.remote = select_remote(args.repo, args.remote)
+            args.remote_identity = check_remote(args.repo, args.remote)
     if args.cmd == "detect":
         detect(target_input(args))
         return 0
     if args.cmd == "prepare":
         # detect_target's run_id travels in the record: the continuing run's write is this run's.
-        inp = {**target_input(args),
-               "base_branch": args.base or retried("default_branch", lambda: default_branch(args.repo))}
-        prepare_run(inp, Path(args.out), args.verify_only)
+        prepare_run(target_input(args), Path(args.out), args.verify_only)
         return 0
     if args.cmd == "publish":
         publish_recorded(args.intent, Path(args.prep), Path(args.bundle), Path(args.repo))
@@ -456,7 +471,9 @@ def main() -> int:
                 raise SetupError(f"No run with thread {args.thread} in {args.db}")
             state = graph.get_state(config).values
             if repo := state.get("repo_path"):
-                check_origin(repo)
+                with _remote_preflight():
+                    check_remote(repo, state.get("remote") or "origin", state.get("remote_identity") or "",
+                                 state.get("repo_url"))
             inp = Command(resume={"action": args.action, "note": args.note})
             value = state.get("self_eval", os.environ.get(selfeval.SETTING) or "auto")
             if state.get("verify_only") or state.get("intent_file"):
