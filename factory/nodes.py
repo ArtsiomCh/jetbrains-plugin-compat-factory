@@ -597,10 +597,10 @@ def fix(state):
     answers_file = new_answers_file() if answering else ""
     agent = run_coding_agent(wt, build_fix_prompt(state, msg_file, notes_file, answers_file),
                              read_dirs=list((state.get("platform_sources") or {}).values()),
-                             target_ide=target_ide(state),
+                             target_ide=target_ide(state), attempt=attempt,
                              wrap_up=build_wrap_up_prompt(state, msg_file, notes_file, answers_file),
                              wrap_up_writes=wrap_up_writes(state, msg_file, answers_file), spec=spec, timeout=timeout)
-    # A coder that commits itself (codex --full-auto, a custom one) goes through the same checks:
+    # A coder that commits itself goes through the same checks:
     # its commits become staged changes again.
     if head_sha(wt) != start:
         sh(["git", "reset", "-q", "--soft", start], cwd=wt, check=True)
@@ -616,7 +616,8 @@ def fix(state):
         transcripts.keep(agent.session, attempt)
         out = _out_of_time(state, f"during agent attempt {attempt} ({timeout // 60} min)")
         return {**out, "history": [*history, f"Agent attempt {attempt}: cut at the job's deadline, edits "
-                                              f"discarded{saved}", *out["history"]],
+                                              f"discarded{saved}" + (f"\nUsage: {agent.stats}" if agent.stats else ""),
+                                   *out["history"]],
                 "timeline": [_attempt_event(state, attempt, spec, reading, start, "unfinished", "job_time")],
                 **_notes_update(attempt, notes, discarded=True),
                 **{k: v for k, v in sources.items() if k != "history"}}
@@ -847,8 +848,7 @@ def review(state):
     elif extra:
         reviews.append(extra["review"])
         readings.append(second_reading)
-    if (os.environ.get("FACTORY_CODEX_AVAILABLE") and spec != required and same_vendor_review(spec)
-            and not same_vendor_review(required)):
+    if spec != required and same_vendor_review(spec) and not same_vendor_review(required):
         notes.append(SAME_VENDOR_REVIEW_NOTE)
     concerns = [{"n": n, "reviewer": r["reviewer"], "kind": c["kind"], "text": c["text"]}
                 for n, (r, c) in enumerate(((r, c) for r in reviews for c in r["concerns"]), 1)]
@@ -1039,8 +1039,7 @@ def _review_lines(state) -> list[str]:
     sha = state.get("reviewed_sha") or ""
     lines.append(f"**Review round** (at {sha[:7]}):")
     for r in review.get("reviews") or []:
-        vendor = (f" ({SAME_VENDOR_REVIEW_NOTE})" if os.environ.get("FACTORY_CODEX_AVAILABLE")
-                  and same_vendor_review(r["reviewer"]) else "")
+        vendor = f" ({SAME_VENDOR_REVIEW_NOTE})" if same_vendor_review(r["reviewer"]) else ""
         lines.append(f"- {r['reviewer']} ({r['role']}){vendor}: {r['verdict']} - {r['summary']}")
     if review.get("skipped"):
         lines.append(f"- Second reviewer skipped: {review['skipped']}")

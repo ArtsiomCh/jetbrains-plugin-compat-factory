@@ -189,11 +189,11 @@ def msg_file_in(prompt: str) -> str:
 def agent_removing(*per_attempt: list[str], leftovers=None):
     """Attempt i removes the usages in per_attempt[i]; later attempts change nothing. Each writes a
     commit message, also when it changed nothing."""
-    attempt = iter(per_attempt)
+    removals = iter(per_attempt)
 
-    def run(worktree, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(), spec=None, timeout=None):
+    def run(worktree, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(), spec=None, timeout=None, attempt=1):
         assert "Must address" in prompt
-        remove = next(attempt, [])
+        remove = next(removals, [])
         u = Path(worktree, "usages.txt")
         if remove:
             u.write_text("".join(ln for ln in u.read_text().splitlines(keepends=True) if ln.strip() not in remove))

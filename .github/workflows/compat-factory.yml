@@ -12,6 +12,15 @@ on:
     - cron: "17 22 * * *"
   workflow_dispatch:
     inputs:
+      agent:
+        description: Coder (vendor:model:effort), blank uses the repository setting
+        type: string
+      reviewer:
+        description: Required reviewer (vendor:model:effort)
+        type: string
+      reviewer_second:
+        description: Second reviewer (vendor:model:effort or none)
+        type: string
       plugin:
         description: Only this repository from plugins.yml (owner/name). Empty for all
         required: false
@@ -56,6 +65,7 @@ jobs:
       contents: read
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
+      agents: ${{ steps.providers.outputs.agents }}
     # The factory this hub runs. Change both together with the run job's `uses:` below, to a commit of
     # FACTORY_REPO's default branch (docs/operations.md, "Bump pinned versions").
     env:
@@ -109,6 +119,32 @@ jobs:
           pip install --no-deps --no-build-isolation ./.factory
 
       # -I: the installed factory, not a factory/ directory in the hub's checkout.
+      - name: Validate agent choices
+        id: providers
+        env:
+          VERIFY_ONLY: ${{ inputs.verify_only || false }}
+          INPUT_FACTORY_AGENT: ${{ inputs.agent }}
+          FACTORY_AGENT: ${{ vars.FACTORY_AGENT }}
+          INPUT_FACTORY_REVIEWER: ${{ inputs.reviewer }}
+          FACTORY_REVIEWER: ${{ vars.FACTORY_REVIEWER }}
+          INPUT_FACTORY_REVIEWER_SECOND: ${{ inputs.reviewer_second }}
+          FACTORY_REVIEWER_SECOND: ${{ vars.FACTORY_REVIEWER_SECOND }}
+          FACTORY_AGENT_RETRY: ${{ vars.FACTORY_AGENT_RETRY }}
+          FACTORY_AGENT_FALLBACK: ${{ vars.FACTORY_AGENT_FALLBACK }}
+          FACTORY_REVIEWER_FALLBACK: ${{ vars.FACTORY_REVIEWER_FALLBACK }}
+          FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
+        run: |
+          if [ -f .factory/factory/providers.py ]; then
+            python -I -m factory.providers
+          elif [ "$VERIFY_ONLY" = true ]; then
+            echo 'agents={"codex":false,"claude":false}' >> "$GITHUB_OUTPUT"
+          elif [ -n "$FACTORY_AGENT$FACTORY_AGENT_RETRY$FACTORY_AGENT_FALLBACK$INPUT_FACTORY_AGENT$INPUT_FACTORY_REVIEWER$INPUT_FACTORY_REVIEWER_SECOND" ]; then
+            echo "::error::Update all three factory pins to a revision supporting agent selection"
+            exit 1
+          else
+            echo 'agents={"codex":true,"claude":true}' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Plugins to run
         id: matrix
         env:
@@ -142,8 +178,8 @@ jobs:
     secrets:
       APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
-      CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
-      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      CODEX_AUTH_JSON: ${{ fromJSON(needs.plugins.outputs.agents).codex && secrets.CODEX_AUTH_JSON || '' }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ fromJSON(needs.plugins.outputs.agents).claude && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
 
   evaluate:
     needs: [plugins, run]
@@ -169,5 +205,5 @@ jobs:
     secrets:
       APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
-      CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
-      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      CODEX_AUTH_JSON: ${{ fromJSON(needs.plugins.outputs.agents).codex && secrets.CODEX_AUTH_JSON || '' }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ fromJSON(needs.plugins.outputs.agents).claude && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}

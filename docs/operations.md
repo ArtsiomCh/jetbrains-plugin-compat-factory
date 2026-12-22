@@ -4,7 +4,8 @@
 
 ```bash
 pip install -e ".[dev]"
-claude /login && codex login    # once; both run on your subscription
+claude /login                   # only if using Claude
+codex login                     # only if using Codex
 cp .env.example .env            # FACTORY_AGENT, FACTORY_REVIEWER, ...
 export $(grep -v '^#' .env | xargs)
 
@@ -35,6 +36,48 @@ pytest
 - **On a fork**, select the fork explicitly if needed. For example, `python run.py detect --repo ../my-plugin --remote private` checks the repository named by `private`. On github.com, any inherited `GH_REPO` and every push URL must name that same repository (exit 2, `status=setup_error` on mismatch).
 - **A preview.** `run.py detect --repo ../my-plugin` runs only the first node, which asks GitHub what a run would pick (a new build, a cleanup with `--also-fix`, a paused draft with `--paused any`) and changes nothing.
 - `langgraph dev` opens the same graph in LangGraph Studio, where you can step through nodes and resume the interrupt. Its API runs whatever repository, verify command and agents a caller passes, with your logins: keep it on localhost (its default), and don't share the address.
+
+## Choose agents
+
+For a local run, use `python run.py start --repo ../my-plugin` with the flags below. For a manual
+hub run use the corresponding fields under **Run workflow**. An explicit value overrides the exported
+environment variable locally or the Actions repository variable in the hub. Blank dispatch fields
+inherit those variables. Scheduled runs use the variables directly.
+
+| Role | Local flag | Dispatch field | Persistent variable |
+|---|---|---|---|
+| Coder | `--agent` | `agent` | `FACTORY_AGENT` |
+| Required reviewer | `--reviewer` | `reviewer` | `FACTORY_REVIEWER` |
+| Optional reviewer | `--reviewer-second` | `reviewer_second` | `FACTORY_REVIEWER_SECOND` |
+
+For example, pick one row and set the second reviewer to `none` to run just these two sessions.
+
+| Configuration | Coder | Reviewer |
+|---|---|---|
+| Claude only | `claude:opus:medium` | `claude:sonnet:high` |
+| Codex only | `codex:gpt-6.2-sol:high` | `codex:gpt-6-luna:high` |
+| Claude implements | `claude:opus:medium` | `codex:gpt-6.2-sol:medium` |
+| Codex implements | `codex:gpt-6.2-sol:high` | `claude:opus:high` |
+
+Use a model available to your account. A bare CLI name uses its defaults. To keep the default model
+but choose effort, use e.g. `codex::high`. Locally `--agent` also overrides `FACTORY_AGENT_CMD`.
+Claude model IDs may end in the literal `[1m]`, for example `claude:opus[1m]:high`.
+With no required reviewer specified, the factory checks for the other CLI's login and prefers it.
+Otherwise it announces a fresh review by the coder's vendor. An explicit selection never switches vendors.
+A local `resume` restores role settings from SQLite. Keep a custom command in your environment for resume.
+
+On CI an explicit coder replaces the default retry and fallback models. An explicit reviewer replaces
+its default fallback. Either selection turns off the automatic second reviewer. To add one, specify a
+second model. Set `FACTORY_AGENT_RETRY`, `FACTORY_AGENT_FALLBACK` or `FACTORY_REVIEWER_FALLBACK`
+only for the same CLI as that role. A one-run CLI or dispatch selection drops incompatible inherited
+retries and fallbacks with a notice. Mismatches within the same configuration are errors.
+When login availability determines the reviewer, an incompatible inherited fallback is also
+dropped with a notice. CI uses the chosen reviewer's default fallback and local runs use none.
+For a single-provider run, leave `FACTORY_SELF_EVAL` at `auto`, set it to `off` or use that same vendor.
+
+**Hub version.** Copy the updated hub workflow and [update all three pins](#bump-pinned-versions)
+to a main-branch commit containing `factory/providers.py` before selecting agents. The template keeps
+the previous pin until the new reusable workflows are published. The hub rejects new dispatch choices on that pin. Existing reviewer variables still work.
 
 ## Replay a past PR locally
 
@@ -95,12 +138,12 @@ Only a closed, unmerged PR with the label stops counting: an open one still bloc
 
 ## See what the coder and the reviewer did on CI
 
-The run log gives each attempt's usage and tool counts, and each Codex review's usage and command count. The full sessions (what the coder read, ran and wrote, with known secrets redacted) are the hub run's `coder-transcripts-<owner>__<repo>-<attempt>-<random>` artifacts, one per plugin and run attempt, kept 7 days: `gh run download <run id> -R <owner>/<hub> -p "coder-transcripts-*"`. There is one folder per attempt, holding `<session>.jsonl`, any subagents' transcripts (`<session>/subagents/`) and tool outputs too large for the transcript (`<session>/tool-results/`). A wrap-up after the turn limit continues the same file. An attempt whose edits were discarded (stopped, or no commit message) also leaves `edits.patch`; `git apply` it in a checkout of the branch to pick the work up, after fixing any `[REDACTED]` line. Each review leaves a folder named for the attempt it reviewed and its reviewer's role, `review-<attempt>-required` or `review-<attempt>-second` (`-2` after it for a retried call or a `retry_review`): a Codex reviewer's `codex-events.jsonl`, its `--json` events, whose `command_execution` items show every command it ran and its output; a Claude reviewer's session, as an attempt's.
+The run log gives each attempt's usage and tool counts, and each Codex review's usage and command count. The full sessions (what the coder read, ran and wrote, with known secrets redacted) are the hub run's `coder-transcripts-<owner>__<repo>-<attempt>-<random>` artifacts, one per plugin and run attempt, kept 7 days: `gh run download <run id> -R <owner>/<hub> -p "coder-transcripts-*"`. A Codex attempt saves complete events up to 20 MB in `attempt-<n>/codex-events.jsonl`, including discarded attempts. A Claude attempt has a folder holding `<session>.jsonl`, any subagents' transcripts (`<session>/subagents/`) and tool outputs too large for the transcript (`<session>/tool-results/`). A wrap-up after the turn limit continues the same file. An attempt whose edits were discarded (stopped, or no commit message) also leaves `edits.patch`; `git apply` it in a checkout of the branch to pick the work up, after fixing any `[REDACTED]` line. Each review leaves a folder named for the attempt it reviewed and its reviewer's role, `review-<attempt>-required` or `review-<attempt>-second` (`-2` after it for a retried call or a `retry_review`): a Codex reviewer's `codex-events.jsonl`, its `--json` events, whose `command_execution` items show every command it ran and its output; a Claude reviewer's session, as an attempt's.
 
 ## Inspect a run retrospective
 
 Set the hub repository variable `FACTORY_SELF_EVAL` or pass `--self-eval` to a local `start`.
-The default, `auto`, uses `codex:gpt-6.2-sol:high` with a Codex login and
+With one provider, `auto` uses that provider for both the run and closed PRs. With both providers it uses `codex:gpt-6.2-sol:high` with a Codex login and
 `claude:opus:high` otherwise. The latter is disclosed when it shares the coder's vendor.
 Use `off` to disable the evaluation or specify a model as `vendor:model:effort`.
 An explicit Codex evaluator requires a Codex login. Verify-only skips evaluation.
@@ -149,10 +192,10 @@ Once: the hub is a private repository of your own with two files, a copy of [com
 
 What you need first:
 - **GitHub:** the plugin repos, on an account or organisation where you can install a GitHub App, and a plan on which environments with branch rules work in a private repository (step 5 checks it). The hub's Actions policy (Settings > Actions > General) must allow actions and reusable workflows from other owners: the default on a personal account, often not in an organisation. Actions minutes count against the private hub's allowance. Most nights run only `prepare` and `codex-login`, which finish within minutes. A plugin with work can take up to 6 hours of `compute`.
-- **Claude:** a subscription that can run `claude setup-token`. The coder on CI is `claude:opus:medium`, and `claude:opus:high` for an attempt after a failed build or verify, or a revise; each run spends that subscription's usage limits.
-- **Codex (optional):** a ChatGPT plan that includes Codex, for cross-vendor review. OpenAI allows this login in CI only in private repositories; the hub is one, but whether that also covers reviewing a public plugin repo from it is unsettled ([design](design.md#ci-setup)).
+- **If using Claude:** a subscription that can run `claude setup-token`. The default coder on CI is `claude:opus:medium`, and `claude:opus:high` for an attempt after a failed build or verify, or a revise; each run spends that subscription's usage limits.
+- **If using Codex:** a ChatGPT plan that includes Codex. OpenAI allows this login in CI only in private repositories; the hub is one, but whether that also covers reviewing a public plugin repo from it is unsettled ([design](design.md#ci-setup)).
 - **The plugins:** built with Gradle and the IntelliJ Platform Gradle Plugin 2.x on JDK 21 (the `compute` job's), with `verifyPlugin` set up to check the target build ([Verify against your setup](#verify-against-your-setup)).
-- **On your machine, once:** `gh`, logged in with admin rights on the hub; Python 3.11 or later with a clone of this repository installed (`pip install -e .`); the `claude` CLI and, if using Codex, the `codex` CLI; a browser, for creating and installing the App.
+- **On your machine, once:** `gh`, logged in with admin rights on the hub; Python 3.11 or later with a clone of this repository installed (`pip install -e .`); the CLI for each selected provider; a browser, for creating and installing the App.
 
 An AI coding agent in your clone of this repository can do most steps with you: the repository, the environments, the App's two secrets, `plugins.yml`, the checks and the runs. You do steps 2 and 3 in GitHub's web pages, and sign in for the logins you use in step 6. Do the steps in this order, then [Add a plugin repo](#add-a-plugin-repo), and only then step 8.
 
@@ -194,11 +237,11 @@ An AI coding agent in your clone of this repository can do most steps with you: 
    ```
    Don't pipe a value from Windows PowerShell 5.1, which can put a byte order mark in front of it, and don't paste into `gh secret set`'s hidden prompt, which has stored a blank value ([gotchas](gotchas.md)).
    - `factory-github`: `APP_CLIENT_ID` (the Client ID), `APP_PRIVATE_KEY` (the whole `.pem` file; delete your copy once it's set) and optional `CODEX_AUTH_JSON` (uploaded by [Log Codex in for CI](#log-codex-in-for-ci)).
-   - `factory-ai`: `CLAUDE_CODE_OAUTH_TOKEN`. You run `claude setup-token` (each run of it makes a new, independent token), save only the token to a file, set the secret from it, and delete the file. When configured, CI copies `CODEX_AUTH_JSON` here automatically.
+   - `factory-ai`: `CLAUDE_CODE_OAUTH_TOKEN` only if Claude is selected. For Claude, run `claude setup-token` (each run of it makes a new, independent token), save only the token to a file, set the secret from it, and delete the file. When configured, CI copies `CODEX_AUTH_JSON` here automatically.
 7. **`plugins.yml`** in the hub's root: copy [plugins.example.yml](../plugins.example.yml), list the plugin repos as in [Add a plugin repo](#add-a-plugin-repo), one `repo: owner/name` each (they run in that order), and commit and push it to the default branch, where the hub reads it.
 8. **Turn it on** once the first plugin has passed its checks ([Add a plugin repo](#add-a-plugin-repo), steps 1-3): `gh variable set FACTORY_HUB_ENABLED -R <owner>/<hub> --body true`. The variable gates every run, manual ones too, and is read when a run's first job starts: until then, set it for a dispatch and delete it once that run's `plugins` job has started. The schedule is 22:17 UTC daily (the `cron` in [compat-factory.yml](../.github/workflows/compat-factory.yml)); pick a time that is night where you are, so runs don't use the coder's subscription limits during your day. GitHub has started scheduled runs up to 8 hours late, runs only the default branch's copy of the workflow, and reports a failed scheduled run to whoever last changed the `cron`.
 
-With only a Claude login, leave `CODEX_AUTH_JSON` unset in `factory-github`. An unset secret or a blank value stored through the hidden prompt produces the same notice in the `codex-login` log, `CODEX_AUTH_JSON is not set: the reviewer defaults to Claude`. The coder and reviewer use separate Claude sessions on the same subscription, there is no second reviewer, and a PR with a completed same-vendor review says `reviewer: same vendor as the coder`. To choose the reviewers explicitly, set `FACTORY_REVIEWER`, `FACTORY_REVIEWER_FALLBACK` or `FACTORY_REVIEWER_SECOND` (`none` turns the second off) in the hub's Actions repository variables. A Codex reviewer requires the Codex login.
+For Codex only, configure both primary roles as Codex, set the second to `none` and skip Claude setup. With only a Claude login and default settings, leave `CODEX_AUTH_JSON` unset in `factory-github`. An unset secret or a blank value stored through the hidden prompt produces the same notice in the `codex-login` log, `CODEX_AUTH_JSON is not set: the reviewer defaults to Claude`. The coder and reviewer use separate Claude sessions on the same subscription, there is no second reviewer, and a PR with a completed same-vendor review says `reviewer: same vendor as the coder`. To choose the reviewers explicitly, set `FACTORY_REVIEWER`, `FACTORY_REVIEWER_FALLBACK` or `FACTORY_REVIEWER_SECOND` (`none` turns the second off) in the hub's Actions repository variables. A Codex reviewer requires the Codex login.
 
 ## Add a plugin repo
 
@@ -222,7 +265,7 @@ With only a Claude login, leave `CODEX_AUTH_JSON` unset in `factory-github`. An 
 
 ### Log Codex in for CI
 
-For Codex review, the hub gets its own login, shared by all its plugins. Never copy your own `~/.codex/auth.json`: every refresh spends the refresh token, so two copies log each other out. Run this at setup if you use Codex, and again when a run fails with "Codex didn't refresh its login" or "Couldn't save the refreshed Codex login".
+For any Codex role, the hub gets its own login, shared by all its plugins. Never copy your own `~/.codex/auth.json`: every refresh spends the refresh token, so two copies log each other out. Run this at setup if you use Codex, and again when a run fails with "Codex didn't refresh its login" or "Couldn't save the refreshed Codex login".
 
 Linux or macOS (bash):
 
@@ -268,7 +311,7 @@ echo setuptools | uv pip compile pyproject.toml - --generate-hashes --no-header 
 
 ## Deploy options
 
-- **GitHub Actions** (in use). `prepare` decides whether there is work for `compute`. On agent runs, `codex-login` runs independently and restores, refreshes when due, and copies a configured login before compute. The fixer starts at `claude:opus:medium` and runs `claude:opus:high` after a failed build or verify, or a revise (`FACTORY_AGENT_RETRY`, [design](design.md#coder-attempts)). With a Codex login, the required reviewer defaults to `codex:gpt-6.2-sol:medium` (fallback `codex:gpt-6-luna:high`) and the second to `claude:opus:medium`. With an empty or unset login the required one defaults to `claude:opus:high` (fallback `claude:sonnet:high`) and there is no second. With `--auto-gate`, the PR opens ready for review, or as a draft saying why when a correctness or compatibility concern was declined or left unanswered; merging is the human gate. Escalations are drafts. Pushes and PRs use the App's token so their events start the plugin repo's workflows. ([design](design.md#ci-setup), [setup](#set-up-the-hub))
+- **GitHub Actions** (in use). `prepare` decides whether there is work for `compute`. When selected, `codex-login` follows `roles` independently of `prepare` and restores, refreshes when due, and copies a configured login before compute. By default the fixer starts at `claude:opus:medium` and runs `claude:opus:high` after a failed build or verify, or a revise (`FACTORY_AGENT_RETRY`, [design](design.md#coder-attempts)). With a Codex login, the required reviewer defaults to `codex:gpt-6.2-sol:medium` (fallback `codex:gpt-6-luna:high`) and the second to `claude:opus:medium`. With an empty or unset login the required one defaults to `claude:opus:high` (fallback `claude:sonnet:high`) and there is no second. With `--auto-gate`, the PR opens ready for review, or as a draft saying why when a correctness or compatibility concern was declined or left unanswered; merging is the human gate. Escalations are drafts. Pushes and PRs use the App's token so their events start the plugin repo's workflows. ([design](design.md#ci-setup), [setup](#set-up-the-hub))
 - **LangSmith Deployment.** `langgraph deploy`; start runs with `repo_url` instead of `repo_path`, and resume the interrupt in Studio or through `langgraph-sdk`. The image needs a JDK, `gh` and the agent CLIs (`dockerfile_lines` in `langgraph.json`), logged in; Gradle builds are heavy for a shared runtime. Anyone who can start a run there runs code with those logins, so give access only to operators you'd hand the logins to.
 - **AWS Bedrock AgentCore Runtime.** Each session gets its own isolated environment. Wrap `graph` in a `BedrockAgentCoreApp` entrypoint and pass a Postgres or DynamoDB checkpointer for the gate.
 

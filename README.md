@@ -24,8 +24,8 @@ The design question is not "can an agent fix this" but "what is each party allow
 
 | Party | Decides | Limited by |
 |---|---|---|
-| **Claude Code**, the coder | the fix, in its own git worktree, with the IntelliJ Platform sources of the target and the oldest supported build | a job with no repository token (`permissions: {}`): it can't push or call GitHub's API. It still has network access, and the code it edits runs in that job |
-| **Codex**, the reviewer, joined by a Claude reviewer while its quota has room | approve or raise concerns, in one round: each in its own fresh read-only session, blind to the other. The coder answers each concern, fixed or declined, and nobody reviews the answer | read-only tools in a clean checkout of the branch. The coder's commit messages reach them marked as data, not instructions; they can still argue, which is why a human merges |
+| **Coder** (Claude Code by default, or Codex) | the fix, in its own git worktree, with the IntelliJ Platform sources of the target and the oldest supported build | a job with no repository token (`permissions: {}`): it can't push or call GitHub's API. It still has network access, and the code it edits runs in that job |
+| **Reviewers** (Claude Code or Codex, one required and one optional) | approve or raise concerns, in one round: each in its own fresh read-only session, blind to the other. The coder answers each concern, fixed or declined, and nobody reviews the answer | read-only tools in a clean checkout of the branch. The coder's commit messages reach them marked as data, not instructions; they can still argue, which is why a human merges |
 | **Hard guards**, plain Python | reject the diff outright: since-build or `failureLevel` changes, CI or agent-config edits, removed or disabled tests | nothing a model says: when they fail, no model review runs, and publishing checks them again outside the agents' job. They are line checks, so they catch the obvious cases and the reviewer covers the rest |
 | **Publish**, a separate job | push the recorded commit to a `compat/` or `compat-cleanup/` branch, open or update its PR, or push a `compat-checked/` tag | runs no plugin code, and refuses any other ref before any remote write. Its token could write more: that rule is the factory's, since private repos on GitHub Free have no branch protection |
 | **The maintainer** | the merge; in a local run, also approve or send the fix back with a note | nothing: the factory never merges or pushes to the default branch |
@@ -92,6 +92,16 @@ The factory supports github.com repositories over HTTPS or SSH. It uses `origin`
 the only configured remote. With several remotes and no
 `origin`, choose one with `--remote NAME`. The base defaults to that repository's GitHub default branch.
 Use `--base BRANCH` to override it.
+
+Choose the coder and reviewer independently. For example, to use only Codex with separate sessions:
+
+```bash
+python run.py start --repo ../my-plugin --agent codex:gpt-6.2-sol:high --reviewer codex:gpt-6-luna:high --reviewer-second none
+```
+
+Either role also accepts `claude:opus:medium`. The hub offers the same choices on manual runs and
+through repository variables for scheduled runs. See [Choose agents](docs/operations.md#choose-agents)
+for both mixed configurations, login requirements and the workflow pin needed to enable them.
 
 To run it every night on your own plugins, set up a hub: a private repository with a copy of the hub
 workflow, your `plugins.yml` and a GitHub App. [Set up the hub](docs/operations.md#set-up-the-hub) lists what

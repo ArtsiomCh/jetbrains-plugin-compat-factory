@@ -22,7 +22,7 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 from . import agents, budget, publish, quota, routes, transcripts
-from .agents import (_codex_failure, _prompt, agent_spec, claude_reviewer_command, is_usage_limit,
+from .agents import (EFFORTS, _codex_failure, _prompt, agent_spec, claude_reviewer_command, is_usage_limit,
                      raise_if_login_failed, reviewer_command)
 from .hub import REPO, REPORT_FORM
 from .repo_ops import LAUNCH_FAILED_RC, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError, run, untrusted_env
@@ -48,17 +48,25 @@ MIN_EVAL = 60
 _CODEX = "codex:gpt-6.2-sol:high"
 _CLAUDE = "claude:opus:high"
 _CODEX_OFF = ("shell_tool", "unified_exec", "apps", "plugins", "hooks", "browser_use", "computer_use", "in_app_browser")
-_EFFORTS = {"claude": {"low", "medium", "high", "xhigh", "max"},
-            "codex": {"minimal", "low", "medium", "high", "xhigh"}}
+DEFAULT_EVALUATORS = {"claude": _CLAUDE, "codex": _CODEX}
 
 
 def setting(value: str) -> str:
     if value in ("auto", "off"):
         return value
-    parts = value.split(":")
-    if (len(parts) != 3 or parts[0] not in _EFFORTS or parts[2] not in _EFFORTS[parts[0]]
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", parts[1])):
-        raise ValueError("expected auto, off or vendor:model:effort (claude or codex)")
+    try:
+        _, model, effort = agents.parse_spec(value)
+        if not model or not effort:
+            raise ValueError
+    except ValueError:
+        raise ValueError(f"{SETTING}: expected auto, off or vendor:model:effort (claude or codex)") from None
+    return value
+
+
+def for_roles(value: str, roles: dict[str, str]) -> str:
+    selected = agents.role_vendors(roles)
+    if setting(value) == "auto" and len(selected) == 1:
+        return DEFAULT_EVALUATORS[next(iter(selected))]
     return value
 
 
@@ -67,7 +75,7 @@ def codex_available() -> bool:
         return flag == "true"
     if os.environ.get("GITHUB_ACTIONS") == "true":
         return False
-    rc, _, _ = run(["codex", "login", "status"], timeout=5, env=untrusted_env(keep_ai_login=True))
+    rc, _, _ = run(["codex", "login", "status"], timeout=5, env=untrusted_env(keep_ai_login="codex"))
     return rc == 0
 
 
@@ -76,7 +84,7 @@ def resolve(value: str) -> str:
     if value == "auto":
         return _CODEX if codex_available() else _CLAUDE
     if value.startswith("codex:") and not codex_available():
-        raise ValueError("a Codex evaluator requires a Codex login")
+        raise ValueError(f"{SETTING}: a Codex evaluator requires a Codex login")
     return value
 
 
@@ -153,7 +161,7 @@ def _public_spec(value):
     if cli not in _PUBLIC_MODELS:
         return "custom"
     model, _, effort = rest.partition(":")
-    if len(model) <= 64 and effort in _EFFORTS[cli] and _PUBLIC_MODELS[cli].fullmatch(model):
+    if len(model) <= 64 and effort in EFFORTS[cli] and _PUBLIC_MODELS[cli].fullmatch(model):
         return value
     return cli
 
@@ -820,7 +828,7 @@ def _evaluate(spec: str, prompt: str, timeout: int, result_type: type[Evaluation
     vendor, model, effort = spec.split(":")
     # Claude's structured outputs reject length and item-count keywords.
     schema = result_type.model_json_schema()
-    env = untrusted_env(keep_ai_login=True)
+    env = untrusted_env(keep_ai_login=vendor)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         root = Path(directory)
         if vendor == "codex":
@@ -839,7 +847,7 @@ def _evaluate(spec: str, prompt: str, timeout: int, result_type: type[Evaluation
         if rc == TIMEOUT_RC:
             raise RetroError("evaluator timed out")
         if rc == LAUNCH_FAILED_RC:
-            raise RetroError("evaluator could not start")
+            raise RetroError(f"evaluator could not start ({vendor})")
         response = {}
         if vendor == "claude" and len(out) <= 2 * MAX_OUTPUT_BYTES:
             try:
@@ -849,8 +857,11 @@ def _evaluate(spec: str, prompt: str, timeout: int, result_type: type[Evaluation
             except ValueError:
                 pass
         if rc or response.get("is_error"):
-            message = (_codex_failure(out[-8000:], err[-8000:]) if vendor == "codex"
-                       else str(response.get("result") or out[-8000:] or err[-8000:]))
+            try:
+                message = (_codex_failure(out[-8000:], rc, err[-8000:]) if vendor == "codex"
+                           else str(response.get("result") or out[-8000:] or err[-8000:]))
+            except SetupError:
+                raise RetroError("evaluator login failed") from None
             if is_usage_limit(message):
                 raise RetroError("evaluator hit a usage limit")
             try:
@@ -993,8 +1004,10 @@ def _assess(state: dict, outcome: str, attempts: int, timeline: list[str], value
         return "No friction, not evaluated.", None
     if not budget.enough(quota.PROBE_TIMEOUT + MIN_EVAL + RESERVE):
         return "Skipped because the job is near its deadline.", None
+    roles = state.get("agent_roles", {})
     spec = resolve(value)
-    same_vendor = spec.partition(":")[0] == agent_spec().partition(":")[0]
+    coder = roles.get("FACTORY_AGENT") or agent_spec()
+    same_vendor = spec.partition(":")[0] == coder.partition(":")[0]
     vendor_note = " Same vendor as the coder." if same_vendor else ""
     reading = quota.read(spec, "evaluator")
     # The reviewers' reserve: where a reviewer drops to its fallback, the evaluator, which has none, stops.
@@ -1049,7 +1062,7 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
     stats_path = publish_dir / STATS_FILE if publish_dir is not None else None
     note, result, stats = "No run checkpoint was available.", None, None
     checks = Guard()
-    secrets = transcripts.secret_values()
+    secrets = None
     started = time.monotonic()
     try:
         if stats_path is not None:
@@ -1076,12 +1089,20 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
                                 target_build=build if isinstance(build, str) and re.fullmatch(_BUILD, build) else "",
                                 timeline=_timeline(state), findings=[])
         if state:
-            value = setting(setting_override if setting_override is not None else
-                            state.get("self_eval", os.environ.get(SETTING) or "auto"))
+            roles = {} if state.get("custom_coder") else state.get("agent_roles", {})
+            value = for_roles(setting_override if setting_override is not None else
+                              state.get("self_eval", os.environ.get(SETTING) or "auto"), roles)
+            # Standalone retro can have a different environment from the checkpoint's CLI flags.
+            vendors = agents.role_vendors(roles) if roles else {"claude", "codex"}
+            if value != "off":
+                vendors.update(("claude", "codex") if value == "auto" else [value.partition(":")[0]])
+            secrets = transcripts.secret_values(vendors=vendors)
             note, result = _assess(state, outcome, attempts, _sentences(stats.timeline, stats.stop), value, evidence, tree,
                                    secrets)
     except (Exception, KeyboardInterrupt):
         note = "Self-evaluation skipped because the run evidence or evaluator setting was invalid."
+    if secrets is None:
+        secrets = transcripts.secret_values(vendors={"claude", "codex"})
     if result and stats:
         stats.findings = [PublicFinding.model_validate(f.model_dump(exclude={"evidence_pointer", "counterfactual"}))
                           for f in result.findings]

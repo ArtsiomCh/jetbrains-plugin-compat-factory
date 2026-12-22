@@ -36,6 +36,8 @@ class FactoryState(TypedDict):
     intent_file: NotRequired[str]      # prepared run: record the GitHub write for `run.py publish`
     run_id: NotRequired[str]           # random, one per run: its write's id (publish.done_marker)
     self_eval: NotRequired[str]
+    agent_roles: NotRequired[dict[str, str]]
+    custom_coder: NotRequired[bool]
     verify_only: NotRequired[bool]
     initial_attempts: NotRequired[int]
 

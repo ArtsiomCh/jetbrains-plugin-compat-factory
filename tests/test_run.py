@@ -10,6 +10,11 @@ pytestmark = pytest.mark.usefixtures("plugin_cwd")
 ARGS = ["--repo", ".", "--base", "master", "--channel", "eap", "--target-build", "263.1", "--also-fix", "deprecated"]
 
 
+@pytest.fixture(autouse=True)
+def offline_reviewer(monkeypatch):
+    monkeypatch.setenv("FACTORY_CODEX_AVAILABLE", "false")
+
+
 @pytest.mark.parametrize("build", ["263", "253-EAP-SNAPSHOT", "263.1.", "٢٦٣.1"])
 def test_a_target_build_publishing_would_refuse_fails_at_the_start(monkeypatch, build):
     monkeypatch.setattr(sys, "argv", ["run.py", "start", "--repo", ".", "--target-build", build])

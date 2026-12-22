@@ -48,6 +48,7 @@ jobs:
       name: factory-github
       deployment: false
     outputs:
+      agents: ${{ steps.providers.outputs.agents }}
       cases: ${{ steps.gather.outputs.cases }}
       evaluate: ${{ steps.gather.outputs.evaluate }}
       gathered_artifact: ${{ steps.upload.outputs.artifact-id }}
@@ -97,6 +98,21 @@ jobs:
       - run: |
           pip install --require-hashes --only-binary :all: -r .factory/requirements.lock
           pip install --no-deps --no-build-isolation ./.factory
+
+      - name: Validate agent choices
+        id: providers
+        env:
+          INPUT_FACTORY_AGENT: ${{ github.event.inputs.agent }}
+          FACTORY_AGENT: ${{ vars.FACTORY_AGENT }}
+          INPUT_FACTORY_REVIEWER: ${{ github.event.inputs.reviewer }}
+          FACTORY_REVIEWER: ${{ vars.FACTORY_REVIEWER }}
+          INPUT_FACTORY_REVIEWER_SECOND: ${{ github.event.inputs.reviewer_second }}
+          FACTORY_REVIEWER_SECOND: ${{ vars.FACTORY_REVIEWER_SECOND }}
+          FACTORY_AGENT_RETRY: ${{ vars.FACTORY_AGENT_RETRY }}
+          FACTORY_AGENT_FALLBACK: ${{ vars.FACTORY_AGENT_FALLBACK }}
+          FACTORY_REVIEWER_FALLBACK: ${{ vars.FACTORY_REVIEWER_FALLBACK }}
+          FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
+        run: python -I -m factory.providers
 
       - name: Gather closed PRs
         id: gather
@@ -187,6 +203,7 @@ jobs:
 
       - name: Check whether Codex is configured
         id: codex
+        if: fromJSON(needs.gather.outputs.agents).evaluation == 'auto' || startsWith(fromJSON(needs.gather.outputs.agents).evaluation, 'codex:')
         env:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
         run: |
@@ -197,7 +214,8 @@ jobs:
           fi
 
       # Pinned as in compat-plugin.yml.
-      - run: npm install -g @anthropic-ai/claude-code@2.1.337
+      - if: fromJSON(needs.gather.outputs.agents).evaluation == 'auto' || startsWith(fromJSON(needs.gather.outputs.agents).evaluation, 'claude:')
+        run: npm install -g @anthropic-ai/claude-code@2.1.337
 
       - name: Restore Codex login
         id: restore
@@ -225,9 +243,9 @@ jobs:
 
       - name: Evaluate closed PRs
         env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ !startsWith(fromJSON(needs.gather.outputs.agents).evaluation, 'codex:') && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           FACTORY_CODEX_AVAILABLE: ${{ steps.codex.outputs.available == 'true' && steps.restore.outputs.due == 'false' }}
-          FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
+          FACTORY_SELF_EVAL: ${{ fromJSON(needs.gather.outputs.agents).evaluation }}
         run: python -I -m factory.pr_eval evaluate "$GATHERED_FILE" .factory "$RUNNER_TEMP/eval"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

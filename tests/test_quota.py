@@ -6,6 +6,7 @@ import pytest
 
 from factory import quota
 from factory.quota import Quota
+from factory.quota import claude_quota as real_claude_quota
 from factory.quota import codex_quota as real_codex_quota  # before conftest's no_quota_probes patch
 
 # claude 2.1.332, `-p --output-format stream-json --verbose` (2026-11-29).
@@ -108,8 +109,21 @@ def test_codex_limits_prefer_the_codex_bucket():
     assert quota.parse_codex_limits(result).used == 97
 
 
+def test_claude_probe_login(monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", "private")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "claude-test")
+
+    def probe(cmd, *, env, **kwargs):
+        assert "CODEX_HOME" not in env and "CLAUDE_CODE_OAUTH_TOKEN" in env
+        return 0, "", ""
+
+    monkeypatch.setattr(quota, "run", probe)
+    real_claude_quota()
+
+
 FAKE_APP_SERVER = """
-import json, sys
+import json, os, sys
+assert "CLAUDE_CODE_OAUTH_TOKEN" not in os.environ and "CODEX_HOME" in os.environ
 for line in sys.stdin:
     msg = json.loads(line)
     if msg.get("id") == 1:
@@ -120,7 +134,9 @@ for line in sys.stdin:
 """
 
 
-def test_codex_quota_asks_the_app_server(tmp_path):
+def test_codex_quota_asks_the_app_server(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", "private")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "claude-test")
     server = tmp_path / "server.py"
     server.write_text(FAKE_APP_SERVER.replace("RESULT", repr(CODEX_RESULT)))
     assert real_codex_quota((sys.executable, str(server))) == quota.parse_codex_limits(CODEX_RESULT)

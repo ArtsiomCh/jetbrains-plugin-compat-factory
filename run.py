@@ -38,9 +38,8 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
-from factory import prep, publish, selfeval, transcripts
-from factory.agents import (SAME_VENDOR_REVIEW_NOTE, agent_spec, ci_reviewer_specs, parse_spec, reviewer_spec,
-                            same_vendor_review)
+from factory import prep, providers, publish, selfeval, transcripts
+from factory.agents import SAME_VENDOR_REVIEW_NOTE, reviewer_spec, same_vendor_review
 from factory.graph import build_graph, transient
 from factory.nodes import detect_target, worktree_path
 from factory.repo_ops import (CLEANUP_KINDS, TRANSCRIPTS_ENV, SetupError, check_remote, select_remote, has_blocking,
@@ -313,6 +312,9 @@ def main() -> int:
     s = sub.add_parser("start")
     add_target_args(s)
     s.add_argument("--platform-version")
+    s.add_argument("--agent", "--coder", help="coding agent, vendor[:model[:effort]]")
+    s.add_argument("--reviewer", help="required reviewer, vendor[:model[:effort]]")
+    s.add_argument("--reviewer-second", "--second-reviewer", help="optional reviewer spec or none")
     s.add_argument("--max-fix-attempts", type=int, default=DEFAULT_MAX_FIX_ATTEMPTS)
     s.add_argument("--auto-gate", action="store_true")
     s.add_argument("--verify-cmd",
@@ -389,36 +391,44 @@ def main() -> int:
         record = prep.read(Path(args.from_prep))
         if not record["verify_only"]:
             codex = os.environ.get("FACTORY_CODEX_AVAILABLE")
-            if codex is not None:
-                os.environ.update(ci_reviewer_specs(codex == "true", os.environ))
-    # A malformed spec can otherwise fail only after the coder has made commits.
-    reviewer_vars = ("FACTORY_REVIEWER", "FACTORY_REVIEWER_FALLBACK", "FACTORY_REVIEWER_SECOND")
-    for var in ("FACTORY_AGENT_FALLBACK", "FACTORY_AGENT_RETRY", *reviewer_vars):
-        spec = os.environ.get(var)
-        if not spec or (var == "FACTORY_AGENT_RETRY" and os.environ.get("FACTORY_AGENT_CMD")) \
-                or (var in ("FACTORY_REVIEWER", "FACTORY_REVIEWER_SECOND") and spec == "none"):
-            continue  # a custom coder ignores the retry spec
-        try:
-            vendor, _, _ = parse_spec(spec)
-        except ValueError as e:
-            ap.error(f"{var}: {e}")
-        if var == "FACTORY_AGENT_RETRY" and vendor != agent_spec().partition(":")[0]:
-            # same_vendor_review assumes one coder vendor.
-            ap.error(f"{var} must name the same CLI as FACTORY_AGENT ({agent_spec()}), got {spec}")
-        if codex is not None and codex != "true" and var in reviewer_vars and vendor == "codex":
-            ap.error(f"{var} requires Codex on CI. Set CODEX_AUTH_JSON or change {var}.")
-    if codex is not None and same_vendor_review(reviewer_spec()):
-        print(SAME_VENDOR_REVIEW_NOTE, flush=True)
     verify_only = args.cmd == "start" and (args.verify_only or bool(record and record["verify_only"]))
+    roles = {}
     if args.cmd == "start":
         value = args.self_eval if args.self_eval is not None else os.environ.get(selfeval.SETTING) or "auto"
-        try:
-            if not verify_only:
-                selfeval.setting(value)
+        if not verify_only:
+            choices = {}
+            for key, flag, override in ((providers.AGENT, "--agent", args.agent),
+                                        (providers.REVIEWER, "--reviewer", args.reviewer),
+                                        (providers.SECOND, "--reviewer-second", args.reviewer_second)):
+                if override is not None:
+                    if not override:
+                        ap.error(f"{flag} cannot be empty")
+                    if override != "none" or key == providers.AGENT:
+                        try:
+                            providers.parse_spec(override)
+                        except ValueError as error:
+                            ap.error(f"{flag}: {error}")
+                    choices[key] = override
+            env = providers.overrides(os.environ, choices)
+            if args.agent:
+                os.environ.pop("FACTORY_AGENT_CMD", None)
+                env.pop("FACTORY_AGENT_CMD", None)
+            try:
+                roles = providers.resolve(env, None if codex is None else codex == "true",
+                                          claude=env.get("FACTORY_CLAUDE_AVAILABLE") != "false")
+                automatic = value == "auto"
+                value = selfeval.for_roles(value, {} if env.get("FACTORY_AGENT_CMD") else roles)
                 if value.startswith("codex:"):
-                    selfeval.resolve(value)
-        except ValueError as e:
-            ap.error(f"{selfeval.SETTING}: {e}")
+                    if automatic and not selfeval.codex_available():
+                        ap.error("The selected roles require a Codex login. Run 'codex login'.")
+                    if not automatic:
+                        selfeval.resolve(value)
+            except ValueError as e:
+                ap.error(str(e))
+            os.environ.update(roles)
+            os.environ[selfeval.SETTING] = value
+            if same_vendor_review(reviewer_spec()):
+                print(SAME_VENDOR_REVIEW_NOTE, flush=True)
     if args.cmd in ("start", "detect", "prepare") and not record:
         with _remote_preflight():
             args.remote = select_remote(args.repo, args.remote)
@@ -439,7 +449,8 @@ def main() -> int:
 
         if args.cmd == "start":
             options = {"max_fix_attempts": args.max_fix_attempts, "auto_gate": args.auto_gate,
-                       "self_eval": value, "verify_only": verify_only}
+                       "self_eval": value, "verify_only": verify_only, "agent_roles": roles,
+                       "custom_coder": bool(os.environ.get("FACTORY_AGENT_CMD"))}
             if args.platform_version:
                 options["platform_version"] = args.platform_version
             if args.verify_cmd:
@@ -470,12 +481,20 @@ def main() -> int:
             if not thread_exists(saver, config):
                 raise SetupError(f"No run with thread {args.thread} in {args.db}")
             state = graph.get_state(config).values
+            if saved := state.get("agent_roles"):
+                # Never checkpoint or execute command text from a checkpoint.
+                if state.get("custom_coder") and not os.environ.get("FACTORY_AGENT_CMD"):
+                    ap.error("resume requires the original FACTORY_AGENT_CMD")
+                if not state.get("custom_coder"):
+                    os.environ.pop("FACTORY_AGENT_CMD", None)
+                os.environ.update({key: saved[key] for key in providers.ROLES})
             if repo := state.get("repo_path"):
                 with _remote_preflight():
                     check_remote(repo, state.get("remote") or "origin", state.get("remote_identity") or "",
                                  state.get("repo_url"))
             inp = Command(resume={"action": args.action, "note": args.note})
             value = state.get("self_eval", os.environ.get(selfeval.SETTING) or "auto")
+            os.environ[selfeval.SETTING] = value
             if state.get("verify_only") or state.get("intent_file"):
                 status = drive(graph, inp, config, interactive=True)
             else:

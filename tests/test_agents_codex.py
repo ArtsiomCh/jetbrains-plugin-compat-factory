@@ -37,6 +37,8 @@ def test_the_second_reviewer_is_off_unless_set(monkeypatch):
 def test_ci_reviewer_overrides_each_nonempty_tier(tier):
     defaults = agents.ci_reviewer_specs(False, {})
     overrides = dict.fromkeys(defaults, "") | {tier: "claude:sonnet:medium"}
+    if tier == "FACTORY_REVIEWER":
+        defaults["FACTORY_REVIEWER_FALLBACK"] = ""
     assert agents.ci_reviewer_specs(False, overrides) == defaults | {tier: "claude:sonnet:medium"}
 
 
@@ -49,7 +51,8 @@ def test_agent_command_passes_model_effort_and_prompt_on_stdin(monkeypatch):
 
     monkeypatch.setenv("FACTORY_AGENT", "codex::high")
     cmd, stdin = agents.agent_command("fix it")
-    assert cmd == ["codex", "exec", "--full-auto", "-c", "model_reasoning_effort=high", "-"]
+    assert cmd == ["codex", "exec", "--sandbox", "workspace-write", "--json",
+                   "-c", "model_reasoning_effort=high", "-"]
 
     monkeypatch.setenv("FACTORY_AGENT_CMD", "my-agent --task {prompt}")
     assert agents.agent_command("fix it") == (["my-agent", "--task", "fix it"], None)
@@ -258,10 +261,13 @@ def test_reviewer_sees_only_what_the_run_fixes():
 
 
 def test_message_recovery_resumes_the_session_without_tools(monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", "private")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "claude-test")
     seen = {}
-    monkeypatch.setattr(agents, "run", lambda cmd, **k: seen.update(cmd=cmd, input=k["input"]) or
+    monkeypatch.setattr(agents, "run", lambda cmd, **k: seen.update(cmd=cmd, **k) or
                         (0, json.dumps({"is_error": False, "result": "Fix it\n\nwhy"}), ""))
     assert agents.recover_commit_message(".", "s1", "diff --git a/A.kt", "claude:sonnet:high") == ("Fix it\n\nwhy", False)
+    assert "CODEX_HOME" not in seen["env"] and "CLAUDE_CODE_OAUTH_TOKEN" in seen["env"]
     cmd = seen["cmd"]
     assert cmd[cmd.index("--resume") + 1] == "s1" and cmd[cmd.index("--tools") + 1] == ""
     assert cmd[cmd.index("--model") + 1] == "sonnet"  # the model the attempt ran on
@@ -306,14 +312,66 @@ def test_a_non_object_claude_verdict_is_a_review_failure(monkeypatch, git_repo):
     ("claude", 1, json.dumps({"is_error": True, "subtype": "error_max_turns", "errors": ["limit reached"]}),
      "turn limit"),
     ("claude", 0, json.dumps({"is_error": False, "result": "done", "session_id": "s"}), ""),
-    ("codex", 2, "transcript", "exit 2"),
-    ("codex", 2, "plugin code: usage limit reached", "exit 2"),       # a transcript, not codex's verdict
+    ("codex", 2, '{"type":"thread.started"}', "exit 2"),
+    ("codex", 1, "plugin code: usage limit reached", "exit 1"),       # a transcript, not codex's verdict
     ("codex", 0, "transcript", ""),
 ])
 def test_any_failed_agent_run_is_unfinished(monkeypatch, cli, rc, out, stopped):
     monkeypatch.setattr(agents, "agent_command", lambda prompt, read_dirs=(), spec=None: ([cli, "-p"], prompt))
     monkeypatch.setattr(agents, "run", lambda *a, **k: (rc, out, ""))
     assert agents.run_coding_agent(".", "fix it").stopped == stopped
+
+
+def test_codex_redacts_before_cutting_errors(monkeypatch):
+    secret = "sensitive-prefix-and-the-rest"
+    monkeypatch.setenv("TEST_SECRET", secret)
+    monkeypatch.delenv("FACTORY_AGENT_CMD", raising=False)
+    events = json.dumps({"type": "error", "message": "x" * 484 + secret + "!" * 100})
+    monkeypatch.setattr(agents, "run", lambda *a, **k: (1, events, ""))
+    output = agents.run_coding_agent(".", "fix", spec="codex").output
+    assert output == agents._codex_failure(events, 1, "")
+    assert len(output) == 500 and "[REDACTED]" in output and "sensitive" not in output
+
+
+@pytest.mark.parametrize("message", [
+    "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
+    "refresh_token_reused",
+    "Your refresh token has already been used.",
+    "x" * 501 + " 401 Unauthorized",
+])
+def test_codex_structured_login_failure(monkeypatch, message):
+    monkeypatch.delenv("FACTORY_AGENT_CMD", raising=False)
+    events = json.dumps({"type": "turn.failed", "error": {"message": message}})
+    monkeypatch.setattr(agents, "run", lambda *a, **k: (1, events, ""))
+    with pytest.raises(agents.SetupError, match="Codex login failed"):
+        agents.run_coding_agent(".", "fix", spec="codex")
+    with pytest.raises(agents.SetupError, match="Codex login failed"):
+        agents._codex_failure(events, 1, "")
+
+
+@pytest.mark.parametrize("err", ["Not logged in\n", "Error: Not logged in.", "401 Unauthorized"])
+def test_codex_login_before_first_event(monkeypatch, err):
+    monkeypatch.delenv("FACTORY_AGENT_CMD", raising=False)
+    monkeypatch.setattr(agents, "run", lambda *a, **k: (1, "", err))
+    with pytest.raises(agents.SetupError, match="Codex login failed"):
+        agents.run_coding_agent(".", "fix", spec="codex")
+
+
+@pytest.mark.parametrize("rc, events, err, stopped", [
+    (0, "", "Not logged in", ""),
+    (agents.TIMEOUT_RC, "", "Not logged in", "timeout"),
+    (1, "", "expected Not logged in", "exit 1"),
+    (1, "", "Not logged in to plugin", "exit 1"),
+    (1, "", "plugin output:\nNot logged in", "exit 1"),
+    (1, "", "usage limit reached", "exit 1"),
+    (1, '{"type":"thread.started"}', "Not logged in", "exit 1"),
+    (1, '{"type":"item.completed","item":{"aggregated_output":"refresh_token_reused"}}', "usage limit", "exit 1"),
+])
+def test_codex_ignores_untrusted_diagnostics(monkeypatch, rc, events, err, stopped):
+    monkeypatch.delenv("FACTORY_AGENT_CMD", raising=False)
+    monkeypatch.setattr(agents, "run", lambda *a, **k: (rc, events, err))
+    assert agents.run_coding_agent(".", "fix", spec="codex").stopped == stopped
+    assert not agents.is_usage_limit(agents._codex_failure(events, rc, err))
 
 
 def test_token_usage_per_model_and_per_reviewer():
@@ -363,7 +421,7 @@ def test_pr_body_groups_verifier_findings_by_ide():
 
 
 @pytest.mark.parametrize(("codex", "reviewer", "shown"), [
-    ("", "claude:opus:high", False),                 # local runs: no note
+    ("", "claude:opus:high", True),
     ("false", "claude:opus:high", True),
     ("true", "codex:gpt-6.2-sol:high", False),
     ("true", "claude:opus:medium", True),

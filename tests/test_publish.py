@@ -155,6 +155,7 @@ def test_only_a_prepared_run_records_its_write(monkeypatch, capsys, extra):
 
 
 def from_prep(monkeypatch, tmp_path, intent, *extra):
+    monkeypatch.setenv("FACTORY_CODEX_AVAILABLE", "false")
     monkeypatch.setattr(run.prep, "read", lambda d: {"verify_only": False})
     monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", "--from-prep", "p",
                                       "--repo", str(tmp_path / "w"), "--auto-gate", "--intent", str(intent), *extra])
@@ -172,15 +173,16 @@ def test_start_from_prep_configures_ci_reviewer(monkeypatch, tmp_path, capsys, c
     monkeypatch.setattr(run, "seed", lambda *a: None)
     monkeypatch.setattr(run, "drive", lambda *a, **k: "already_handled")
     monkeypatch.delenv("FACTORY_AGENT_CMD", raising=False)
-    monkeypatch.setenv("FACTORY_AGENT", "claude:opus:high")
+    monkeypatch.delenv("FACTORY_AGENT", raising=False)
     monkeypatch.setenv("FACTORY_CODEX_AVAILABLE", codex)
     monkeypatch.setenv("FACTORY_REVIEWER", "")
     monkeypatch.setenv("FACTORY_REVIEWER_SECOND", "")
-    monkeypatch.setenv("FACTORY_REVIEWER_FALLBACK", "claude:sonnet:medium")
+    fallback = "codex:luna:medium" if codex == "true" else "claude:sonnet:medium"
+    monkeypatch.setenv("FACTORY_REVIEWER_FALLBACK", fallback)
     assert run.main() == 0
     assert os.environ["FACTORY_REVIEWER"] == main
     assert os.environ["FACTORY_REVIEWER_SECOND"] == second
-    assert os.environ["FACTORY_REVIEWER_FALLBACK"] == "claude:sonnet:medium"
+    assert os.environ["FACTORY_REVIEWER_FALLBACK"] == fallback
     assert ("reviewer: same vendor as the coder\n" in capsys.readouterr().out) is logged
 
 
@@ -188,7 +190,7 @@ def test_start_from_prep_configures_ci_reviewer(monkeypatch, tmp_path, capsys, c
     ("true", "FACTORY_REVIEWER", "cluade:opus", "Unknown agent"),
     ("false", "FACTORY_REVIEWER", "codex", "Set CODEX_AUTH_JSON"),
     ("false", "FACTORY_REVIEWER_SECOND", "codex:gpt-6.2-sol:medium", "Set CODEX_AUTH_JSON"),
-    ("false", "FACTORY_REVIEWER_FALLBACK", "codex:gpt-6-luna:high", "Set CODEX_AUTH_JSON"),
+    ("false", "FACTORY_REVIEWER_FALLBACK", "codex:gpt-6-luna:high", None),
     ("false", "FACTORY_REVIEWER", "none", None),
     ("true", "FACTORY_REVIEWER_SECOND", "none", None),
 ])
@@ -209,7 +211,12 @@ def test_start_from_prep_validates_reviewer_tiers(monkeypatch, tmp_path, capsys,
         assert not seeded
     else:
         assert run.main() == 0
-        assert seeded and os.environ[tier] == spec
+        assert seeded
+        if tier == "FACTORY_REVIEWER_FALLBACK":
+            assert f"Ignoring inherited {tier}" in capsys.readouterr().out
+            assert os.environ[tier] == "claude:sonnet:high"
+        else:
+            assert os.environ[tier] == spec
 
 
 def test_start_drops_an_earlier_runs_intent_and_bundle(monkeypatch, tmp_path):

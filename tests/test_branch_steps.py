@@ -339,7 +339,7 @@ def test_a_failed_required_review_sets_the_seconds_aside(two_reviewers, monkeypa
 
 
 def _agent(write=None, stopped="", session="", commit=False, wrapped=False, notes=None, prompts=None):
-    def run(worktree, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(), spec=None, timeout=None):
+    def run(worktree, prompt, read_dirs=(), target_ide=None, wrap_up="", wrap_up_writes=(), spec=None, timeout=None, attempt=1):
         msg_file = next(w for w in prompt.split() if w.startswith(".factory-commit-msg-"))
         if prompts is not None:
             prompts.append(prompt)
@@ -350,7 +350,7 @@ def _agent(write=None, stopped="", session="", commit=False, wrapped=False, note
         notes_file = next(w for w in prompt.split() if w.startswith(".factory-notes-"))
         if notes is not None:
             (Path(worktree) / notes_file).write_text(notes)
-        if commit:  # a coder with git access, as codex --full-auto has
+        if commit:  # a coder with git access
             git(worktree, "add", "src", *([notes_file] if notes is not None else []))
             git(worktree, "commit", "-qm", "wip")
         return agents.AgentRun(1 if stopped else 0, "summary", stopped, session, "12 turns", wrapped)
@@ -601,6 +601,27 @@ def test_a_coder_at_its_usage_limit_ends_the_fixing(branch_worktree, monkeypatch
     else:
         assert routes.after_fix(state) == "agent_unavailable"  # a bump-only draft would block later runs
         assert nodes.agent_unavailable(state)["status"] == "agent_unavailable"
+
+
+def test_codex_failure_event_pauses_without_charging_the_attempt(branch_worktree, monkeypatch):
+    state, wt = branch_worktree
+    monkeypatch.setenv("FACTORY_AGENT", "codex:gpt-6.2-sol:medium")
+    monkeypatch.delenv("FACTORY_AGENT_CMD", raising=False)
+    monkeypatch.setattr(quota, "claude_quota", lambda: pytest.fail("unexpected Claude probe"))
+    (wt / "src" / "B.kt").write_text("val b = 1\n")
+    git(wt, "add", "-A")
+    git(wt, "commit", "-qm", "earlier work")
+
+    def limited(cmd, **kwargs):
+        assert cmd[:5] == ["codex", "exec", "--sandbox", "workspace-write", "--json"]
+        (wt / "src" / "A.kt").write_text("unfinished")
+        return 1, json.dumps({"type": "turn.failed", "error": {"message": "You've hit your usage limit"}}), ""
+
+    monkeypatch.setattr(agents, "run", limited)
+    update = nodes.fix({**state, "attempts": 1})
+    assert update["coder_limit"]["cli"] == "codex" and update["charged_attempts"] == 1
+    assert (wt / "src" / "A.kt").read_text() == "val a = 1\n"
+    assert routes.after_fix({**state, **update}) == "pause"
 
 
 def test_coder_quota_picks_the_model_or_skips_the_attempt(branch_worktree, monkeypatch):

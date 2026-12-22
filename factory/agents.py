@@ -43,11 +43,24 @@ def _prompt(name: str, *placeholders: str) -> Template:
     return template
 
 
+EFFORTS = {"claude": {"low", "medium", "high", "xhigh", "max"},
+           "codex": {"minimal", "low", "medium", "high", "xhigh"}}
+
+
 def parse_spec(spec: str) -> tuple[str, str, str]:
     name, model, effort = (spec.split(":") + ["", ""])[:3]
     if name not in ("claude", "codex"):
         raise ValueError(f"Unknown agent {name!r} in {spec!r}; expected claude or codex")
+    if (spec.count(":") > 2 or spec.endswith(":")
+            or (model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+                                           model.removesuffix("[1m]") if name == "claude" else model))
+            or (effort and effort not in EFFORTS[name])):
+        raise ValueError("expected vendor[:model[:effort]] with a valid model identifier and effort")
     return name, model, effort
+
+
+def role_vendors(roles: Mapping[str, str]) -> set[str]:
+    return {spec.partition(":")[0] for spec in roles.values() if spec and spec != "none"}
 
 
 def _claude_model_flags(model: str, effort: str) -> list[str]:
@@ -103,7 +116,7 @@ def agent_command(prompt: str, read_dirs=(), spec: str | None = None) -> tuple[l
                 # only the error.
                 *_add_dirs(read_dirs), "--max-turns", str(MAX_TURNS), "--output-format", "json",
                 *_claude_model_flags(model, effort)], prompt
-    return ["codex", "exec", "--full-auto", *_codex_model_flags(model, effort), "-"], prompt
+    return ["codex", "exec", "--sandbox", "workspace-write", "--json", *_codex_model_flags(model, effort), "-"], prompt
 
 
 # claude's whole-line messages (2.1.330) for a missing or blank token, a rejected one, and one with a
@@ -218,23 +231,56 @@ def _codex_stats(jsonl: str) -> str:
             f"{_tokens(total['output_tokens'])} out ({_tokens(total['reasoning_output_tokens'])} reasoning)")
 
 
-def _codex_failure(jsonl: str, err: str) -> str:
-    """Why `codex exec --json` failed, without its event stream: command events carry whole command
-    outputs (plugin files the reviewer printed)."""
+_CODEX_AUTH = re.compile(
+    r"\b(?:401 Unauthorized|not logged in|refresh_token_(?:reused|expired|revoked)|"
+    r"refresh token (?:was |has been |has )?(?:already (?:been )?used|used already|reused|expired|revoked))\b", re.I)
+_CODEX_STARTUP_AUTH = re.compile(r"(?:error: )?(?:not logged in|401 unauthorized)\.?", re.I)
+
+
+def _codex_result(jsonl: str, rc: int, err: str) -> tuple[bool, str, str]:
+    """Keep CLI failures separate from assistant text and tool output, which can quote plugin data."""
+    seen, final = False, ""
     messages = []
-    for line in jsonl.splitlines():
+    failed = rc not in (0, TIMEOUT_RC, LAUNCH_FAILED_RC)
+    login_failed = False
+    for line in jsonl.split("\n"):
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        if isinstance(event, dict) and event.get("type") in ("error", "turn.failed"):
-            messages.append(str(event.get("message") or event.get("error") or event)[:500])
-    return "\n".join([*messages[-5:], tail(err, 30)]).strip()
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            continue
+        seen = True
+        item = event.get("item")
+        if (event["type"] == "item.completed" and isinstance(item, dict)
+                and item.get("type") == "agent_message" and isinstance(item.get("text"), str)):
+            final = item["text"]
+        if event["type"] not in ("error", "turn.failed"):
+            continue
+        message = event.get("message") or event.get("error")
+        if isinstance(message, dict):
+            message = message.get("message")
+        if isinstance(message, str):
+            if _CODEX_AUTH.search(message):
+                login_failed = True
+            messages.append(message)
+    if failed and (login_failed or (not seen and _CODEX_STARTUP_AUTH.fullmatch(err.strip()))):
+        raise SetupError("Codex login failed. Check CODEX_AUTH_JSON or run `codex login` locally.")
+    # A cut through a credential leaves a prefix that later redaction cannot recognize.
+    secrets = transcripts.secret_values() if messages else []
+    return seen, final, "\n".join(transcripts.redact(m, secrets)[:500] for m in messages[-5:]).strip()
+
+
+def _codex_failure(jsonl: str, rc: int, err: str) -> str:
+    failure = _codex_result(jsonl, rc, err)[2]
+    # The review retry and pause checks search the exception text for quota diagnostics.
+    diagnostic = tail(transcripts.redact(err), 30)
+    return failure or ("" if is_usage_limit(diagnostic) else diagnostic)
 
 
 def run_coding_agent(worktree: str, prompt: str, read_dirs=(), target_ide: str | None = None,
                      wrap_up: str = "", wrap_up_writes: tuple[str, ...] = (), spec: str | None = None,
-                     timeout: int = AGENT_TIMEOUT) -> AgentRun:
+                     timeout: int = AGENT_TIMEOUT, attempt: int = 1) -> AgentRun:
     """wrap_up: the prompt for one resumed session after the built-in claude hits the turn limit, so
     the attempt's work isn't discarded (a capped cleanup lost it all, 2026-11-28). A resume counts its own
     turns and cost (2.1.332) and keeps the session id. wrap_up_writes: worktree files the wrap-up is
@@ -244,12 +290,29 @@ def run_coding_agent(worktree: str, prompt: str, read_dirs=(), target_ide: str |
     cmd, stdin = agent_command(prompt, read_dirs, spec)
     builtin = builtin_claude(spec)
     session = str(uuid.uuid4()) if builtin else ""
-    env = untrusted_env(keep_ai_login=True, target_ide=target_ide)
+    custom = bool(os.environ.get("FACTORY_AGENT_CMD"))
+    env = untrusted_env(keep_ai_login=True if custom else cmd[0], target_ide=target_ide)
     started = time.monotonic()
-    rc, out, err = run([*cmd, "--session-id", session] if builtin else cmd, cwd=worktree,
-                       timeout=timeout, input=stdin, env=env)
+    codex = cmd[0] == "codex" and not custom
+    if codex:
+        with tempfile.TemporaryDirectory(prefix="factory-gradle-", ignore_cleanup_errors=True) as home:
+            env["GRADLE_USER_HOME"] = home
+            cmd[-1:-1] = ["-c", "sandbox_workspace_write.network_access=true", "--add-dir", home]
+            rc, out, err = run(cmd, cwd=worktree, timeout=timeout, input=stdin, env=env)
+    else:
+        rc, out, err = run([*cmd, "--session-id", session] if builtin else cmd, cwd=worktree,
+                           timeout=timeout, input=stdin, env=env)
     if rc == LAUNCH_FAILED_RC:  # a missing CLI would otherwise burn every fix attempt, then escalate
-        raise SetupError(f"The coding agent didn't start: {(out + err).strip()}")
+        raise SetupError(f"The coding agent didn't start ({cmd[0]}): {(out + err).strip()}")
+    if codex:
+        commands = transcripts.keep_events(attempt, out)
+        seen, final, failure = _codex_result(out, rc, err)
+        if rc == 2 and not seen:
+            raise SetupError(f"Codex rejected the coding command: {tail(transcripts.redact(err), 5)}")
+        stopped = ("timeout" if rc == TIMEOUT_RC else USAGE_LIMIT if rc and is_usage_limit(failure)
+                   else f"exit {rc}" if rc else "")
+        output = (failure if rc else "") or final or tail(transcripts.redact(err), 30)
+        return AgentRun(rc, output, stopped=stopped, stats=", ".join(filter(None, (_codex_stats(out), commands))))
     agent = _agent_run(cmd, rc, out, err, session)
     left = timeout - (time.monotonic() - started)
     if agent.stopped != "turn limit" or not builtin or not wrap_up or left < MIN_WRAP_UP:
@@ -319,7 +382,7 @@ def recover_commit_message(worktree: str, session: str, staged_diff: str, spec: 
               f"for your staged changes below, as plain text: {MESSAGE_FORMAT}\n\n"
               f"Staged changes:\n{staged_diff[:MAX_DIFF_CHARS]}")
     rc, out, err = run(cmd, cwd=worktree, timeout=MESSAGE_TIMEOUT, input=prompt,
-                       env=untrusted_env(keep_ai_login=True))
+                       env=untrusted_env(keep_ai_login="claude"))
     try:
         result = json.loads(out)
     except ValueError:
@@ -820,7 +883,7 @@ def _codex_review(prompt: str, state, model: str, effort: str, role: str) -> Rev
                               input=prompt, env=untrusted_env(keep_ai_login="codex"))
         commands = transcripts.keep_review(state.get("attempts", 0), events, role)
         if rc != 0:
-            raise RuntimeError(f"codex reviewer failed ({rc}):\n{_codex_failure(events, err)}")
+            raise RuntimeError(f"codex reviewer failed ({rc}):\n{_codex_failure(events, rc, err)}")
         if not out.exists():  # FileNotFoundError's text names the temp path, and it reaches the PR
             raise RuntimeError("codex reviewer exited 0 but wrote no verdict")
         review = Review.model_validate_json(out.read_text(encoding="utf-8"))
@@ -862,6 +925,8 @@ def ci_reviewer_specs(codex_available: bool, overrides: Mapping[str, str]) -> di
         main, fallback, second = "codex:gpt-6.2-sol:medium", "codex:gpt-6-luna:high", "claude:opus:medium"
     else:
         main, fallback, second = "claude:opus:high", "claude:sonnet:high", "none"
+    if overrides.get("FACTORY_REVIEWER"):
+        fallback, second = "", "none"
     defaults = {"FACTORY_REVIEWER": main, "FACTORY_REVIEWER_FALLBACK": fallback, "FACTORY_REVIEWER_SECOND": second}
     return {name: overrides.get(name) or spec for name, spec in defaults.items()}
 

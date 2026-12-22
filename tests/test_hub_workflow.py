@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from factory import quota, selfeval
+from factory import providers, quota, selfeval
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
@@ -59,7 +59,7 @@ def test_python_packages_come_only_from_the_hashed_lock():
     root = WORKFLOWS.parents[1]
     installs = [line.strip() for name in ("compat-factory.yml", "compat-plugin.yml", "compat-evaluate.yml")
                 for line in (WORKFLOWS / name).read_text(encoding="utf-8").splitlines() if "pip install" in line]
-    assert len(installs) == 16, installs  # plugins, codex-login, prepare, compute, publish, gather, evaluate, comment
+    assert len(installs) == 18, installs  # plugins, roles, codex-login, prepare, compute, publish, gather, evaluate, comment
     for line in installs:
         assert ("--require-hashes --only-binary :all: -r " in line and line.endswith("requirements.lock")) \
             or "--no-deps --no-build-isolation " in line, line
@@ -115,13 +115,24 @@ def test_the_hub_matrix_and_the_called_workflow_come_from_one_pinned_commit():
     assert next(s for s in steps("plugins") if s.get("id") == "matrix")["run"].startswith("python -I -m factory.hub ")
 
 
+def check_secrets(job, declared):
+    passed = HUB["jobs"][job]["secrets"]
+    assert set(passed) == declared
+    for name in declared:
+        provider = {"CODEX_AUTH_JSON": "codex", "CLAUDE_CODE_OAUTH_TOKEN": "claude"}.get(name)
+        expected = f"secrets.{name}"
+        if provider:
+            expected = f"fromJSON(needs.plugins.outputs.agents).{provider} && {expected} || ''"
+        assert passed[name] == "${{ " + expected + " }}"
+
+
 @CALLED
 def test_secrets_are_passed_by_name_and_each_one_used_is_declared(called):
     plugin = called()
     declared = set(plugin[True]["workflow_call"]["secrets"])  # YAML 1.1 reads the key `on` as True
     used = set(re.findall(r"secrets\.(\w+)", yaml.safe_dump(plugin["jobs"])))
     assert used == declared
-    assert HUB["jobs"]["run"]["secrets"] == {name: f"${{{{ secrets.{name} }}}}" for name in declared}
+    check_secrets("run", declared)
 
 
 def test_compute_has_no_github_access_and_only_the_ai_logins():
@@ -177,10 +188,13 @@ def test_artifact_names_are_unique_per_plugin_and_attempt_and_unguessable_where_
 def test_compute_needs_a_successful_prepare_and_publish_a_nonempty_id():
     assert "needs.prepare.result == 'success'" in PLUGIN["jobs"]["compute"]["if"]
     assert "needs.prepare.outputs.prep_artifact != ''" in PLUGIN["jobs"]["compute"]["if"]
-    assert "needs.compute.outputs.out_artifact != ''" in PLUGIN["jobs"]["publish"]["if"]
+    assert PLUGIN["jobs"]["publish"]["if"] == (
+        "${{ !cancelled() && needs.prepare.result == 'success' && needs.compute.result == 'success' "
+        "&& needs.compute.outputs.status == 'publish_pending' && needs.compute.outputs.out_artifact != '' }}"
+    )
 
 
-def test_codex_login_reports_availability_independently_of_prepare():
+def test_codex_login_and_prepare_follow_role_validation_independently():
     prepare, login, compute = (JOBS[name] for name in ("prepare", "codex-login", "compute"))
     gate, probe, *setup = login["steps"]
     assert gate["name"] == "Refuse a public hub"
@@ -191,20 +205,23 @@ def test_codex_login_reports_availability_independently_of_prepare():
     assert "::notice::CODEX_AUTH_JSON is not set: the reviewer defaults to Claude" in probe["run"]
     assert login["outputs"]["codex"] == "${{ steps.codex.outputs.available }}"
     assert "CODEX_AUTH_JSON" not in yaml.safe_dump(prepare)
-    assert "codex" not in prepare["outputs"] and "needs" not in login
-    assert login["if"] == "${{ !inputs.verify_only }}"
+    assert "codex" not in prepare["outputs"] and login["needs"] == "roles"
+    assert prepare["needs"] == "roles"
+    assert login["if"] == "${{ !cancelled() && needs.roles.result == 'success' && !inputs.verify_only && fromJSON(needs.roles.outputs.agents).codex }}"
     restore = next(s for s in setup if s.get("id") == "codex_login")
-    assert restore["env"] == probe["env"]
+    assert restore["env"]["CODEX_AUTH_JSON"] == probe["env"]["CODEX_AUTH_JSON"]
+    assert "require_codex" in probe["env"]["REQUIRED"] and "exit 1" in probe["run"]
     before_restore = setup[:setup.index(restore) + 1]
     assert all(s["if"] == "steps.codex.outputs.available == 'true'" for s in before_restore)
     assert all("steps.codex_login." in s["if"] for s in setup[len(before_restore):])
 
-    assert set(compute["needs"]) == {"prepare", "codex-login"}
+    assert set(compute["needs"]) == {"roles", "prepare", "codex-login"}
     assert "needs.codex-login.result == 'success'" in compute["if"]
-    assert "inputs.verify_only && needs.codex-login.result == 'skipped'" in compute["if"]
+    assert "inputs.verify_only || !fromJSON(needs.roles.outputs.agents).codex) && needs.codex-login.result == 'skipped'" in compute["if"]
     assert "outputs.codex" not in compute["if"]
     validate = compute["steps"][1]
-    assert validate["name"] == "Validate Codex availability" and validate["if"] == login["if"]
+    assert validate["name"] == "Validate Codex availability"
+    assert validate["if"] == "${{ !inputs.verify_only && fromJSON(needs.roles.outputs.agents).codex }}"
     flag = "${{ needs.codex-login.outputs.codex }}"
     assert validate["env"]["FACTORY_CODEX_AVAILABLE"] == flag
     assert 'case "$FACTORY_CODEX_AVAILABLE" in' in validate["run"]
@@ -213,9 +230,52 @@ def test_codex_login_reports_availability_independently_of_prepare():
     configured = "${{ !inputs.verify_only && needs.codex-login.outputs.codex == 'true' }}"
     assert len(codex_steps) == 2 and all(s["if"] == configured for s in codex_steps)
     env = next(s["env"] for s in compute["steps"] if s.get("id") == "factory")
-    assert env["FACTORY_CODEX_AVAILABLE"] == flag
-    for name in ("FACTORY_REVIEWER", "FACTORY_REVIEWER_SECOND", "FACTORY_REVIEWER_FALLBACK"):
-        assert env[name] == f"${{{{ vars.{name} }}}}"
+    assert env["FACTORY_CODEX_AVAILABLE"] == "${{ needs.codex-login.outputs.codex || 'false' }}"
+    for name in providers.ROLES:
+        assert env[name] == f"${{{{ fromJSON(needs.roles.outputs.agents).roles.{name} }}}}"
+
+
+def test_dispatch_and_scheduled_roles_reach_both_reusable_workflows():
+    inputs = HUB[True]["workflow_dispatch"]["inputs"]
+    for job in (JOBS["plugins"], JOBS["roles"], EVAL["jobs"]["gather"]):
+        selection = next(step for step in job["steps"] if step.get("id") == "providers")
+        assert "python -I -m factory.providers" in selection["run"]
+        assert job["outputs"]["agents"] == "${{ steps.providers.outputs.agents }}"
+        prefix = "inputs" if job == JOBS["plugins"] else "github.event.inputs"
+        for field, variable in (("agent", providers.AGENT), ("reviewer", providers.REVIEWER),
+                                ("reviewer_second", providers.SECOND)):
+            assert inputs[field]["type"] == "string"
+            assert selection["env"][variable] == f"${{{{ vars.{variable} }}}}"
+            assert selection["env"]["INPUT_" + variable] == f"${{{{ {prefix}.{field} }}}}"
+        if job != EVAL["jobs"]["gather"]:
+            assert "inputs.verify_only" in selection["env"]["VERIFY_ONLY"]
+
+
+def test_old_pin_allows_existing_reviewer_variables_only():
+    script = next(step for step in steps("plugins") if step.get("id") == "providers")["run"]
+    guard = next(line for line in script.splitlines() if "elif [ -n" in line)
+    assert set(re.findall(r"\$(\w+)", guard)) == {
+        "INPUT_FACTORY_AGENT", "INPUT_FACTORY_REVIEWER", "INPUT_FACTORY_REVIEWER_SECOND",
+        "FACTORY_AGENT", "FACTORY_AGENT_RETRY", "FACTORY_AGENT_FALLBACK"}
+
+
+def test_claude_setup_and_evaluation_respect_provider_selection():
+    compute = steps("compute")
+    for step in compute:
+        if "claude-code@" in step.get("run", "") or step.get("name") == "Check Claude login":
+            assert step["if"] == "${{ !inputs.verify_only && fromJSON(needs.roles.outputs.agents).claude }}"
+        if step.get("id") == "factory" or step.get("name") == "Evaluate the run":
+            assert "fromJSON(needs.roles.outputs.agents).claude" in step["env"]["CLAUDE_CODE_OAUTH_TOKEN"]
+            assert step["env"]["FACTORY_SELF_EVAL"] == "${{ fromJSON(needs.roles.outputs.agents).evaluation }}"
+    evaluation = EVAL["jobs"]["evaluate"]["steps"]
+    selector = "fromJSON(needs.gather.outputs.agents).evaluation"
+    probe = next(step for step in evaluation if step.get("id") == "codex")
+    install = next(step for step in evaluation if "claude-code@" in step.get("run", ""))
+    assert probe["if"] == f"{selector} == 'auto' || startsWith({selector}, 'codex:')"
+    assert install["if"] == f"{selector} == 'auto' || startsWith({selector}, 'claude:')"
+    env = next(step for step in evaluation if step.get("name") == "Evaluate closed PRs")["env"]
+    assert env["FACTORY_SELF_EVAL"] == "${{ " + selector + " }}"
+    assert f"!startsWith({selector}, 'codex:')" in env["CLAUDE_CODE_OAUTH_TOKEN"]
 
 
 def test_verify_only_keeps_the_claude_login_off_the_build_runner():
@@ -231,8 +291,8 @@ def test_retro_runs_after_compute_and_keeps_its_private_output_out_of_publish():
     assert retro["if"] == "${{ !cancelled() && !inputs.verify_only }}" and retro["continue-on-error"] is True
     assert retro["timeout-minutes"] * 60 > quota.PROBE_TIMEOUT + selfeval.TIMEOUT + 60
     assert retro["env"]["FACTORY_AGENT"] == compute[factory]["env"]["FACTORY_AGENT"]
-    assert retro["env"]["FACTORY_SELF_EVAL"] == "${{ vars.FACTORY_SELF_EVAL }}"
-    assert retro["env"]["FACTORY_CODEX_AVAILABLE"] == "${{ needs.codex-login.outputs.codex }}"
+    assert retro["env"]["FACTORY_SELF_EVAL"] == "${{ fromJSON(needs.roles.outputs.agents).evaluation }}"
+    assert retro["env"]["FACTORY_CODEX_AVAILABLE"] == compute[factory]["env"]["FACTORY_CODEX_AVAILABLE"]
     assert "GH_TOKEN" not in retro["env"] and "GITHUB_TOKEN" not in retro["env"]
     assert 'retro --thread compute' in retro["run"]
     upload = next(step for step in compute if step.get("id") == "out")
@@ -249,9 +309,9 @@ def test_retro_runs_after_compute_and_keeps_its_private_output_out_of_publish():
 
 
 def test_the_coder_starts_at_medium_and_raises_its_effort_only_after_a_failed_verify_or_a_revise():
-    factory = next(s for s in steps("compute") if s.get("id") == "factory")
-    assert factory["env"]["FACTORY_AGENT"] == "claude:opus:medium"
-    assert factory["env"]["FACTORY_AGENT_RETRY"] == "claude:opus:high"
+    defaults = providers.resolve(providers.hub({})["roles"], True)
+    assert defaults["FACTORY_AGENT"] == "claude:opus:medium"
+    assert defaults["FACTORY_AGENT_RETRY"] == "claude:opus:high"
 
 
 def test_plugins_run_one_at_a_time_and_only_when_enabled():
@@ -317,7 +377,7 @@ def test_evaluate_workflow_secret_split_and_job_wiring():
     declared = set(EVAL[True]["workflow_call"]["secrets"])
     used = set(re.findall(r"secrets\.(\w+)", yaml.safe_dump(EVAL["jobs"])))
     assert used == declared
-    assert HUB["jobs"]["evaluate"]["secrets"] == {name: f"${{{{ secrets.{name} }}}}" for name in declared}
+    check_secrets("evaluate", declared)
     # Inputs fit
     given = set(HUB["jobs"]["evaluate"]["with"])
     eval_inputs = EVAL[True]["workflow_call"]["inputs"]

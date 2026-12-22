@@ -112,7 +112,7 @@ def claude_quota() -> Quota:
     # ignore_cleanup_errors: on Windows a claude still exiting can hold the directory.
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as cwd:
         _, out, _ = run(cmd, cwd=cwd, timeout=PROBE_TIMEOUT, input="Reply with OK.",
-                        env=untrusted_env(keep_ai_login=True))
+                        env=untrusted_env(keep_ai_login="claude"))
     return parse_claude_probe(out)
 
 
@@ -152,7 +152,7 @@ def codex_quota(cmd: tuple[str, ...] = ("codex", "app-server")) -> Quota:
         # which: Windows CreateProcess finds only .exe on PATH, and codex is an npm .cmd shim.
         proc = subprocess.Popen([shutil.which(cmd[0]) or cmd[0], *cmd[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-                                env=untrusted_env(keep_ai_login=True))
+                                env=untrusted_env(keep_ai_login="codex"))
     except OSError:
         return Quota()
     lines: queue.Queue[str | None] = queue.Queue()

@@ -48,6 +48,12 @@ def no_real_agents(monkeypatch, tmp_path_factory):
     agents.sh patch ran `claude -p` on the maintainer's login until killed (2026-11-27). The stub's
     failure alone can read as "no changes", so reaching it fails the test."""
     import os
+    from factory import providers, selfeval
+    # run.main installs resolved settings in the process for the graph. Undo them
+    # even when a variable was absent before the test.
+    for key in (*providers.ROLES, selfeval.SETTING):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
     stubs = tmp_path_factory.getbasetemp() / "agent-stubs"
     if not stubs.exists():
         stubs.mkdir()

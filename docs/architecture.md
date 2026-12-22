@@ -97,11 +97,15 @@ a record and a bundle, and `start --from-prep` seeds a new thread with that stat
 (`update_state(..., as_node="prepare_worktree")`), so the graph's own route continues it
 ([prep.py](../factory/prep.py)).
 
-**Reviewer setup on CI.** On agent runs, `codex-login` runs independently of `prepare`. It checks the
-`factory-github` secret, restores and copies a configured login, and reports whether Codex is available.
-Once both jobs succeed and there is work, `compute` validates the flag before setup. `start --from-prep`
-uses it to choose reviewer defaults (`ci_reviewer_specs`) and validates the hub's overrides. Each review
-keeps its reviewer's spec, which survives pause and resume and lets `_pr_body` mark a same-vendor review.
+**Agent selection.** [providers.py](../factory/providers.py) validates the hub dispatch and repository
+settings in `plugins`. The reusable workflows read the caller's event and variables in `roles` and
+`gather`, keeping the pinned call interface stable. Their JSON outputs control CLI setup, login access
+and evaluation. When selected, `codex-login` follows `roles` independently of `prepare`, even if preparation fails, and reports login
+availability. Compute resolves the remaining login-dependent defaults before starting the graph.
+Local `start` probes the opposite CLI only when the required reviewer is unspecified. Both paths prefer that vendor when available and announce same-vendor review. SQLite stores the resolved role specs and
+evaluator so `resume` can restore them without storing custom shell commands. Standalone `retro`
+loads those roles and applies evaluator overrides before collecting secrets for redaction.
+For custom commands or missing role data it collects all known credentials.
 
 **Pause and resume.** When a usage limit or the job's clock stops work that is worth keeping, `pause` opens
 (or updates) a draft labelled `compat-factory-paused` whose body ends in a hidden state block
@@ -164,15 +168,15 @@ bundle or extra permission is needed. Both evaluators check citations against th
 | [jetbrains.py](../factory/jetbrains.py) | Latest build and release version from JetBrains' releases feed | network |
 | [run.py](../run.py) | CLI: `start` (also `--from-prep`), `resume`, `detect`, `prepare`, `publish`, `retro`; SQLite checkpoints; exit codes; step outputs for CI | |
 | [.github/workflows/compat-factory.yml](../.github/workflows/compat-factory.yml) | The hub (off until `FACTORY_HUB_ENABLED`): reads `plugins.yml`, runs each plugin through the public repository's `compat-plugin.yml` pinned by commit, whose jobs fetch the factory at that file's commit | |
-| [.github/workflows/compat-plugin.yml](../.github/workflows/compat-plugin.yml) | One plugin in the hub: independent `prepare` (App token) and `codex-login` (agent runs), then `compute` (no GitHub access) and `publish` (App token) | |
+| [.github/workflows/compat-plugin.yml](../.github/workflows/compat-plugin.yml) | One plugin in the hub: `prepare` (App token), optional `codex-login`, then `compute` (no GitHub access) and `publish` (App token) | |
 | [.github/workflows/compat-evaluate.yml](../.github/workflows/compat-evaluate.yml) | Closed PR evaluation for one plugin: `gather` (read-only App token + hub `actions: read`), `evaluate` (AI logins, no GitHub access), `comment` (`issues: write`, `pull-requests: write`, no AI login) | |
 | [langgraph.json](../langgraph.json) | The graph for `langgraph dev` and LangSmith Deployment | |
 | [requirements.lock](../requirements.lock) | CI's Python packages: exact versions with hashes ([operations](operations.md#bump-pinned-versions)) | |
 
 ## Files the coder writes
 
-The coder isn't asked to commit; a coder that does (Codex's `--full-auto`, a custom one) has its commits
-folded back into staged changes. It writes, in the worktree root, files the factory reads and deletes before
+The coder isn't asked to commit. If it does, the factory folds its commits back into staged changes.
+The coder writes, in the worktree root, files the factory reads and deletes before
 staging: the commit message (`.factory-commit-msg-<hex>`) and working notes (`.factory-notes-<hex>.md`),
 named per call so a tracked or stale file is never read, the answers to the review round
 (`.factory-answers-<hex>.json`, only in the attempt that owes them), and in a cleanup run the reasons for

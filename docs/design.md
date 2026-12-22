@@ -12,6 +12,16 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
 - **Agents are wrapped, not rebuilt.** The coder is Claude Code (`claude -p`) or Codex (`codex exec`) in
   an isolated git worktree; the reviewer is a fresh read-only session of either. Both run on the CLI's own
   login (a subscription), not an API key: `claude -p` with `ANTHROPIC_API_KEY` set bills the API instead.
+- **Provider selection.** Local flags and manual dispatch inputs override their respective environment
+  or repository variables. Blank hub inputs inherit settings. The coder, required reviewer and optional
+  second reviewer each use `vendor[:model[:effort]]`. A configured coder replaces the default CI retry
+  and quota fallback. A configured reviewer replaces its default fallback. Either primary selection
+  suppresses the implicit second reviewer. Explicit retry and fallback models must share their primary's
+  CLI. An implicit reviewer ignores an incompatible inherited fallback once login availability is
+  known. That fallback alone never requires a login. Automatic run and PR evaluation stay on the sole selected vendor, even when both logins exist.
+  A separately configured evaluator explicitly adds its vendor. Verify-only bypasses all AI setup.
+  On local resume the checkpoint supplies the original roles. Standalone retro uses those roles and
+  any evaluator override to select credentials for redaction. A new paused-PR run uses its own settings.
 - **The generator doesn't grade itself.** The reviewer is a separate session, by default of another vendor
   (on CI, Codex when configured), plus hard guards the coder can't argue with ([Review](#review)).
 - **Merging is the gate.** Nothing reaches the default branch without a human merge.
@@ -147,6 +157,11 @@ clone of intellij-community (larger and slower).
   hits the turn limit is resumed once with 20 turns, told to finish or undo what's in progress and write its
   message; its time comes out of the attempt's. A cap stops claude cleanly with its JSON, where a timeout
   kills it. A Codex or custom (`FACTORY_AGENT_CMD`) coder has no turn cap and no wrap-up.
+  The built-in Codex coder uses `workspace-write` with network access and a fresh writable
+  `GRADLE_USER_HOME` per invocation. Gradle downloads may repeat. Commands can send readable files
+  over the network. Use only trusted plugins or an isolated machine. Reviewers remain read-only.
+  Codex runs with `--json`. Only a failed call's CLI error or failed-turn messages can signal a
+  usage limit. Command output, assistant messages and stderr cannot turn a failed attempt into a free one.
 - **Unfinished attempts are discarded** back to the commit they started from: turn limit (after the
   wrap-up), timeout, usage limit, API error. Half-done edits are never committed; they go to the run's
   artifact as `attempt-N/edits.patch` instead. Edits already in the worktree when an attempt starts (the
@@ -181,7 +196,7 @@ clone of intellij-community (larger and slower).
   even if the baseline build fails. When usages targeted for cleanup remain after a clean verify,
   the next cleanup round stays on `FACTORY_AGENT`. The quota fallback below replaces either spec at its
   threshold.
-  `FACTORY_AGENT_CMD` ignores both. On CI, `FACTORY_AGENT` is `claude:opus:medium` and
+  `FACTORY_AGENT_CMD` ignores both. By default on CI, `FACTORY_AGENT` is `claude:opus:medium` and
   `FACTORY_AGENT_RETRY` is `claude:opus:high`. With the retry setting unset, every attempt runs on
   `FACTORY_AGENT`, as in a local run. The log line before an attempt names the spec it runs on. The retry
   spec must name the coder's CLI because `same_vendor_review` and the reviewer tiers assume one
@@ -243,7 +258,11 @@ Nobody reviews that answer again: a human reads both in the PR.
 - **Second reviewer skipped:** over 50% of its 5-hour or weekly window (`quota.SECOND_MAX`: on CI it shares
   the coder's subscription), at its usage limit, or when its call fails. The run goes on with the required
   reviewer; the log and the PR say it was skipped and why.
-- **CI reviewer defaults:** with a Codex login, the required reviewer is `codex:gpt-6.2-sol:medium`, its quota
+- **Reviewer choice:** without an explicit reviewer, prefer the other logged-in CLI locally and on CI.
+  Otherwise announce a fresh session with the coder's vendor. One-run selections retain compatible
+  inherited retry and fallback specs and announce dropped incompatible ones. Explicit selections
+  disable the automatic second reviewer. An explicit second reviewer still runs under its quota rules.
+- **Unconfigured CI defaults:** with a Codex login, the required reviewer is `codex:gpt-6.2-sol:medium`, its quota
   fallback `codex:gpt-6-luna:high`, and the second `claude:opus:medium`. With only a Claude login, the required
   one is `claude:opus:high`, its fallback `claude:sonnet:high`, and there is no second (`none`): it would share
   the coder's vendor and subscription. A non-empty hub repository variable `FACTORY_REVIEWER`,
@@ -564,16 +583,16 @@ a public repository's artifacts and the Codex login policy (below) rule it out. 
   the parent's name. A hub's copy of compat-factory.yml must fit both its pinned compat-plugin.yml and the
   current one, so the workflow's inputs and secrets change additively (the tests check both).
 - **Codex login (optional):** one ChatGPT login for the hub, in the `CODEX_AUTH_JSON` secret of `factory-github`
-  ([codex_login.py](../factory/codex_login.py)). Except on verify-only runs, `codex-login` runs independently
-  of `prepare`, including when there is no work. With the secret set, it restores the login, refreshes it
+  ([codex_login.py](../factory/codex_login.py)). When Codex is selected or needed for default review,
+  `codex-login` follows `roles` independently of `prepare`, including when preparation fails or finds no work. It restores the login, refreshes it
   when due, saves it back, and copies it to `factory-ai`. Each refresh spends the old refresh token, so saving
   each time lets a run of several 6-hour plugins finish without outliving the refresh margin.
   Before a refresh it proves it can write both
   environments (`CODEX_SAVE_PROBE`); its App token is narrowed to the hub repository's environments. Compute
-  requires that job to succeed and report a valid Codex availability flag. When the flag is true, compute
+  requires a selected login job to succeed and report a valid Codex availability flag. When the flag is true, compute
   restores the fresh copy even when the reviewer tiers are overridden. Only `codex-login` saves refreshed
-  credentials. With the secret unset or empty, `codex-login` logs a notice and reports false, so compute skips
-  Codex setup.
+  credentials. An explicit Codex role requires this secret. For default review with the secret
+  unset or empty, `codex-login` logs a notice and reports false, so compute skips Codex setup.
   OpenAI allows this login only in private repositories, so
   the hub stays private; whether that covers a public plugin repo run from it is unsettled.
 - **Notification:** the App authors PRs and comments. A comment from it mentions the plugin repo's owner,
@@ -593,9 +612,11 @@ History: [template][h-1120-template], [Windows][h-1120-windows], [detect first][
 
 Each coder attempt logs its turns, minutes, tokens per model and a tool count; each review its tokens (and
 for Codex its command count); each verify its minutes. Usage goes on a history entry's second line, so the
-PR body's log shows only the outcome. The coder's session transcripts, discarded attempts' edits, the
+PR body's log shows only the outcome. The coder's Claude sessions or Codex events (up to 20 MB per call), discarded attempts' edits, the
 Codex reviewers' event streams and the Claude reviewers' sessions (`review-<attempt>-<required|second>/`)
 go to a `coder-transcripts-*` artifact per plugin for 7 days, known secret values redacted ([operations](operations.md#see-what-the-coder-and-the-reviewer-did-on-ci)).
+Codex JSONL uses LF boundaries so Unicode separators inside strings survive. Each call keeps whole
+valid events that fit within 20 MB after redaction. The log reports the count of omitted records.
 
 History: [usage][h-1127-usage], [transcripts][h-1128].
 
@@ -758,8 +779,8 @@ after the `run` job so the two never share the Codex login or quota at once. Set
     a follow-up commit attributed to a GitHub User account. Bot and unknown authors cannot corroborate
     it. Only the factory PR body loses hidden sections and details. Legacy triggers can be unknown. Rewritten or incomplete
     histories supply no factory attribution. Closing without merging is not by itself a factory
-    fault. When the Codex login is due for a refresh, Codex is treated as unavailable and `auto` uses
-    Claude: the job saves no login back, so a refresh would spend the stored one.
+    fault. When the Codex login needs a refresh, the job treats it as unavailable because it cannot save
+    the replacement login. Mixed-provider `auto` evaluation can use Claude. A Codex-only run skips the call.
   - `comment` (`factory-github`): holds a write App token (`issues: write`, `pull-requests: write`), with no
     AI login, no checkout and no plugin code execution. Which PRs and repository to touch comes strictly from
     `gather`'s hash-checked record, never from AI output. It cleans the explanation and each finding's public

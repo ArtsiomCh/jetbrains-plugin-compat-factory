@@ -3,6 +3,21 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-22 — Choose the coder and reviewers independently
+
+A fixed Claude coder and login-dependent reviewer defaults made a Codex-only hub impossible.
+Local starts and hub dispatches now accept the same role specs. Explicit roles limit automatic
+retries, reviews and evaluations to the selected providers. The hub skips setup for unused logins.
+Codex reports coder quota failures through JSON events so a discarded attempt at the limit stays
+free and quoted plugin output cannot cause a false pause. Unconfigured CI runs keep their defaults.
+An unspecified reviewer prefers the other available vendor, with a fresh same-vendor session otherwise.
+An inherited fallback cannot force a login before that choice. Standalone retro includes the evaluator
+override when collecting credentials. Large Codex streams keep whole redacted records that fit the cap
+so one oversized event no longer costs the entire transcript.
+Role validation runs separately so a failed plugin preparation no longer blocks Codex refresh.
+To let the Codex coder build without writing to a shared Gradle cache, each attempt gets network access
+and an isolated Gradle home. Redacted events preserve evidence even when the edits are discarded.
+
 ## 2026-12-22 — Report tracking ref conflicts before fetching
 
 After a remote replaces `release` with `release/2026` or the reverse, the old local tracking ref

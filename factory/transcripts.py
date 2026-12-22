@@ -1,5 +1,5 @@
-"""The coder's Claude session transcripts and the reviewers' (a Codex reviewer's event stream, a Claude one's
-session): copied for the workflow's artifact, and summarised in the run log. The factory starts each coder session with its own
+"""Claude sessions and Codex events for both roles, copied for the artifact and summarised in the run log.
+The factory starts each Claude coder session with its own
 --session-id, so it finds the files even after a timeout. Best effort throughout: a missing or odd transcript never fails an attempt."""
 from __future__ import annotations
 
@@ -47,17 +47,18 @@ _SECRET_NAME = re.compile(r"(^|_)(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|(API
 _POINTER_NAME = re.compile(r"_(URL|URI|FILE|PATH|DIR|HOME|ID|NAME|HOST|TYPE)$", re.I)
 
 
-def secret_values() -> list[str]:
+def secret_values(*, vendors: set[str] | None = None) -> list[str]:
     """Credentials the coder's tools could have printed: it keeps the AI login, Gradle runs build code it
     edited, and CI's Codex login sits on the same runner. Longest first, so a secret containing
     another is replaced whole."""
     values = [os.environ.get(k, "") for k in (*GITHUB_SECRETS, *AI_SECRETS)]
     values += [v for k, v in os.environ.items() if _SECRET_NAME.search(k) and not _POINTER_NAME.search(k)]
-    codex_auth = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json"
-    try:
-        values += _strings(json.loads(codex_auth.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        pass
+    if ("codex" in vendors if vendors is not None else not _claude_only()):
+        codex_auth = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json"
+        try:
+            values += _strings(json.loads(codex_auth.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            pass
     # Stripped: a value pasted with a line break appears JSON-escaped (\n) in the transcript. A value
     # with a quote, backslash or line break inside (a private key) appears escaped too.
     found = {v.strip() for v in values if len(v.strip()) >= MIN_SECRET_LEN}
@@ -65,6 +66,16 @@ def secret_values() -> list[str]:
     # Each line of a multi-line one (a private key) too: a log or PR line can hold just one of them.
     found |= {ln.strip() for v in found for ln in v.splitlines() if len(ln.strip()) >= MIN_SECRET_LEN}
     return sorted(found, key=len, reverse=True)
+
+
+def _claude_only() -> bool:
+    # Even the redactor must leave an unused local login alone. Before role selection,
+    # or with custom commands, keep collecting all known credentials.
+    return (not os.environ.get("FACTORY_AGENT_CMD")
+            and os.environ.get("FACTORY_AGENT", "").partition(":")[0] == "claude"
+            and os.environ.get("FACTORY_REVIEWER", "").partition(":")[0] in ("claude", "none")
+            and os.environ.get("FACTORY_REVIEWER_SECOND", "").partition(":")[0] in ("", "claude", "none")
+            and not os.environ.get("FACTORY_SELF_EVAL", "").startswith("codex:"))
 
 
 def redact(text: str, secrets: list[str] | None = None) -> str:
@@ -159,7 +170,7 @@ def _command_summary(events: str) -> str:
     """'<n> commands, <chars> chars of output' from `codex exec --json` (0.166: item.completed events
     whose item is a command_execution with its aggregated_output)."""
     n = chars = 0
-    for line in events.splitlines():
+    for line in events.split("\n"):
         try:
             event = json.loads(line)
         except ValueError:
@@ -171,38 +182,52 @@ def _command_summary(events: str) -> str:
     return f"{n} command{'s' if n != 1 else ''}, {chars:,} chars of output" if n else ""
 
 
-def _review_dir(out: str, attempt: int, role: str) -> Path:
-    """review-<attempt>-<role>[-<n>]: per reviewer, as both of a round run at once; n for a repeated round
-    of the same attempt (retry_review)."""
+def _event_dir(out: str, attempt: int, role: str) -> Path:
+    """Keep separate evidence for both reviewers, retried reviews and repeated attempts."""
+    name = f"review-{attempt}-{role}" if role else f"attempt-{attempt}"
     n = 1
-    while (dest := Path(out) / (f"review-{attempt}-{role}" + (f"-{n}" if n > 1 else ""))).exists():
+    while (dest := Path(out) / (name + (f"-{n}" if n > 1 else ""))).exists():
         n += 1
     return dest
 
 
 def keep_review(attempt: int, events: str, role: str) -> str:
-    """A Codex reviewer's event stream (it runs --ephemeral: nothing else is left of it), secrets
-    redacted, as $FACTORY_TRANSCRIPTS/review-<attempt>-<role>[-<n>]/codex-events.jsonl: what it read, to tune
-    its prompt. Returns the command summary for the log. Best effort, like keep."""
+    return keep_events(attempt, events, role)
+
+
+def keep_events(attempt: int, events: str, role: str = "") -> str:
+    """Empty role identifies the coder. Retain repeated attempts after a pause separately."""
     try:
         summary = _command_summary(events)
         out = os.environ.get(TRANSCRIPTS_ENV)
-        if not out or not events.strip() or len(events.encode("utf-8", "replace")) > MAX_EVENTS_BYTES:
+        if not out or not events.strip():
             return summary
         # Whole records only, as _copy_redacted: a timed-out run's last line can end inside a secret.
+        secrets = secret_values()
+        remaining = MAX_EVENTS_BYTES
+        omitted = 0
         lines = []
-        for line in events.splitlines():
+        for line in events.split("\n"):
+            if not line.strip():
+                continue
             try:
                 json.loads(line)
+                record = redact(line, secrets) + "\n"
+                json.loads(record)
             except ValueError:
+                omitted += 1
                 continue
-            lines.append(line)
-        events = "".join(f"{line}\n" for line in lines)
-        for s in secret_values():
-            events = events.replace(s, REDACTED)
-        dest = _review_dir(out, attempt, role) / REVIEW_EVENTS
+            size = len(record.encode("utf-8"))
+            if size > remaining:
+                omitted += 1
+                continue
+            remaining -= size
+            lines.append(record)
+        if omitted:
+            print(f"Omitted {omitted} invalid or over-limit Codex events from the transcript.", flush=True)
+        dest = _event_dir(out, attempt, role) / REVIEW_EVENTS
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(events, encoding="utf-8", newline="")
+        dest.write_text("".join(lines), encoding="utf-8", newline="")
         return summary
     except (OSError, ValueError, TypeError, AttributeError):
         return ""
@@ -216,7 +241,7 @@ def keep(session: str, attempt: int) -> str:
 
 def keep_review_session(attempt: int, session: str, role: str) -> str:
     """A Claude reviewer's session, as keep does the coder's, to review-<attempt>-<role>[-<n>]/."""
-    return _keep_session(session, lambda out: _review_dir(out, attempt, role))
+    return _keep_session(session, lambda out: _event_dir(out, attempt, role))
 
 
 def _keep_session(session: str, dest) -> str:

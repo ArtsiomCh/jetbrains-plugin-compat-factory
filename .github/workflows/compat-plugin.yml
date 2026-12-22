@@ -50,13 +50,71 @@ on:
 permissions: {}
 
 jobs:
+  # Validate before prepare can hand over a PR. A failed prepare must not block refresh.
+  roles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      agents: ${{ steps.providers.outputs.agents }}
+    steps:
+      - name: Refuse a public hub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = private ] || {
+            echo "::error::The hub must run from a private repository (docs/design.md#ci-setup)"; exit 1; }
+
+      - name: Fetch the factory
+        env:
+          REPO: ${{ job.workflow_repository }}
+          SHA: ${{ job.workflow_sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::no workflow repository and commit to fetch the factory from"; exit 1; }
+          git init -q .factory
+          for try in 1 2 3; do
+            git -C .factory fetch -q --no-tags --depth 1 "https://github.com/$REPO" "$SHA" && break
+            [ "$try" = 3 ] && { echo "::error::couldn't fetch $SHA from $REPO"; exit 1; }
+            sleep $((try * 10))
+          done
+          git -C .factory -c advice.detachedHead=false checkout -q "$SHA"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # As in compat-factory.yml's plugins job.
+      - run: |
+          pip install --require-hashes --only-binary :all: -r .factory/requirements.lock
+          pip install --no-deps --no-build-isolation ./.factory
+
+      - name: Validate agent choices
+        id: providers
+        env:
+          VERIFY_ONLY: ${{ inputs.verify_only || false }}
+          INPUT_FACTORY_AGENT: ${{ github.event.inputs.agent }}
+          FACTORY_AGENT: ${{ vars.FACTORY_AGENT }}
+          INPUT_FACTORY_REVIEWER: ${{ github.event.inputs.reviewer }}
+          FACTORY_REVIEWER: ${{ vars.FACTORY_REVIEWER }}
+          INPUT_FACTORY_REVIEWER_SECOND: ${{ github.event.inputs.reviewer_second }}
+          FACTORY_REVIEWER_SECOND: ${{ vars.FACTORY_REVIEWER_SECOND }}
+          FACTORY_AGENT_RETRY: ${{ vars.FACTORY_AGENT_RETRY }}
+          FACTORY_AGENT_FALLBACK: ${{ vars.FACTORY_AGENT_FALLBACK }}
+          FACTORY_REVIEWER_FALLBACK: ${{ vars.FACTORY_REVIEWER_FALLBACK }}
+          FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
+        run: python -I -m factory.providers
+
   # CI's Codex login (factory/codex_login.py), kept in factory-github; compute reads the copy in factory-ai.
   # Each refresh spends the stored refresh token, so a refreshed login is saved at once. Per plugin, not
   # per hub run: a run of several plugins takes hours each, and the refresh margin covers one. Also
   # without work: the access token lasts 10 days, and a refresh 2 days before it ends keeps the login
   # from lapsing between builds.
   codex-login:
-    if: ${{ !inputs.verify_only }}
+    needs: roles
+    if: ${{ !cancelled() && needs.roles.result == 'success' && !inputs.verify_only && fromJSON(needs.roles.outputs.agents).codex }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -86,9 +144,13 @@ jobs:
         id: codex
         env:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+          REQUIRED: ${{ fromJSON(needs.roles.outputs.agents).require_codex }}
         run: |
           if [ -n "$CODEX_AUTH_JSON" ]; then
             echo "available=true" >> "$GITHUB_OUTPUT"
+          elif [ "$REQUIRED" = true ]; then
+            echo "::error::Selected agents require CODEX_AUTH_JSON in factory-github"
+            exit 1
           else
             echo "::notice::CODEX_AUTH_JSON is not set: the reviewer defaults to Claude"
             echo "available=false" >> "$GITHUB_OUTPUT"
@@ -176,6 +238,7 @@ jobs:
         run: python -I -m factory.codex_login --env factory-github --copy factory-ai save
 
   prepare:
+    needs: roles
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -307,12 +370,13 @@ jobs:
           retention-days: 7
 
   compute:
-    needs: [codex-login, prepare]
+    needs: [roles, codex-login, prepare]
     # When configured, a failed or unsaved Codex login stops the plugin's run.
     if: >-
-      ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.work == 'true'
+      ${{ !cancelled() && needs.roles.result == 'success' && needs.prepare.result == 'success' && needs.prepare.outputs.work == 'true'
       && needs.prepare.outputs.prep_artifact != ''
-      && (needs.codex-login.result == 'success' || (inputs.verify_only && needs.codex-login.result == 'skipped')) }}
+      && (needs.codex-login.result == 'success'
+          || ((inputs.verify_only || !fromJSON(needs.roles.outputs.agents).codex) && needs.codex-login.result == 'skipped')) }}
     runs-on: ubuntu-latest
     # Fix loop: up to 6 verifies (2-12 min), 5 agent attempts (70 min each at most, wrap-up included)
     # and one review round; what doesn't fit is paused (the job clock below). GitHub's cap.
@@ -340,7 +404,7 @@ jobs:
           echo "nonce=$(openssl rand -hex 8)" >> "$GITHUB_OUTPUT"
 
       - name: Validate Codex availability
-        if: ${{ !inputs.verify_only }}
+        if: ${{ !inputs.verify_only && fromJSON(needs.roles.outputs.agents).codex }}
         env:
           FACTORY_CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex }}
         run: |
@@ -408,18 +472,23 @@ jobs:
 
       # Pinned: a new release reaches the job holding the AI logins only by a reviewed bump, and
       # agent_command and transcripts.session_files depend on its flags and file layout.
-      - if: ${{ !inputs.verify_only }}
+      - if: ${{ !inputs.verify_only && fromJSON(needs.roles.outputs.agents).claude }}
         run: npm install -g @anthropic-ai/claude-code@2.1.337
 
       # Fails in seconds, not after the Gradle build. `auth status` exits 1 when claude sees no token
       # but doesn't validate one: a rejected token fails in the run.
       - name: Check Claude login
-        if: ${{ !inputs.verify_only }}
+        id: claude
+        if: ${{ !inputs.verify_only && fromJSON(needs.roles.outputs.agents).claude }}
         env:
+          REQUIRED: ${{ fromJSON(needs.roles.outputs.agents).require_claude }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
-          if ! out=$(claude auth status 2>&1); then
-            echo "$out"
+          if claude auth status >/dev/null 2>&1; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          elif [ "$REQUIRED" != true ]; then
+            echo "::notice::Claude unavailable. Using a fresh Codex reviewer."
+          else
             echo "::error::claude sees no token; reset the CLAUDE_CODE_OAUTH_TOKEN secret of factory-ai (claude setup-token)"
             exit 1
           fi
@@ -453,21 +522,16 @@ jobs:
         id: factory
         env:
           # Not for verify_only, which runs no agent: the build's runner needn't hold it.
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ !inputs.verify_only && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
-          FACTORY_AGENT: claude:opus:medium
-          # The coder's spec for an attempt after a failed build or verify, or a revise (a rejected review
-          # doesn't count); the first attempt always runs on FACTORY_AGENT (factory/nodes.py coder_spec).
-          FACTORY_AGENT_RETRY: claude:opus:high
-          FACTORY_CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex }}
-          FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
-          # Empty: the defaults for the logins there are (factory/agents.py ci_reviewer_specs). The second
-          # reviewer ("none" turns it off) shares the coder's subscription and is skipped over half of a window.
-          FACTORY_REVIEWER: ${{ vars.FACTORY_REVIEWER }}
-          FACTORY_REVIEWER_FALLBACK: ${{ vars.FACTORY_REVIEWER_FALLBACK }}
-          FACTORY_REVIEWER_SECOND: ${{ vars.FACTORY_REVIEWER_SECOND }}
-          # Used instead once a subscription window is at FACTORY_QUOTA_THRESHOLD percent (default
-          # 75), read before each attempt (factory/quota.py).
-          FACTORY_AGENT_FALLBACK: claude:sonnet:high
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ !inputs.verify_only && fromJSON(needs.roles.outputs.agents).claude && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          FACTORY_CLAUDE_AVAILABLE: ${{ steps.claude.outputs.available || 'false' }}
+          FACTORY_CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex || 'false' }}
+          FACTORY_SELF_EVAL: ${{ fromJSON(needs.roles.outputs.agents).evaluation }}
+          FACTORY_AGENT: ${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_AGENT }}
+          FACTORY_AGENT_RETRY: ${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_AGENT_RETRY }}
+          FACTORY_AGENT_FALLBACK: ${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_AGENT_FALLBACK }}
+          FACTORY_REVIEWER: ${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_REVIEWER }}
+          FACTORY_REVIEWER_FALLBACK: ${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_REVIEWER_FALLBACK }}
+          FACTORY_REVIEWER_SECOND: ${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_REVIEWER_SECOND }}
           # The coder's session transcripts and the reviewer's event streams, known secret values
           # redacted (factory/transcripts.py).
           FACTORY_TRANSCRIPTS: ${{ runner.temp }}/coder-transcripts
@@ -488,11 +552,10 @@ jobs:
         continue-on-error: true
         timeout-minutes: 10
         env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          # As in the factory step: the retrospective discloses a shared vendor.
-          FACTORY_AGENT: claude:opus:medium
-          FACTORY_CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex }}
-          FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ !inputs.verify_only && fromJSON(needs.roles.outputs.agents).claude && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          FACTORY_AGENT: ${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_AGENT }}
+          FACTORY_CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex || 'false' }}
+          FACTORY_SELF_EVAL: ${{ fromJSON(needs.roles.outputs.agents).evaluation }}
           FACTORY_TRANSCRIPTS: ${{ runner.temp }}/coder-transcripts
           FACTORY_OUTCOME: ${{ steps.factory.outcome }}
         run: |
@@ -532,8 +595,8 @@ jobs:
     # compute's outputs are untrusted: they only decide whether to try; run.py publish checks the write.
     # An empty id would download every artifact of the run.
     if: >-
-      needs.compute.result == 'success' && needs.compute.outputs.status == 'publish_pending'
-      && needs.compute.outputs.out_artifact != ''
+      ${{ !cancelled() && needs.prepare.result == 'success' && needs.compute.result == 'success'
+      && needs.compute.outputs.status == 'publish_pending' && needs.compute.outputs.out_artifact != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

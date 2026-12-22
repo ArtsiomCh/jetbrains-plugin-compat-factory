@@ -108,6 +108,21 @@ def test_the_reviewers_events_are_kept_redacted_and_summarised(monkeypatch, tmp_
     assert transcripts.keep_review(3, "", "required") == "" and not (tmp_path / "review-3-required").exists()
 
 
+def test_codex_events_bound_whole_redacted_records_on_lf(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("FACTORY_TRANSCRIPTS", str(tmp_path))
+    monkeypatch.setenv("TEST_TOKEN", TOKEN)
+    output = "a\u2028b\u2029c\x85" + TOKEN
+    line = json.dumps({"type": "item.completed", "item": {"type": "command_execution",
+                                                         "aggregated_output": output}}, ensure_ascii=False)
+    expected = (line.replace(TOKEN, transcripts.REDACTED) + "\n{}\n").encode()
+    monkeypatch.setattr(transcripts, "MAX_EVENTS_BYTES", len(expected))
+    events = "\n".join([json.dumps({"large": "x" * 500}), line, "{}", "{}", '{"cut":"' + TOKEN[:16]])
+    assert transcripts.keep_events(1, events) == f"1 command, {len(output)} chars of output"
+    assert (tmp_path / "attempt-1" / transcripts.REVIEW_EVENTS).read_bytes() == expected
+    log = capsys.readouterr().out
+    assert "Omitted 3" in log and TOKEN[:16] not in log and "xxx" not in log
+
+
 def test_credentials_named_as_such_are_redacted_too(monkeypatch, tmp_path):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))  # no auth.json
     key = "-----BEGIN KEY-----\nabcdefghijklmnop\n-----END KEY-----"

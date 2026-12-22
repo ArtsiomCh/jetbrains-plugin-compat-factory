@@ -370,14 +370,32 @@ def test_checkpoint_is_read_only_and_scoped_to_its_thread(tmp_path):
         selfeval.checkpoint(db, "unknown")
 
 
+def test_local_login_probe_only_gets_codex(monkeypatch):
+    monkeypatch.delenv("FACTORY_CODEX_AVAILABLE", raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setenv("CODEX_HOME", "private")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "claude-test")
+
+    def probe(cmd, *, env, timeout):
+        assert "CLAUDE_CODE_OAUTH_TOKEN" not in env and "CODEX_HOME" in env
+        return 0, "", ""
+
+    monkeypatch.setattr(selfeval, "run", probe)
+    assert selfeval.codex_available()
+
+
 @pytest.mark.parametrize("spec", ["claude:opus:high", "codex:sol:high"])
 def test_cli_is_read_only_without_github_access(monkeypatch, spec):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "claude-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "codex-test")
     result = {"no_actionable_finding": False, "findings": [PRIVATE]}
     monkeypatch.setenv("GH_TOKEN", "credential-only-for-the-parent")
     monkeypatch.setenv("GITHUB_OUTPUT", "workflow-command-file")
 
     def invoke(cmd, *, env, cwd, timeout, input):
         assert "GH_TOKEN" not in env and "GITHUB_OUTPUT" not in env
+        assert ("CLAUDE_CODE_OAUTH_TOKEN" in env) == (cmd[0] == "claude")
+        assert ("OPENAI_API_KEY" in env) == (cmd[0] == "codex")
         assert not (cwd / ".git").exists() and timeout == 30 and input == "retrospective"
         if cmd[0] == "codex":
             assert cmd[cmd.index("--sandbox") + 1] == "read-only"

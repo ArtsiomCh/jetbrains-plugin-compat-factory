@@ -52,6 +52,7 @@ def paused_only(monkeypatch, pr):
 
 
 def test_a_prepared_run_continues_offline_and_publishes_from_the_rebuilt_repo(plugin, monkeypatch, tmp_path):
+    monkeypatch.setenv("FACTORY_CODEX_AVAILABLE", "false")
     checkout, remote = plugin
     monkeypatch.chdir(tmp_path)  # a relative --out is the caller's, not the plugin checkout's
     assert main(monkeypatch, "prepare", "--repo", checkout, "--base", "main", *TARGET, "--out", "prep") == 0

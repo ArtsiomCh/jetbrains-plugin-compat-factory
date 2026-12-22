@@ -231,7 +231,7 @@ def test_untrusted_env_keeps_codex_home_only_for_codex(monkeypatch):
     monkeypatch.setenv("CODEX_HOME", "/tmp/codex")  # holds auth.json
     assert "CODEX_HOME" not in untrusted_env(keep_ai_login="claude") and "CODEX_HOME" not in untrusted_env()
     assert untrusted_env(keep_ai_login="codex")["CODEX_HOME"] == "/tmp/codex"
-    assert untrusted_env(keep_ai_login=True)["CODEX_HOME"] == "/tmp/codex"  # a codex coder or evaluator
+    assert untrusted_env(keep_ai_login=True)["CODEX_HOME"] == "/tmp/codex"  # custom agent
 
 
 def test_untrusted_env_drops_actions_command_files(monkeypatch):
