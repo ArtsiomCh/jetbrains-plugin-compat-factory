@@ -450,7 +450,8 @@ def test_prepare_rechecks_remote_overlap_before_fetching(repo, selected, added):
     checkout, remote = repo
     git(checkout, "remote", "add", selected, str(remote))
     identity = nodes.check_remote(checkout, selected)
-    git(checkout, "remote", "add", added, str(remote))
+    git(checkout, "config", "--local", f"remote.{added}.url", str(remote))
+    git(checkout, "config", "--local", f"remote.{added}.fetch", f"+refs/heads/*:refs/remotes/{added}/*")
     sibling = "refs/remotes/team/fork/keep"
     git(checkout, "update-ref", sibling, "HEAD")
     with pytest.raises(SetupError, match="overlap"):

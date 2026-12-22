@@ -290,8 +290,10 @@ def test_no_remotes_requires_configuration(tmp_path):
 
 
 def test_only_overlaps_with_the_selected_remote_are_rejected(fork):
+    # Newer Git rejects these existing configurations at remote add time (CI 51063859032).
     for name in ("team", "team/fork", "teammate"):
-        git(fork, "remote", "add", name, "https://github.com/a/plugin.git")
+        git(fork, "config", "--local", f"remote.{name}.url", "https://github.com/a/plugin.git")
+        git(fork, "config", "--local", f"remote.{name}.fetch", f"+refs/heads/*:refs/remotes/{name}/*")
     assert repo_ops.select_remote(fork, "teammate") == "teammate"
     assert repo_ops.select_remote(fork, None) == "origin"
     for name in ("team", "team/fork"):
