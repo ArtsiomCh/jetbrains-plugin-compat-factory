@@ -14,7 +14,7 @@ dependencies = [
 dev = ["pytest", "langgraph-cli[inmem]"]
 
 [tool.setuptools]
-packages = ["factory"]
+packages = ["factory", "factory.prompts"]
 
 [tool.setuptools.package-data]
 factory = ["prompts/*.md"]
