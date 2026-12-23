@@ -22,6 +22,11 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
   A separately configured evaluator explicitly adds its vendor. Verify-only bypasses all AI setup.
   On local resume the checkpoint supplies the original roles. Standalone retro uses those roles and
   any evaluator override to select credentials for redaction. A new paused-PR run uses its own settings.
+- **Orchestration is staged.** `start --orchestrator` and the hub's `orchestrator` input override
+  `FACTORY_ORCHESTRATOR`. An unset choice inherits the resolved native coder, independent of retries
+  and quota fallbacks. A custom command has no native spec, so it needs an explicit choice only
+  when orchestration is required. Today the choice is validated and saved separately, with no
+  effect on login requirements, evaluation or routing. Verify-only ignores it.
 - **The generator doesn't grade itself.** The reviewer is a separate session, by default of another vendor
   (on CI, Codex when configured), plus hard guards the coder can't argue with ([Review](#review)).
 - **Merging is the gate.** Nothing reaches the default branch without a human merge.

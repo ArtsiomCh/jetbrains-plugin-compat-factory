@@ -3,6 +3,18 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-23 — Stage the orchestration provider
+
+Batch 1 passed 1,241 offline tests and focused Claude and Codex rechecks. Batch 2 separates the
+orchestrator choice from active roles so that reserving a different model cannot trigger a login or
+change automatic evaluation. Structured sessions keep the conversation ID in memory and rebuild
+from compact state on confirmed loss. The runner still makes every routing decision in Python.
+The planned hub choice is `codex:gpt-6.3-astra:medium` at cutover. The pins stay unchanged.
+
+An offline probe with Codex 0.166.0 showed that a missing rollout can exit before any JSON event.
+The adapter now recognizes the wrapped resume error on stderr for the active thread, so the same
+one-retry rule covers both forms.
+
 ## 2026-12-23 — Bare repositories and interrupted rejections
 
 The nested checkout scan missed bare repositories because they have no inner

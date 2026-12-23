@@ -96,6 +96,8 @@ jobs:
         env:
           VERIFY_ONLY: ${{ inputs.verify_only || false }}
           INPUT_FACTORY_AGENT: ${{ github.event.inputs.agent }}
+          INPUT_FACTORY_ORCHESTRATOR: ${{ github.event.inputs.orchestrator }}
+          FACTORY_ORCHESTRATOR: ${{ vars.FACTORY_ORCHESTRATOR }}
           FACTORY_AGENT: ${{ vars.FACTORY_AGENT }}
           INPUT_FACTORY_REVIEWER: ${{ github.event.inputs.reviewer }}
           FACTORY_REVIEWER: ${{ vars.FACTORY_REVIEWER }}
@@ -527,6 +529,7 @@ jobs:
           FACTORY_CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex || 'false' }}
           FACTORY_SELF_EVAL: ${{ fromJSON(needs.roles.outputs.agents).evaluation }}
           FACTORY_AGENT: ${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_AGENT }}
+          FACTORY_ORCHESTRATOR: ${{ fromJSON(needs.roles.outputs.agents).orchestrator }}
           FACTORY_AGENT_RETRY: ${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_AGENT_RETRY }}
           FACTORY_AGENT_FALLBACK: ${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_AGENT_FALLBACK }}
           FACTORY_REVIEWER: ${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_REVIEWER }}

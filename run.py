@@ -277,6 +277,7 @@ def main() -> int:
     add_target_args(s)
     s.add_argument("--platform-version")
     s.add_argument("--agent", "--coder", help="coding agent, vendor[:model[:effort]]")
+    s.add_argument("--orchestrator", help="reserve vendor[:model[:effort]] for future orchestration")
     s.add_argument("--reviewer", help="required reviewer, vendor[:model[:effort]]")
     s.add_argument("--reviewer-second", "--second-reviewer", help="optional reviewer spec or none")
     s.add_argument("--max-fix-attempts", type=int, default=DEFAULT_MAX_FIX_ATTEMPTS)
@@ -357,17 +358,19 @@ def main() -> int:
             codex = os.environ.get("FACTORY_CODEX_AVAILABLE")
     verify_only = args.cmd == "start" and (args.verify_only or bool(record and record["verify_only"]))
     roles = {}
+    orchestrator = ""
     if args.cmd == "start":
         value = args.self_eval if args.self_eval is not None else os.environ.get(selfeval.SETTING) or "auto"
         if not verify_only:
             choices = {}
             for key, flag, override in ((providers.AGENT, "--agent", args.agent),
+                                        (providers.ORCHESTRATOR, "--orchestrator", args.orchestrator),
                                         (providers.REVIEWER, "--reviewer", args.reviewer),
                                         (providers.SECOND, "--reviewer-second", args.reviewer_second)):
                 if override is not None:
                     if not override:
                         ap.error(f"{flag} cannot be empty")
-                    if override != "none" or key == providers.AGENT:
+                    if override != "none" or key in (providers.AGENT, providers.ORCHESTRATOR):
                         try:
                             providers.parse_spec(override)
                         except ValueError as error:
@@ -380,6 +383,7 @@ def main() -> int:
             try:
                 roles = providers.resolve(env, None if codex is None else codex == "true",
                                           claude=env.get("FACTORY_CLAUDE_AVAILABLE") != "false")
+                orchestrator = providers.orchestrator(env, roles, required=False)
                 automatic = value == "auto"
                 value = selfeval.for_roles(value, {} if env.get("FACTORY_AGENT_CMD") else roles)
                 if value.startswith("codex:"):
@@ -415,6 +419,8 @@ def main() -> int:
             options = {"max_fix_attempts": args.max_fix_attempts, "auto_gate": args.auto_gate,
                        "self_eval": value, "verify_only": verify_only, "agent_roles": roles,
                        "custom_coder": bool(os.environ.get("FACTORY_AGENT_CMD"))}
+            if orchestrator:
+                options["orchestrator"] = orchestrator
             if args.platform_version:
                 options["platform_version"] = args.platform_version
             if args.verify_cmd:

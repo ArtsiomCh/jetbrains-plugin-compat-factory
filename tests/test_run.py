@@ -93,6 +93,7 @@ def test_detect_retries_a_transient_failure(monkeypatch):
     ([{"kind": "unverified", "text": "u", "source": "verifier"}], True, "verify_problems", 1),
 ])
 def test_verify_only_fails_on_blocking_problems(monkeypatch, tmp_path, capsys, problems, build_ok, status, rc):
+    monkeypatch.setenv("FACTORY_ORCHESTRATOR", "invalid")
     monkeypatch.setattr(run.nodes, "detect_target", lambda state: {"status": "running"})
     monkeypatch.setattr(run.nodes, "prepare_worktree", lambda state: {})
     monkeypatch.setattr(run.nodes, "bump_versions", lambda state: {})

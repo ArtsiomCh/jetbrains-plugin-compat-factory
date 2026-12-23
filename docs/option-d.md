@@ -53,11 +53,18 @@ version and start new threads in a fresh database.
 
 ## Remaining batches
 
-- [ ] **2. Provider sessions.** Add `FACTORY_ORCHESTRATOR=vendor:model:effort`. Inherit
+- [ ] **2. Provider sessions (underway).** Add `FACTORY_ORCHESTRATOR=vendor:model:effort`. Inherit
   the native coder by default, require an explicit selection for a custom coder and use
   Astra medium for the hub. Implement schema-constrained resumed Claude and Codex CLI
   sessions. Pinned two-turn Windows probes passed. Keep optional IDs local and rebuild
   from compact state on loss. Test inheritance, invalid settings and lost sessions.
+  - [x] Reserve the spec separately from active roles, with local and hub overrides.
+  - [x] Add isolated structured turns, continuity checks and one bounded recovery.
+  - [x] Exercise both CLI adapters offline and verify the wheel contains the session module.
+  - [x] Pass the full offline suite (1,277 tests on 2026-12-23).
+  - [x] Cover the pinned Codex 0.166.0 missing-rollout stderr diagnostic in offline tests.
+  - [ ] Complete independent review of the recovery fix. Resume here after compaction.
+    Batch 3 still needs proof of Codex command isolation before activation.
 - [ ] **3. Bounded decisions.** Validate JSON for inspect, consult, grill, implement,
   review, revise, finish and escalate in Python. Automatically verify changes. Isolate
   the coordinator from shell and publication authority. Test invalid actions and attempts

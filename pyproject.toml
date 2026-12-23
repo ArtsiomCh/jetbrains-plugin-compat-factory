@@ -12,7 +12,7 @@ dependencies = [
 dev = ["pytest"]
 
 [tool.setuptools]
-packages = ["factory", "factory.prompts"]
+packages = ["factory", "factory.orchestration", "factory.prompts"]
 
 [tool.setuptools.package-data]
 factory = ["prompts/*.md"]

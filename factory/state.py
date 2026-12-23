@@ -36,6 +36,7 @@ class FactoryState(TypedDict):
     run_id: NotRequired[str]           # random, one per run: its write's id (publish.done_marker)
     self_eval: NotRequired[str]
     agent_roles: NotRequired[dict[str, str]]
+    orchestrator: NotRequired[str]
     custom_coder: NotRequired[bool]
     verify_only: NotRequired[bool]
     initial_attempts: NotRequired[int]

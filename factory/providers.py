@@ -10,12 +10,27 @@ from .agents import ci_reviewer_specs, parse_spec, role_vendors
 from .repo_ops import run, untrusted_env
 
 AGENT = "FACTORY_AGENT"
+ORCHESTRATOR = "FACTORY_ORCHESTRATOR"
 REVIEWER = "FACTORY_REVIEWER"
 SECOND = "FACTORY_REVIEWER_SECOND"
 RETRY = "FACTORY_AGENT_RETRY"
 FALLBACK = "FACTORY_AGENT_FALLBACK"
 REVIEW_FALLBACK = "FACTORY_REVIEWER_FALLBACK"
 ROLES = (AGENT, REVIEWER, SECOND, RETRY, FALLBACK, REVIEW_FALLBACK)
+
+
+def orchestrator(env: Mapping[str, str], roles: Mapping[str, str], *, required: bool = True) -> str:
+    """Keep the staged choice outside active roles, login selection and auto evaluation."""
+    spec = env.get(ORCHESTRATOR) or ("" if env.get("FACTORY_AGENT_CMD") else roles[AGENT])
+    if not spec:
+        if required:
+            raise ValueError(f"{ORCHESTRATOR} is required with FACTORY_AGENT_CMD")
+        return ""
+    try:
+        parse_spec(spec)
+    except ValueError as error:
+        raise ValueError(f"{ORCHESTRATOR}: {error}") from error
+    return spec
 
 
 def overrides(env: Mapping[str, str], choices: Mapping[str, str]) -> dict[str, str]:
@@ -99,9 +114,10 @@ def resolve(env: Mapping[str, str], codex: bool | None = None, *, planning: bool
 def hub(env: Mapping[str, str]) -> dict:
     # The hub has no access to environment secrets. Leave the unconfigured reviewer undecided
     # until compute knows if the optional Codex login exists.
-    env = overrides(env, {key: env["INPUT_" + key] for key in (AGENT, REVIEWER, SECOND)
+    env = overrides(env, {key: env["INPUT_" + key] for key in (AGENT, REVIEWER, SECOND, ORCHESTRATOR)
                           if env.get("INPUT_" + key)})
     roles = resolve(env, True, planning=True)
+    coordinator = orchestrator(env, roles, required=False)
     selected = role_vendors(roles)
     value = selfeval.for_roles(env.get(selfeval.SETTING) or "auto", roles)
     if value != "off":
@@ -111,7 +127,8 @@ def hub(env: Mapping[str, str]) -> dict:
     # A fallback for an undecided reviewer must never force that reviewer's login.
     required = role_vendors(roles if roles[REVIEWER] else {**roles, REVIEW_FALLBACK: ""})
     require_claude = (not roles[AGENT] or "claude" in required or value.startswith("claude:"))
-    return {"roles": roles, "claude": "claude" in selected, "require_claude": require_claude,
+    return {"roles": roles, "orchestrator": coordinator,
+            "claude": "claude" in selected, "require_claude": require_claude,
             "codex": "codex" in selected,
             "require_codex": "codex" in required or value.startswith("codex:"), "evaluation": value}
 

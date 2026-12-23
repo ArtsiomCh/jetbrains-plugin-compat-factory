@@ -11,7 +11,7 @@ import run
 from factory import agents, providers as p, selfeval
 
 
-@pytest.mark.parametrize("option", ["--agent", "--reviewer", "--reviewer-second"])
+@pytest.mark.parametrize("option", ["--agent", "--orchestrator", "--reviewer", "--reviewer-second"])
 def test_bad_cli_option_names_the_flag(monkeypatch, capsys, option):
     monkeypatch.setattr(sys, "argv", ["run.py", "start", "--repo", ".", option, "codex:--help"])
     with pytest.raises(SystemExit):
@@ -269,13 +269,16 @@ def test_local_overrides_survive_resume(monkeypatch, tmp_path):
     monkeypatch.setenv(p.AGENT, "codex")
     monkeypatch.setenv(p.SECOND, "codex")
     monkeypatch.setenv("FACTORY_AGENT_CMD", "my-agent")
+    monkeypatch.setenv(p.ORCHESTRATOR, "claude")
     state = {}
     args = ["run.py", "--db", str(tmp_path / "db")]
     monkeypatch.setattr(sys, "argv", [*args, "start", "--repo", ".", "--agent", "claude:opus:medium",
-                                      "--reviewer", "claude", "--reviewer-second", "none"])
+                                      "--reviewer", "claude", "--reviewer-second", "none",
+                                      "--orchestrator", "codex:gpt-6.3-astra:medium"])
     monkeypatch.setattr(run, "drive_local", lambda runner, *a: state.update(runner.state) or "done")
     assert run.main() == 0
     assert state["self_eval"] == "claude:opus:high"
+    assert state["orchestrator"] == "codex:gpt-6.3-astra:medium"
     assert not state["custom_coder"] and "FACTORY_AGENT_CMD" not in os.environ
     monkeypatch.setenv(p.AGENT, "codex")
     monkeypatch.setenv(p.REVIEWER, "codex")

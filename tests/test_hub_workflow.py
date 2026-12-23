@@ -232,6 +232,7 @@ def test_codex_login_and_prepare_follow_role_validation_independently():
     assert env["FACTORY_CODEX_AVAILABLE"] == "${{ needs.codex-login.outputs.codex || 'false' }}"
     for name in providers.ROLES:
         assert env[name] == f"${{{{ fromJSON(needs.roles.outputs.agents).roles.{name} }}}}"
+    assert env[providers.ORCHESTRATOR] == "${{ fromJSON(needs.roles.outputs.agents).orchestrator }}"
 
 
 def test_dispatch_and_scheduled_roles_reach_both_reusable_workflows():
@@ -247,6 +248,9 @@ def test_dispatch_and_scheduled_roles_reach_both_reusable_workflows():
             assert selection["env"][variable] == f"${{{{ vars.{variable} }}}}"
             assert selection["env"]["INPUT_" + variable] == f"${{{{ {prefix}.{field} }}}}"
         if job != EVAL["jobs"]["gather"]:
+            assert inputs["orchestrator"]["type"] == "string"
+            assert selection["env"][providers.ORCHESTRATOR] == "${{ vars.FACTORY_ORCHESTRATOR }}"
+            assert selection["env"]["INPUT_FACTORY_ORCHESTRATOR"] == f"${{{{ {prefix}.orchestrator }}}}"
             assert "inputs.verify_only" in selection["env"]["VERIFY_ONLY"]
 
 

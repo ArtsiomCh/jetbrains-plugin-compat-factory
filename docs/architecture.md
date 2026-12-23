@@ -134,6 +134,20 @@ evaluator so `resume` can restore them without storing custom shell commands. St
 loads those roles and applies evaluator overrides before collecting secrets for redaction.
 For custom commands or missing role data it collects all known credentials.
 
+**Staged provider sessions.** The hub passes a separate `orchestrator` spec to compute. The runner
+saves that spec only. No graph node calls [sessions.py](../factory/orchestration/sessions.py) yet.
+Its context manager binds one provider, model, effort and response schema to an isolated temporary
+directory. The CLI gets a prompt on stdin and a small environment with its own login. Claude uses
+safe mode with an empty tool list. Codex gets a new schema and answer path each turn, ignores user
+config and rules, and requests a read-only sandbox with shell, plugins, hooks and delegation disabled.
+Read-only still allows commands. The pinned Windows CLI reports `shell_tool` off but `unified_exec`
+on even with both disable flags. Confirm command isolation before enabling the dispatcher.
+
+Only the live session object holds the optional resume ID. Provider CLIs can retain local history.
+The caller gets a validated response or a bounded error category, token counts and elapsed time.
+A confirmed missing ID allows one fresh start with the caller's compact state within the same
+timeout. A changed ID, invalid output or other failure ends the turn without replay.
+
 **Pause and resume.** When a usage limit or the job's clock stops work that is worth keeping, `pause` opens
 (or updates) a draft labelled `compat-factory-paused` whose body ends in a hidden state block
 ([pause.py](../factory/pause.py)). A later run's `detect_target` restores the run state from that block,

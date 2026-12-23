@@ -104,6 +104,10 @@ Either role also accepts `claude:opus:medium`. The hub offers the same choices o
 through repository variables for scheduled runs. See [Choose agents](docs/operations.md#choose-agents)
 for both mixed configurations, login requirements and the workflow pin needed to enable them.
 
+During the [orchestration rollout](docs/option-d.md), `start --orchestrator` and
+`FACTORY_ORCHESTRATOR` reserve a provider in the same format. They default to the native coder.
+The factory records the choice without starting another agent or requiring another login.
+
 To run it every night on your own plugins, set up a hub: a private repository with a copy of the hub
 workflow, your `plugins.yml` and a GitHub App. [Set up the hub](docs/operations.md#set-up-the-hub) lists what
 you need first and the steps; a coding agent opened in your clone of this repository can do most of them

@@ -15,6 +15,9 @@ on:
       agent:
         description: Coder (vendor:model:effort), blank uses the repository setting
         type: string
+      orchestrator:
+        description: Reserved orchestrator (vendor:model:effort), blank inherits repository setting or coder
+        type: string
       reviewer:
         description: Required reviewer (vendor:model:effort)
         type: string
@@ -124,6 +127,8 @@ jobs:
         env:
           VERIFY_ONLY: ${{ inputs.verify_only || false }}
           INPUT_FACTORY_AGENT: ${{ inputs.agent }}
+          INPUT_FACTORY_ORCHESTRATOR: ${{ inputs.orchestrator }}
+          FACTORY_ORCHESTRATOR: ${{ vars.FACTORY_ORCHESTRATOR }}
           FACTORY_AGENT: ${{ vars.FACTORY_AGENT }}
           INPUT_FACTORY_REVIEWER: ${{ inputs.reviewer }}
           FACTORY_REVIEWER: ${{ vars.FACTORY_REVIEWER }}
