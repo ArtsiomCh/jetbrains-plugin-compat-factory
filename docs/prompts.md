@@ -40,8 +40,7 @@ leftover-reason notes.
   stray or mistyped `$word`, or a placeholder the code doesn't fill fails at once, not when its branch
   first renders.
 - No comments in the files: everything in them reaches the agent. Reasons go in the table below.
-- They ship as package data (`pyproject.toml`), for installs of the package (`pip install`, the
-  LangGraph image). CI's `python .factory/run.py` reads them from the checkout.
+- They ship as package data. CI's `python .factory/run.py` reads them from the checkout.
 
 ## Changing a prompt
 

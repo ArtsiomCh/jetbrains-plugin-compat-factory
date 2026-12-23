@@ -13,6 +13,44 @@ from factory import pause as pause_mod
 SHA = "c" * 40
 
 
+@pytest.mark.parametrize("retry", [publish.execute, publish.reconcile])
+@pytest.mark.parametrize("change", [{}, {"isDraft": False}, {"labels": []}, {"title": "edited"},
+                                    {"body": "edited"}, {"state": "CLOSED"}, {"baseRefName": "other"},
+                                    {"headRefOid": "b" * 40}, {"body": "other operation"}, {"body": "edited text"},
+                                    {"body": "other run"}, {"body": "bad attempt"}])
+def test_first_pause_retry_never_writes_to_an_existing_pr(monkeypatch, retry, change):
+    intent = publish.Intent("pr", "wt", "Paused {url}", sha=SHA, branch="compat/263.1", base="main",
+                            draft=True, label=pause_mod.LABEL, title="[paused] title", body="text", op="a" * 32)
+    monkeypatch.setattr(publish, "rev", lambda *args: SHA)
+    monkeypatch.setattr(publish, "factory_sha", lambda: SHA)
+    monkeypatch.setattr(publish, "current_remote", lambda: "origin")
+    monkeypatch.setattr(publish, "sh_stdout", lambda *a, **kw: f"{SHA}\trefs/heads/{intent.branch}")
+    listed = dict(number=9, url="u/9", headRefName=intent.branch, headRefOid=SHA, baseRefName="main", state="OPEN")
+    monkeypatch.setattr(publish, "head_prs", lambda *args: [listed])
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    body = publish._initial_pr(intent).body
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    detail = dict(listed, isDraft=True, labels=[{"name": intent.label}], title=intent.title, body=body)
+    detail.update(change)
+    if change.get("body") == "other operation":
+        detail["body"] = body.replace(intent.op, "b" * 32)
+    if change.get("body") == "edited text":
+        detail["body"] = "edited " + body
+    if change.get("body") == "other run":
+        detail["body"] = body.replace('"github_run_id":"123"', '"github_run_id":"456"')
+    if change.get("body") == "bad attempt":
+        detail["body"] = body.replace('"github_run_attempt":"1"', '"github_run_attempt":"bad"')
+    monkeypatch.setattr(publish, "pr_view", lambda *args: detail)
+    for name in ("sh", "add_label", "update_pr"):
+        monkeypatch.setattr(publish, name, lambda *a, **kw: pytest.fail("unexpected write"))
+    if change:
+        with pytest.raises(publish.Refused):
+            retry(intent, "")
+    else:
+        assert retry(intent, "") == {"status": "paused", "pr_url": "u/9", "history": ["Paused u/9"]}
+
+
 @pytest.fixture
 def head(monkeypatch):
     monkeypatch.setattr(nodes, "head_sha", lambda wt: SHA)
@@ -225,12 +263,12 @@ def test_start_drops_an_earlier_runs_intent_and_bundle(monkeypatch, tmp_path):
     run.result_bundle(stale).write_text("")
     seen = {}
 
-    def seed(graph, config, record, prep_dir, repo, options):
+    def seed(runner, record, prep_dir, repo, options):
         seen["left"] = [p.exists() for p in (stale, run.result_bundle(stale))]
         seen["options"] = options
 
     monkeypatch.setattr(run, "seed", seed)
-    monkeypatch.setattr(run, "drive", lambda graph, inp, config, interactive: "already_handled")
+    monkeypatch.setattr(run, "drive", lambda *args: "already_handled")
     from_prep(monkeypatch, tmp_path, stale)
     assert run.main() == 0
     assert seen["left"] == [False, False] and seen["options"]["intent_file"] == str(stale.resolve())
@@ -239,8 +277,9 @@ def test_start_drops_an_earlier_runs_intent_and_bundle(monkeypatch, tmp_path):
 def test_a_refused_start_keeps_a_waiting_intent(monkeypatch, tmp_path):
     pending = tmp_path / "intent.json"
     pending.write_text("{}")
-    monkeypatch.setattr(run, "thread_exists", lambda saver, config: True)
     from_prep(monkeypatch, tmp_path, pending, "--thread", "t1")
+    with run.snapshots.database(sys.argv[sys.argv.index("--db") + 1]) as db:
+        run.Runner({}, "end", db, "t1").save()
     with pytest.raises(SystemExit):
         run.main()
     assert pending.exists()
@@ -262,7 +301,8 @@ def test_publish_does_the_recorded_write_and_reports_it(monkeypatch, tmp_path, c
         return {"status": "already_compatible", "history": [intent.done]}
 
     monkeypatch.setattr(publish, "execute", execute)
-    monkeypatch.setattr(run.time, "sleep", lambda s: None)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    monkeypatch.setattr(publish, "sh_stdout", lambda *a, **k: "")
     out = tmp_path / "github_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     monkeypatch.setattr(sys, "argv", ["run.py", "publish", "--intent", str(path), "--prep", "p",

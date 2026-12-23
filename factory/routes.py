@@ -1,4 +1,4 @@
-"""Edge routing. Pure functions of state, so the control flow is testable without LangGraph."""
+"""Pure routing functions for the factory runner."""
 from __future__ import annotations
 
 from .repo_ops import goal_texts, has_blocking, reason_for

@@ -273,16 +273,15 @@ def test_local_overrides_survive_resume(monkeypatch, tmp_path):
     args = ["run.py", "--db", str(tmp_path / "db")]
     monkeypatch.setattr(sys, "argv", [*args, "start", "--repo", ".", "--agent", "claude:opus:medium",
                                       "--reviewer", "claude", "--reviewer-second", "none"])
-    monkeypatch.setattr(run, "drive_local", lambda graph, inp, *a: state.update(inp) or "done")
+    monkeypatch.setattr(run, "drive_local", lambda runner, *a: state.update(runner.state) or "done")
     assert run.main() == 0
     assert state["self_eval"] == "claude:opus:high"
     assert not state["custom_coder"] and "FACTORY_AGENT_CMD" not in os.environ
     monkeypatch.setenv(p.AGENT, "codex")
     monkeypatch.setenv(p.REVIEWER, "codex")
     monkeypatch.setenv(p.RETRY, "codex")
-    monkeypatch.setattr(run, "thread_exists", lambda *a: True)
-    graph = SimpleNamespace(get_state=lambda config: SimpleNamespace(values=state))
-    monkeypatch.setattr(run, "build_graph", lambda: SimpleNamespace(compile=lambda **kw: graph))
+    with run.snapshots.database(args[2]) as db:
+        run.Runner(state, "human_gate", db, "t").save()
     monkeypatch.setattr(run, "drive_local", lambda *a: "done")
     monkeypatch.setattr(sys, "argv", [*args, "resume", "--thread", "t", "--action", "revise"])
     assert run.main() == 0

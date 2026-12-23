@@ -533,6 +533,98 @@ def test_prepare_worktree_starts_fresh(repo):
     assert git(wt, "rev-parse", "HEAD") == git(checkout, "rev-parse", "origin/main")
 
 
+def test_prepare_reuses_an_empty_directory(repo):
+    checkout, _ = repo
+    state = _state(checkout)
+    wt = nodes.worktree_path(state, checkout)
+    wt.mkdir(parents=True)
+    assert Path(nodes.prepare_worktree(state)["worktree"]) == wt
+    assert (wt / "gradle.properties").is_file()
+
+
+@pytest.mark.parametrize("case", ["unknown", "locked", "global-exclude", "submodule"])
+def test_repeat_prepare_preserves_unremovable_worktree(repo, case):
+    checkout, remote = repo
+    state = _state(checkout)
+    wt = nodes.worktree_path(state, checkout)
+    if case == "unknown":
+        wt.mkdir(parents=True)
+        keep = wt / "notes"
+        keep.write_text("keep")
+    else:
+        nodes.prepare_worktree(state)
+        keep = wt / "gradle.properties"
+        if case == "locked":
+            git(checkout, "worktree", "lock", str(wt))
+        elif case == "global-exclude":
+            excludes = checkout.parent / "excludes"
+            excludes.write_text("notes\n")
+            git(checkout, "config", "core.excludesFile", str(excludes))
+            keep = wt / "notes"
+            keep.write_text("keep")
+        else:
+            git(wt, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(remote), "nested")
+            git(wt, "commit", "-qm", "submodule")
+            keep = wt / "nested" / "gradle.properties"
+    before = keep.read_bytes()
+    with pytest.raises(SetupError, match="Inspect") as error:
+        nodes.prepare_worktree(state)
+    assert not transient(error.value)
+    assert keep.read_bytes() == before
+
+
+def test_repeat_prepare_preserves_ignored_nested_checkout(repo):
+    checkout, _ = repo
+    state = _state(checkout)
+    wt = Path(nodes.prepare_worktree(state)["worktree"])
+    (checkout / ".git" / "info" / "exclude").write_text("build/\n")
+    nested = wt / "build" / "fixture"
+    git(wt, "init", "-q", str(nested))
+    notes = nested / "notes"
+    notes.write_text("keep")
+    assert not git(wt, "status", "--porcelain")
+    with pytest.raises(SetupError, match="Pre-existing nested repository"):
+        nodes.prepare_worktree(state)
+    assert (nested / ".git").is_dir()
+    assert notes.read_text() == "keep"
+
+
+def test_repeat_prepare_preserves_ignored_bare_repository(repo, tmp_path):
+    checkout, _ = repo
+    state = _state(checkout)
+    wt = Path(nodes.prepare_worktree(state)["worktree"])
+    (checkout / ".git" / "info" / "exclude").write_text("build/\n")
+    nested = wt / "build" / "fixture.git"
+    git(wt, "init", "--bare", "-q", str(nested))
+    notes = tmp_path / "notes"
+    notes.write_bytes(b"only in this bare repository")
+    blob = git(nested, "hash-object", "-w", str(notes)).strip()
+    git(nested, "update-ref", "refs/tags/notes", blob)
+    notes.unlink()
+    assert not git(wt, "status", "--porcelain")
+    with pytest.raises(SetupError, match="Pre-existing nested repository"):
+        nodes.prepare_worktree(state)
+    assert git(nested, "rev-parse", "refs/tags/notes").strip() == blob
+    assert git(nested, "cat-file", "blob", blob) == "only in this bare repository"
+
+
+def test_repeat_prepare_allows_only_known_build_output(repo):
+    checkout, _ = repo
+    state = _state(checkout)
+    wt = Path(nodes.prepare_worktree(state)["worktree"])
+    output = wt / "module" / "build" / "result"
+    output.parent.mkdir(parents=True)
+    output.write_text("report")
+    extra = wt / "notes"
+    extra.write_text("keep")
+    with pytest.raises(SetupError, match="has edits"):
+        nodes.prepare_worktree(state)
+    assert extra.read_text() == "keep"
+    extra.unlink()
+    nodes.prepare_worktree(state)
+    assert not output.exists()
+
+
 def test_push_and_pr_replaces_orphan_branch_and_reuses_pr(repo, monkeypatch, tmp_path):
     checkout, remote = repo
     # A branch left by an earlier run that died before opening its PR.

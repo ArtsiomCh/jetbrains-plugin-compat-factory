@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 import run
-from factory import nodes, pause, prep, publish, repo_ops
+from factory import agents, nodes, pause, prep, publish, repo_ops, snapshots
 from factory.repo_ops import sh
 
 
@@ -76,7 +76,7 @@ def test_a_prepared_run_continues_offline_and_publishes_from_the_rebuilt_repo(pl
 
     monkeypatch.setattr(repo_ops, "run", offline)
     monkeypatch.setattr(nodes, "verify", lambda s: {"build_ok": True, "problems": [], "has_changes": False,
-                                                    "history": ["verified"]})
+                                                    "verified_sha": base_sha, "history": ["verified"]})
     work = tmp_path / "compute dir" / "plugin"
     intent = tmp_path / "intent.json"
     assert main(monkeypatch, "--db", tmp_path / "f.sqlite", "start", "--from-prep", out, "--repo", work,
@@ -165,17 +165,14 @@ def test_a_resumed_pr_reaches_compute_with_its_merge_and_progress(plugin, monkey
     assert state["base_merged"] and state["resume"]["head"] == head  # the lease is the PR's own head
     assert (state["attempts"], state["goal_baseline"], state["goal_count"]) == (2, 3, 2)
 
-    from langgraph.checkpoint.memory import MemorySaver
-    graph = run.build_graph().compile(checkpointer=MemorySaver())
-    config = {"configurable": {"thread_id": "t"}}
+    runner = run.Runner({})
     work = tmp_path / "compute" / "plugin"
-    run.seed(graph, config, record, out, work, {"auto_gate": True, "intent_file": str(tmp_path / "i.json")})
-    snap = graph.get_state(config)
-    assert snap.next == ("bump_versions",)
-    assert git(snap.values["worktree"], "rev-parse", "HEAD") == record["head"]
-    assert git(snap.values["worktree"], "rev-parse", "origin/compat-cleanup/263.1") == head
-    assert (snap.values["goal_count"], snap.values["also_fix"]) == (2, ["deprecated"])
-    assert snap.values["history"][-1] == "Continued from the prepared run in plugin-cleanup-263.1"
+    run.seed(runner, record, out, work, {"auto_gate": True, "intent_file": str(tmp_path / "i.json")})
+    assert runner.step == "bump_versions"
+    assert git(runner.state["worktree"], "rev-parse", "HEAD") == record["head"]
+    assert git(runner.state["worktree"], "rev-parse", "origin/compat-cleanup/263.1") == head
+    assert (runner.state["goal_count"], runner.state["also_fix"]) == (2, ["deprecated"])
+    assert runner.state["history"][-1] == "Continued from the prepared run in plugin-cleanup-263.1"
 
 
 def test_a_hand_over_is_published_by_prepare_and_leaves_no_record(plugin, monkeypatch, tmp_path):
@@ -260,8 +257,9 @@ def test_verify_only_is_decided_by_prepare(plugin, monkeypatch, tmp_path):
     out = tmp_path / "prep"
     main(monkeypatch, "prepare", "--repo", checkout, "--base", "main", *TARGET, "--verify-only", "--out", out)
     assert json.loads((out / prep.RECORD).read_text())["verify_only"] is True
-    monkeypatch.setattr(nodes, "verify", lambda s: {"build_ok": False, "problems": [
-        {"kind": "build", "text": "e", "source": "gradle"}], "history": []})
+    monkeypatch.setattr(nodes, "verify", lambda s: {
+        "build_ok": False, "verified_sha": nodes.head_sha(s["worktree"]),
+        "problems": [{"kind": "build", "text": "e", "source": "gradle"}], "history": []})
     monkeypatch.setattr(nodes, "fix", lambda s: pytest.fail("a verify-only run stops after verify"))
     intent = tmp_path / "intent.json"
     assert main(monkeypatch, "--db", tmp_path / "f.sqlite", "start", "--from-prep", out, "--repo",
@@ -276,6 +274,140 @@ def prepared(plugin, monkeypatch, tmp_path, *extra):
     out = tmp_path / "prep"
     main(monkeypatch, "prepare", "--repo", checkout, "--base", "main", *TARGET, *extra, "--out", out)
     return prep.read(out), out
+
+
+def test_prepared_verify_refuses_a_substituted_checkout_at_the_same_commit(plugin, monkeypatch, tmp_path):
+    record, out = prepared(plugin, monkeypatch, tmp_path)
+    runner = run.Runner({})
+    intent = tmp_path / "intent.json"
+    run.seed(runner, record, out, tmp_path / "compute" / "plugin",
+             {"intent_file": str(intent), "auto_gate": True})
+    wt = Path(runner.state["worktree"])
+    other = tmp_path / "other"
+    prep.materialize(record, out, tmp_path / "second" / "plugin", other)
+
+    def verify(state):
+        with (wt / ".git").open("r+b") as link:  # Git hides this file on Windows
+            link.write((other / ".git").read_bytes())
+            link.truncate()
+        assert nodes.head_sha(wt) == runner.head
+        (wt / "unknown").write_text("keep")
+        return {"build_ok": True, "verified_sha": runner.head}
+
+    monkeypatch.setattr(nodes, "verify", verify)
+    with pytest.raises(run.SetupError, match="Unexpected prepared checkout"):
+        runner.run()
+    assert (wt / "unknown").read_text() == "keep" and not intent.exists()
+
+
+@pytest.mark.parametrize("step", ["verify", "fix"])
+@pytest.mark.parametrize("bare", [False, True])
+def test_prepared_verify_preserves_preexisting_ignored_nested_repo(plugin, monkeypatch, tmp_path, step, bare):
+    record, out = prepared(plugin, monkeypatch, tmp_path)
+    runner = run.Runner({})
+    run.seed(runner, record, out, tmp_path / "compute" / "plugin",
+             {"intent_file": str(tmp_path / "intent.json"), "auto_gate": True})
+    wt = Path(runner.state["worktree"])
+    nested = wt / "build" / "fixture"
+    (Path(runner.state["repo_path"]) / ".git/info/exclude").write_text("build/\n")
+    git(wt, "init", "-q", *(["--bare"] if bare else []), str(nested))
+    assert git(wt, "check-ignore", "build/fixture") == "build/fixture"
+    runner.step = step
+    monkeypatch.setattr(nodes, step, lambda state: pytest.fail("pre-existing nested checkout"))
+    with pytest.raises(run.SetupError, match="Pre-existing nested repository"):
+        runner.run()
+    assert git(nested, "rev-parse", "--is-bare-repository") == str(bare).lower()
+
+
+def test_completed_verifies_restore_the_worker_and_published_tree(plugin, monkeypatch, tmp_path, gh):
+    checkout, _ = plugin
+    (checkout / ".gitignore").write_text("scratch/\n")
+    git(checkout, "add", ".gitignore")
+    git(checkout, "commit", "-qm", "ignore scratch")
+    git(checkout, "push", "-q", "origin", "main")
+    record, out = prepared(plugin, monkeypatch, tmp_path)
+    intent = tmp_path / "intent.json"
+    runner = run.Runner({})
+    script = """
+import subprocess
+from pathlib import Path
+fixed = Path("A.kt").read_text().strip() == "val a = 2"
+if not fixed:
+    for path in ("build/tmp/fixture", "scratch/fixture"):
+        subprocess.run(["git", "init", "-q", path], check=True)
+Path("A.kt").write_text("generated")
+subprocess.run(["git", "add", "A.kt"], check=True)
+Path("unknown").write_text("generated")
+subprocess.run(["git", "init", "-q", "fixture"], check=True)
+Path("build/reports/pluginVerifier/IU-263.1").mkdir(parents=True)
+raise SystemExit(0 if fixed else 1)
+"""
+    run.seed(runner, record, out, tmp_path / "compute" / "plugin",
+             {"intent_file": str(intent), "auto_gate": True, "verify_cmd": [sys.executable, "-c", script]})
+    wt = Path(runner.state["worktree"])
+
+    def fix(state):
+        assert not state["build_ok"] and state["verified_sha"] == record["head"]
+        assert not repo_ops.worktree_edits(wt) and (wt / "A.kt").read_text() == "val a = 1\n"
+        assert not (wt / "fixture").exists()
+        assert all((wt / path / "fixture/.git").is_dir() for path in ("build/tmp", "scratch"))
+        (wt / "A.kt").write_text("val a = 2\n")
+        assert repo_ops.commit_all(wt, "fix")
+        return {"attempt_result": "committed", "attempts": 1,
+                "timeline": [{"origin": {"commit": nodes.head_sha(wt)}}]}
+
+    def review(state):
+        assert state["build_ok"] and state["verified_sha"] == nodes.head_sha(wt)
+        assert not repo_ops.worktree_edits(wt)
+        assert not (wt / "fixture").exists()
+        assert repo_ops.verified_builds(wt / "build/reports/pluginVerifier") == ["263.1"]
+        return {"review": {"concerns": [], "verdict": "approve", "summary": "ok"}}
+
+    monkeypatch.setattr(nodes, "fix", fix)
+    monkeypatch.setattr(nodes, "review", review)
+    runner.run()
+    run.bundle_result(intent, Path(runner.state["repo_path"]))
+    assert checked_publish(monkeypatch, tmp_path, out, intent, run.result_bundle(intent)) == 0
+    remote = plugin[1]
+    assert git(remote, "rev-parse", record["branch"]) == runner.state["verified_sha"]
+    assert git(remote, "show", f"{record['branch']}:A.kt") == "val a = 2"
+    assert git(remote, "diff", "--name-only", record["head"], record["branch"]) == "A.kt"
+
+
+def test_stopped_prepared_worker_discards_only_unprotected_fixtures(plugin, monkeypatch, tmp_path):
+    record, out = prepared(plugin, monkeypatch, tmp_path)
+    monkeypatch.setenv("FACTORY_AGENT_CMD", "stub")
+    monkeypatch.setattr(nodes, "platform_sources", lambda state: {})
+    monkeypatch.setattr(nodes, "build_fix_prompt", lambda *args: "")
+    monkeypatch.setattr(nodes, "build_wrap_up_prompt", lambda *args: "")
+
+    def stopped(worktree, *args, **kwargs):
+        git(worktree, "init", "-q", "fixture")
+        git(worktree, "init", "-q", "build/tmp/fixture")
+        return agents.AgentRun(1, "", "timeout")
+
+    monkeypatch.setattr(nodes, "run_coding_agent", stopped)
+    with snapshots.database(":memory:") as db:
+        runner = run.Runner({}, db=db, thread="worker")
+        run.seed(runner, record, out, tmp_path / "compute" / "plugin",
+                 {"intent_file": str(tmp_path / "intent.json"), "auto_gate": True})
+        wt = Path(runner.state["worktree"])
+        runner.step = "fix"
+
+        def interrupt(name, lines):
+            assert name == "fix"
+            raise InterruptedError
+
+        with pytest.raises(InterruptedError):
+            runner.run(log=interrupt)
+        assert not (wt / "fixture").exists()
+        assert (wt / "build/tmp/fixture/.git").is_dir()
+        runner = run.Runner.load(db, "worker")
+        assert runner.step == "verify"
+        monkeypatch.setattr(nodes, "verify", lambda state: {"verified_sha": runner.head, "build_ok": True,
+                                                           "problems": [], "has_changes": False})
+        runner.run()
+        assert runner.step == "end"
 
 
 def forge(tmp_path, out, record, edit=None, orphan=False, **fields):
@@ -314,8 +446,8 @@ def gh(monkeypatch):
         return "https://github.com/o/r/pull/3\n"
 
     monkeypatch.setattr(publish, "sh_stdout", stdout)
-    monkeypatch.setattr(publish, "head_prs", lambda branch, cwd: [])
-    monkeypatch.setattr(run.time, "sleep", lambda s: None)
+    monkeypatch.setattr(publish, "head_prs", lambda branch, cwd, state="open": [])
+    monkeypatch.setattr("time.sleep", lambda s: None)
     return created
 
 
@@ -326,6 +458,26 @@ def checked_publish(monkeypatch, tmp_path, out, intent, bundle) -> int | str:
                     "--repo", tmp_path / "publish" / "plugin")
     except publish.Refused as e:
         return str(e)
+
+
+@pytest.mark.parametrize("state", ["CLOSED", "MERGED"])
+def test_fresh_publish_respects_a_finished_pr(plugin, monkeypatch, tmp_path, gh, capsys, state):
+    record, out = prepared(plugin, monkeypatch, tmp_path)
+    intent, bundle, sha = forge(tmp_path, out, record)
+    assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
+    assert len(gh) == 1
+    finished = dict(headRefName=record["branch"], headRefOid=sha, state=state, url="u/3")
+    monkeypatch.setattr(publish, "head_prs", lambda branch, cwd, state="open": [finished] if state == "all" else [])
+    real = publish.sh
+
+    def no_push(cmd, **kwargs):
+        assert cmd[:2] != ["git", "push"]
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(publish, "sh", no_push)
+    assert checked_publish(monkeypatch, tmp_path / "rerun", out, intent, bundle) == 0
+    assert "status=already_handled" in capsys.readouterr().out
+    assert len(gh) == 1
 
 
 def test_a_checked_pr_pushes_the_bundled_commit_with_its_own_text(plugin, monkeypatch, tmp_path, gh, capsys):
@@ -422,6 +574,10 @@ def test_a_first_pause_block_is_rewritten_from_the_prepared_run(plugin, monkeypa
     """The run's counts and texts stay; the target, the head and a kept approval don't come from it."""
     checkout, remote = plugin
     record, out = prepared(plugin, monkeypatch, tmp_path)
+    now = pause.now()
+    monkeypatch.setattr(pause, "now", lambda: now)
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
     updates = []
     monkeypatch.setattr(publish, "add_label", lambda n, cwd, name, d="": updates.append(("label", name, d)))
     monkeypatch.setattr(publish, "update_pr", lambda n, cwd, **f: updates.append(("update", f)))
@@ -440,6 +596,17 @@ def test_a_first_pause_block_is_rewritten_from_the_prepared_run(plugin, monkeypa
     # Kept, but marked as a round checked publishing can't vouch for: the resumed PR says so (nodes._header_notes).
     assert p.round["sha"] == "a" * 40 and p.round["trusted"] is False
     assert ("label", pause.LABEL, publish.LABEL_TEXT) in updates
+    view = dict(number=3, url="u/3", state="OPEN", isDraft=True, labels=[{"name": pause.LABEL}],
+                headRefName=record["branch"], headRefOid=sha, baseRefName="main",
+                title=gh[0][gh[0].index("--title") + 1], body=body.replace("\n", "\r\n"))
+    monkeypatch.setattr(publish, "head_prs", lambda *args: [view])
+    monkeypatch.setattr(publish, "pr_view", lambda *args: view)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    now += 60
+    assert checked_publish(monkeypatch, tmp_path / "rerun", out, intent, bundle) == 0
+    assert len(gh) == len(updates) == 1
+    view["body"] = body.replace(str(p.paused_at), str(now + 1))
+    assert "no longer matches" in checked_publish(monkeypatch, tmp_path / "future", out, intent, bundle)
 
 
 def resumed_prepared(plugin, monkeypatch, tmp_path, attempts=1):
@@ -550,7 +717,7 @@ def test_a_recorded_publish_from_a_github_origin_pins_every_gh_call(plugin, monk
     calls, real = [], repo_ops.run
 
     def transport(cmd, cwd=None, timeout=3600, input=None, env=None):
-        if cmd[:2] == ["git", "push"]:
+        if cmd[:2] in (["git", "push"], ["git", "ls-remote"]):
             return 0, "", ""
         if cmd[0] != "gh":
             return real(cmd, cwd, timeout, input, env)

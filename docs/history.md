@@ -3,6 +3,69 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-23 — Bare repositories and interrupted rejections
+
+The nested checkout scan missed bare repositories because they have no inner
+`.git`. Both local removal and the first prepared scan now recognize their Git
+layout even under ignored build output. A crash between saving a rejection and
+finishing it used to require restoring the checkout. Plain resume can now finish
+that rejection without a checkout when no write is pending.
+
+## 2026-12-23 — Local worktree removal and gate rejection
+
+Repeat preparation deleted an ignored Git checkout and its notes under `build/fixture`
+even though Git reported a clean worktree. Local removal now checks for nested
+repositories before letting Git remove the worktree. The CLI also checked checkout
+identity before accepting a rejection, leaving a gate stuck if the worktree was gone.
+An explicit rejection now ends a pending gate without reusing the checkout.
+
+## 2026-12-23 — Git fixtures across verification attempts
+
+Scanning on every verify mistook ignored test repositories from the previous build
+for pre-existing checkouts. The prepared runner now records the initial scan with
+the checkout identity. Discarding an interrupted worker can remove new unignored
+repositories there too. An empty repository under `build/tmp` also broke staging
+before the output filter ran, so staging skips new build output from the start.
+
+## 2026-12-23 — Checkout replacement and pause retries
+
+A clean clone could replace a saved checkout at the same commit. Recovery now checks
+local directory identities. A later pause can also keep the same commit while spending
+attempts or changing a review. Publication now checks the prepared body and recognizes
+its own updates. A first-pause rerun uses the original timestamp because rebuilding the
+write advances the publisher's clock. Prepared builds can leave nested Git fixtures,
+so cleanup checks for existing repositories before verification and removes new
+fixtures only in the disposable checkout.
+
+## 2026-12-23 — Files left by completed builds
+
+The post-build cleanliness check could lose a completed verdict and stop a prepared
+run before the worker could repair a failing build. Prepared CI now restores the
+verified commit after checking checkout identity and revision, keeping generated
+edits out of later attempts and publication. A local run saves the result and stops
+for inspection because those files may belong to the maintainer. Verify-only can
+report the verdict without changing the checkout.
+
+## 2026-12-23 — Recovery review
+
+Snapshot revision checks alone allowed competing runs to change a checkout before
+either saved. A checkout lock now covers recreation and execution. A timed-out prepared
+build can park committed work even when the verifier left edits. An initial paused PR
+retry stops on ambiguous ownership because a missing label can mean takeover.
+Rerunning the publish job starts a new process, so even its first attempt checks for a
+finished PR. A labelled draft from the same run can carry an earlier Actions attempt.
+Repeat preparation accepts an empty directory and reports unsafe worktree removal as
+a setup problem so transient retries cannot discard local files.
+
+## 2026-12-23 — Local runner and recovery boundaries
+
+The first [Option D batch](option-d.md) replaces LangGraph and Studio with a Python loop over
+the existing nodes and routes. A single versioned snapshot keeps the next step, checkout,
+budget and pending write together. A lost worker can leave unknown edits and a lost publisher
+can already have pushed. Recovery preserves those edits, charges an interrupted launch and
+checks the remote before retrying. CI still hands off work through paused drafts. Finish
+older threads on their original version.
+
 ## 2026-12-22 — Choose the coder and reviewers independently
 
 A fixed Claude coder and login-dependent reviewer defaults made a Codex-only hub impossible.

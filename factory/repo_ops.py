@@ -1,4 +1,4 @@
-"""Deterministic repo operations: no LLM and no LangGraph, so they are unit-testable alone."""
+"""Deterministic repository operations."""
 from __future__ import annotations
 
 import atexit
@@ -182,7 +182,7 @@ def build_tuple(build: str) -> tuple[int, ...]:
 # ---------------------------------------------------------------- gradle.properties
 
 def _prop_re(key: str) -> re.Pattern[str]:
-    return re.compile(rf"^(\s*{re.escape(key)}\s*=[ \t]*)(.*)$", re.M)
+    return re.compile(rf"^(\s*{re.escape(key)}\s*=[ \t]*)([^\r\n]*)(?=\r?$)", re.M)
 
 
 def get_prop(text: str, key: str) -> str | None:
@@ -385,11 +385,23 @@ def branch_guards(worktree: str | Path, base: str) -> list[dict]:
 
 # ---------------------------------------------------------------- git
 
+def worktree_edits(worktree: str | Path, *, include_ignored: bool = False) -> bool:
+    """A verifier can leave untracked reports even in a clean checkout."""
+    args = ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"]
+    if include_ignored:
+        args.append("--ignored")
+    status = sh_stdout(args, cwd=worktree)
+    return any(entry and not (entry.startswith(("?? ", "!! ")) and _BUILD_OUTPUT.search(entry[3:]))
+               for entry in status.split("\0"))
+
+
 def stage_all(worktree: str | Path) -> bool:
     """True when a change is staged."""
-    sh(["git", "add", "-A"], cwd=worktree, check=True)
-    # Never commit build output, even if the repo's .gitignore misses it. Unstaged after the fact:
-    # `git add` with exclude pathspecs fails once those paths exist and are gitignored.
+    # An unborn Git fixture under build/ breaks add -A even before we can unstage it.
+    # Keep tracked edits there, and still unstage additions the worker staged itself.
+    sh(["git", "add", "-u"], cwd=worktree, check=True)
+    exclude = [f":(exclude,glob,icase)**/{directory}/**" for directory in _BUILD_DIRS]
+    sh(["git", "add", "-A", "--", ".", *exclude], cwd=worktree, check=True)
     # --no-renames: a tracked file deleted while an identical one appears under build/ is a rename,
     # which --diff-filter=A misses; the branch guard would then reject every attempt's commit.
     added = sh_stdout(["git", "diff", "--cached", "--no-renames", "--name-only", "--diff-filter=A", "-z"],
@@ -411,17 +423,56 @@ def commit_all(worktree: str | Path, message: str) -> bool:
     return True
 
 
-def discard_changes(worktree: str | Path) -> None:
+def _build_patterns():
+    # Git folds case only where core.ignorecase is set. Match _BUILD_OUTPUT everywhere.
+    return ["".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in d) + "/" for d in _BUILD_DIRS]
+
+
+def check_nested_repositories(worktree: str | Path) -> None:
+    # Even ignored directories can contain repositories hidden from git status.
+    def unreadable(error):
+        raise SetupError(f"Cannot inspect checkout: {error}") from error
+
+    wt = Path(worktree)
+    for root, dirs, files in os.walk(wt, onerror=unreadable):
+        if Path(root) == wt:
+            if ".git" in dirs:
+                dirs.remove(".git")
+        elif (".git" in dirs or ".git" in files
+              or ("HEAD" in files and "objects" in dirs and "refs" in dirs)):
+            raise SetupError(f"Pre-existing nested repository in {root}. Inspect it before continuing.")
+
+
+def remove_worktree(repo: Path, wt: Path) -> None:
+    try:
+        if not wt.is_dir() or wt.is_symlink():
+            raise SetupError(f"Unexpected path {wt.name}. Inspect it before starting again.")
+        if not any(wt.iterdir()):
+            return  # git worktree add accepts an empty directory
+        if not (wt / ".git").is_file():
+            raise SetupError(f"Unknown directory {wt.name}. Inspect it before starting again.")
+        if worktree_edits(wt, include_ignored=True):
+            raise SetupError(f"Existing worktree {wt.name} has edits or ignored files. Inspect it before starting again.")
+        check_nested_repositories(wt)
+        # Let Git check again and refuse unknown edits, even if they appeared since status.
+        with tempfile.TemporaryDirectory() as directory:
+            excludes = Path(directory) / "exclude"
+            excludes.write_text("\n".join(_build_patterns()) + "\n", encoding="ascii")
+            sh(["git", "-c", f"core.excludesFile={excludes}", "worktree", "remove", str(wt)], cwd=repo, check=True)
+    except SetupError:
+        raise
+    except (OSError, RuntimeError) as error:
+        raise SetupError(f"Cannot safely remove worktree {wt.name}. Inspect git worktree list, locks, "
+                         "submodules and local files before starting again.") from error
+
+
+def discard_changes(worktree: str | Path, *, nested: bool = False) -> None:
     """Back to HEAD. Untracked files go too, but not ignored ones nor the build output commit_all
     leaves out when the repo doesn't ignore it: the verifier reports in build/ are read later
     (source_roles, the reviewer's verified IDEs)."""
     sh(["git", "reset", "-q", "--hard", "HEAD"], cwd=worktree, check=True)
-    # Ignore-file syntax: a name with only a trailing slash matches directories at any depth, as
-    # _BUILD_OUTPUT does (a plain file named `.Kotlin` would block the tool's directory). Bracketed per
-    # letter for any case: git folds case in these patterns only where core.ignorecase is set.
-    keep = [arg for d in _BUILD_DIRS
-            for arg in ("-e", "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in d) + "/")]
-    sh(["git", "clean", "-fdq", *keep], cwd=worktree, check=True)
+    keep = [arg for pattern in _build_patterns() for arg in ("-e", pattern)]
+    sh(["git", "clean", "-ffdq" if nested else "-fdq", *keep], cwd=worktree, check=True)
 
 
 def head_sha(worktree: str | Path) -> str:
@@ -672,13 +723,13 @@ def open_prs(cwd: str | Path | None, repo: str | None = None) -> list[dict]:
     return _own_prs(["--state", "open", "--limit", "200"], "number,headRefName,headRefOid,url,labels", cwd, repo)
 
 
-def head_prs(branch: str, cwd: str | Path | None) -> list[dict]:
-    """Open PRs from `branch`, filtered by GitHub: a repo-wide list is capped and can miss one."""
-    return _gh_pr_list(["--head", branch, "--state", "open", "--limit", "100", "--json",
-                        "number,headRefName,headRefOid,baseRefName,isCrossRepository,url"], cwd, None)
+def head_prs(branch: str, cwd: str | Path | None, state: str = "open") -> list[dict]:
+    """Filter by branch on GitHub because a repo-wide list can miss one."""
+    return _gh_pr_list(["--head", branch, "--state", state, "--limit", "100", "--json",
+                        "number,state,headRefName,headRefOid,baseRefName,isCrossRepository,url"], cwd, None)
 
 
-_PR_FIELDS = "number,url,state,isDraft,labels,headRefName,headRefOid,baseRefName,body"
+_PR_FIELDS = "number,url,state,isDraft,labels,headRefName,headRefOid,baseRefName,title,body"
 
 
 def labelled_prs(label: str, cwd: str | Path | None, repo: str | None = None) -> list[dict]:

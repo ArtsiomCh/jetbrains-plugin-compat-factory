@@ -1,8 +1,7 @@
 """Graph state for the plugin-compatibility factory."""
 from __future__ import annotations
 
-import operator
-from typing import Annotated, Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 
 class Problem(TypedDict):
@@ -29,7 +28,7 @@ class FactoryState(TypedDict):
     target_version: NotRequired[str]   # e.g. "2025.3"
     platform_version: NotRequired[str] # also compile against this platform (optional)
     max_fix_attempts: NotRequired[int] # default 5
-    auto_gate: NotRequired[bool]       # skip the interrupt; merging the PR is the gate
+    auto_gate: NotRequired[bool]       # skip the prompt; merging the PR is the gate
     verify_cmd: NotRequired[list[str]] # override the Gradle verification command
     also_fix: NotRequired[list[str]]   # manual cleanup run: verifier kinds to remove too (CLEANUP_KINDS)
     resume_mode: NotRequired[str]      # due | any: with no new build, continue a paused draft (factory/pause.py)
@@ -52,6 +51,8 @@ class FactoryState(TypedDict):
     platform_sources: NotRequired[dict[str, str]]  # label -> unpacked IntelliJ sources ({} = unavailable)
     sources_resolved: NotRequired[dict[str, dict]]  # role (target, oldest) -> branch, label, path or None
     worktree: NotRequired[str]
+    pinned_base: NotRequired[str]
+    from_prep: NotRequired[bool]
     build_ok: NotRequired[bool]
     problems: NotRequired[list[Problem]]
     has_changes: NotRequired[bool]     # commits ahead of the base branch
@@ -71,7 +72,7 @@ class FactoryState(TypedDict):
     work_to_ship: NotRequired[bool]    # then: the branch holds more than the factory's bump
     coder_limit: NotRequired[dict | None]     # {cli, resets_at}: the coder stopped at its usage limit
     reviewer_limit: NotRequired[dict | None]  # {cli, resets_at}: the required reviewer is at its usage limit
-    resume: NotRequired[dict]          # {number, url, head}: this run continues a paused draft
+    resume: NotRequired[dict]          # {number, url, head, body}: this run continues a paused draft
     resume_heads: NotRequired[list[str]]  # heads the factory pushed or was about to push there
     hand_over: NotRequired[str]        # why the paused draft goes to the maintainer instead
     paused_at: NotRequired[float]      # the first pause of this work (epoch seconds)
@@ -88,7 +89,7 @@ class FactoryState(TypedDict):
     status: NotRequired[str]
 
     # Append-only audit log; every node adds lines, the PR body includes it.
-    history: Annotated[list[str], operator.add]
+    history: list[str]
     # The same run as facts, for the retrospective and its public report (selfeval.py): attempt, verify, review
     # (one per reviewer of a round) and answer events in order. Empty in older checkpoints.
-    timeline: Annotated[list[dict], operator.add]
+    timeline: list[dict]

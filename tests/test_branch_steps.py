@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from factory import agents, nodes, publish, quota, routes
+from factory.graph import Runner
+from factory.snapshots import database
 from factory.repo_ops import sh
 
 
@@ -121,22 +123,20 @@ def test_a_local_ready_pr_refuses_build_output_committed_after_the_review(branch
 def test_a_refused_local_publish_goes_back_to_a_fresh_gate(branch_worktree, monkeypatch, tmp_path, capsys, second):
     """A refusal left open_pr pending: the next resume's action was ignored, and the earlier approve
     published whatever HEAD then was."""
-    from langgraph.checkpoint.sqlite import SqliteSaver
-    from langgraph.types import Command
+    from factory.repo_ops import SetupError
     sys.path.insert(0, str(Path(__file__).parent.parent))
     import run
     state, wt = branch_worktree
     writes = []
     monkeypatch.setattr(publish, "execute", lambda i: writes.append(i.sha)
                         or {"status": "pr_opened", "pr_url": "u", "history": []})
-    with SqliteSaver.from_conn_string(str(tmp_path / "f.sqlite")) as saver:
-        graph = run.build_graph().compile(checkpointer=saver)
-        config = {"configurable": {"thread_id": "t"}}
-        graph.update_state(config, {**state, "remote": "origin", "remote_identity": "example/plugin",
-                                    "auto_gate": False, "status": "running", "history": [],
-                                    "review": {"verdict": "approve", "concerns": [], "summary": ""}},
-                           as_node="review")
-        assert run.drive(graph, None, config, interactive=False) is None  # at the gate
+    with database(str(tmp_path / "f.sqlite")) as db:
+        runner = run.Runner({**state, "remote": "origin", "remote_identity": "example/plugin",
+                             "auto_gate": False, "status": "running", "history": [],
+                             "review": {"verdict": "approve", "concerns": [], "summary": ""}},
+                            "human_gate", db, "t")
+        runner.prepared()
+        assert run.drive(runner, None, interactive=False) is None
         if second == "restore_then_reject":
             git(wt, "remote", "set-url", "origin", "https://github.com/other/plugin")
         else:
@@ -144,22 +144,26 @@ def test_a_refused_local_publish_goes_back_to_a_fresh_gate(branch_worktree, monk
             (wt / ".kotlin" / "x.salive").write_text("")
             git(wt, "add", "-A")
             git(wt, "commit", "-q", "-m", "at the gate")
-        resume = lambda action: run.drive(graph, Command(resume={"action": action, "note": ""}), config,
-                                          interactive=True)
-        assert resume("approve") == publish.REFUSED and writes == []
-        assert "status=publish_refused" in capsys.readouterr().err
-        assert graph.get_state(config).next == ("human_gate",)
+        def resume(action):
+            return run.drive(run.Runner.load(db, "t"), {"action": action, "note": ""}, interactive=True)
+
         if second == "restore_then_reject":
+            assert resume("approve") == publish.REFUSED
+            assert "status=publish_refused" in capsys.readouterr().err
             git(wt, "remote", "set-url", "origin", str(tmp_path / "remote.git"))
         else:
+            with pytest.raises(SetupError, match="HEAD"):
+                resume("approve")
             git(wt, "rm", "-q", "-r", ".kotlin")
             git(wt, "commit", "-q", "-m", "drop it")
-        head = git(wt, "rev-parse", "HEAD").strip()
-        if second != "approve":
-            assert resume("reject") == "rejected" and writes == []
-            assert graph.get_state(config).values["history"][-2:] == ["Maintainer: reject", "Stopped by maintainer"]
+        assert run.Runner.load(db, "t").step == "human_gate"
+        if second == "approve":
+            with pytest.raises(SetupError, match="HEAD"):
+                resume("approve")
         else:
-            assert resume("approve") == "pr_opened" and writes == [head]
+            assert resume("reject") == "rejected"
+            assert run.Runner.load(db, "t").state["history"][-2:] == ["Maintainer: reject", "Stopped by maintainer"]
+        assert writes == []
 
 
 def test_a_full_review_gets_the_branch_file_list(branch_worktree, monkeypatch):
@@ -488,13 +492,200 @@ def test_fix_logs_the_coders_tool_use(branch_worktree, monkeypatch, tmp_path):
 
 def test_fix_keeps_edits_made_before_the_attempt(branch_worktree, monkeypatch):
     state, wt = branch_worktree
+    runner = Runner(state, "fix")
+    runner.prepared()
     (wt / "src" / "A.kt").write_text("val a = 3  // maintainer\n")
     (wt / "src" / "Note.kt").write_text("// maintainer\n")
-    monkeypatch.setattr(nodes, "run_coding_agent", _agent("x\n\ny", stopped="turn limit"))
-    update = nodes.fix(state)
-    assert any("Committed edits found in the worktree" in h for h in update["history"])
+    monkeypatch.setattr(nodes, "run_coding_agent", lambda *a, **k: pytest.fail("launched"))
+    with pytest.raises(nodes.SetupError, match="changed"):
+        runner.run()
     assert (wt / "src" / "A.kt").read_text() == "val a = 3  // maintainer\n" and (wt / "src" / "Note.kt").exists()
-    assert git(wt, "log", "-1", "--format=%s").startswith("Keep edits made in the worktree before agent attempt 1")
+    assert git(wt, "log", "-1", "--format=%s").strip() == "bump"
+
+
+def test_tracking_fast_forward_keeps_comparisons_pinned(branch_worktree):
+    state, wt = branch_worktree
+    runner = Runner(state, "verify")
+    runner.prepared()
+    git(wt, "checkout", "-q", "main")
+    git(wt, "commit", "--allow-empty", "-qm", "upstream")
+    git(wt, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(wt, "checkout", "-q", state["branch"])
+    runner.check()
+    assert nodes._tracking(state) == runner.base
+    git(wt, "update-ref", "refs/remotes/origin/main", "HEAD")
+    with pytest.raises(nodes.SetupError, match=f"expected {runner.base}.*found {runner.head}"):
+        runner.check()
+
+
+def test_recovery_rejects_another_clone_at_the_same_head(branch_worktree, tmp_path, monkeypatch):
+    state, wt = branch_worktree
+    monkeypatch.setattr(nodes, "verify", lambda state: pytest.fail("substituted checkout"))
+    with database(str(tmp_path / "run.db")) as db:
+        runner = Runner(state, "verify", db, "t")
+        runner.prepared()
+        original = wt.rename(tmp_path / "original")
+        git(tmp_path, "clone", "-q", str(original), str(wt))
+        assert nodes.head_sha(wt) == runner.head
+        assert git(wt, "branch", "--show-current").strip() == state["branch"]
+        with pytest.raises(nodes.SetupError, match="Checkout identity changed"):
+            Runner.load(db, "t").run()
+
+
+@pytest.mark.parametrize("change", ["local", "timeout", "head", "branch"])
+def test_verify_leftovers_never_ship(branch_worktree, tmp_path, monkeypatch, change):
+    state, wt = branch_worktree
+    intent = tmp_path / "intent.json"
+    state.update(attempts=1, has_changes=True, run_id="a" * 32)
+    if change != "local":
+        state.update(from_prep=True, intent_file=str(intent))
+
+    def verify(state):
+        if change == "head":
+            git(wt, "commit", "--allow-empty", "-qm", "unexpected")
+        if change == "branch":
+            git(wt, "checkout", "-qb", "other")
+        (wt / "unknown").write_text("keep")
+        (wt / "gradle.properties").write_text("modified")
+        return {"out_of_time": True, "work_to_ship": True}
+
+    monkeypatch.setattr(nodes, "verify", verify)
+    with database(str(tmp_path / "run.db")) as db:
+        runner = Runner(state, "verify", db, "t")
+        runner.prepared()
+        if change == "timeout":
+            runner.run()
+            assert publish.load(intent).sha == runner.head
+            assert Runner.load(db, "t").state["status"] == publish.PENDING
+        else:
+            with pytest.raises(nodes.SetupError, match={"head": "HEAD expected", "branch": "branch expected",
+                                                       "local": "found edits"}[change]):
+                runner.run()
+            assert not intent.exists()
+            assert Runner.load(db, "t").step == "verify"
+        assert (wt / "unknown").read_text() == "keep"
+        assert (wt / "gradle.properties").read_text() == "modified"
+        assert not git(wt, "diff", "--cached")
+
+
+@pytest.mark.parametrize("change", ["local", "only_pass", "only_fail", "head", "sha", "dirty"])
+def test_completed_verification_preserves_local_files(branch_worktree, tmp_path, monkeypatch, change, capsys):
+    import run
+
+    state, wt = branch_worktree
+    state.update(auto_gate=False, verify_only=change.startswith("only"))
+    if change in ("head", "sha", "dirty"):
+        state.update(from_prep=True, intent_file=str(tmp_path / "intent.json"))
+
+    def verify(state):
+        assert change != "dirty"
+        if change == "head":
+            git(wt, "commit", "--allow-empty", "-qm", "unexpected")
+        (wt / "unknown").write_text("keep")
+        (wt / "gradle.properties").write_text("modified")
+        return {"build_ok": change == "only_pass", "problems": [], "history": ["completed"],
+                "verified_sha": "wrong" if change == "sha" else nodes.head_sha(wt)}
+
+    monkeypatch.setattr(nodes, "verify", verify)
+    monkeypatch.setattr(nodes, "fix", lambda state: pytest.fail("launched"))
+    with database(str(tmp_path / "run.db")) as db:
+        runner = Runner(state, "verify", db, "t")
+        runner.prepared()
+        if change == "dirty":
+            (wt / "unknown").write_text("keep")
+        if state["verify_only"]:
+            verdict = "verified" if change == "only_pass" else "verify_problems"
+            assert run.drive(runner, None, False) == verdict
+            assert f"status={verdict}" in capsys.readouterr().out
+        else:
+            error = {"local": "Verification saved.*resume --thread t", "head": "HEAD expected",
+                     "sha": "Verification commit", "dirty": "found edits"}[change]
+            with pytest.raises(nodes.SetupError, match=error):
+                runner.run()
+            saved = Runner.load(db, "t")
+            if change == "local":
+                assert saved.step == "fix" and saved.state["verified_sha"] == runner.head
+                assert saved.state["history"] == ["completed"]
+                with pytest.raises(nodes.SetupError, match="found edits"):
+                    saved.run()
+            else:
+                assert saved.step == "verify"
+        assert (wt / "unknown").read_text() == "keep"
+        if change != "dirty":
+            assert (wt / "gradle.properties").read_text() == "modified"
+
+
+def test_returned_commit_is_saved_before_checkout_refusal(branch_worktree, tmp_path, monkeypatch):
+    state, wt = branch_worktree
+
+    def fix(state):
+        state["_reserve"](1, 0)
+        assert Runner.load(db, "t").state["keep_goal_prev"]
+        git(wt, "commit", "--allow-empty", "-qm", "finished")
+        (wt / "unknown").write_text("keep")
+        return {"attempt_result": "committed", "attempts": 1, "charged_attempts": 1,
+                "timeline": [{"origin": {"commit": nodes.head_sha(wt)}}]}
+
+    monkeypatch.setattr(nodes, "fix", fix)
+    state.update(also_fix=["deprecated"], goal_sha=nodes.head_sha(wt), goal_prev=5, goal_count=3)
+    with database(str(tmp_path / "run.db")) as db:
+        runner = Runner(state, "fix", db, "t")
+        runner.prepared()
+        with pytest.raises(nodes.SetupError, match="found edits"):
+            runner.run()
+        saved = Runner.load(db, "t")
+        assert saved.step == "verify" and saved.head == nodes.head_sha(wt)
+        assert saved.state["attempt_result"] == "committed"
+
+
+def test_interrupted_worker_keeps_edits_and_spends_the_reserved_attempt(branch_worktree, tmp_path, monkeypatch):
+    state, wt = branch_worktree
+    state.update(attempts=2, charged_attempts=1, max_fix_attempts=2)
+    path = str(tmp_path / "run.db")
+
+    def crash(*args, **kwargs):
+        (wt / "partial").write_text("keep")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(nodes, "run_coding_agent", crash)
+    with database(path) as db:
+        runner = Runner(state, "fix", db, "t")
+        runner.prepared()
+        with pytest.raises(KeyboardInterrupt):
+            runner.run()
+    with database(path) as db:
+        runner = Runner.load(db, "t")
+        assert runner.step == "verify" and runner.state["attempts"] == 3
+        assert runner.state["charged_attempts"] == 2 and not routes.attempts_left(runner.state)
+        with pytest.raises(nodes.SetupError, match="changed"):
+            runner.run()
+        assert (wt / "partial").read_text() == "keep"
+
+
+def test_restart_after_push_uses_saved_intent_and_existing_pr(branch_worktree, tmp_path, monkeypatch):
+    state, wt = branch_worktree
+    path = str(tmp_path / "run.db")
+    monkeypatch.setattr(publish, "head_prs", lambda *a: [])
+
+    def crash(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    real = publish.sh_stdout
+    monkeypatch.setattr(publish, "sh_stdout", lambda cmd, **kw: crash() if cmd[0] == "gh" else real(cmd, **kw))
+    with database(path) as db:
+        runner = Runner(state, "open_pr", db, "t")
+        runner.prepared()
+        with pytest.raises(KeyboardInterrupt):
+            runner.run()
+    head = git(wt, "rev-parse", "HEAD").strip()
+    assert git(wt, "rev-parse", "origin/compat/263.1").strip() == head
+    monkeypatch.setattr(publish, "head_prs", lambda *a: [{"headRefName": state["branch"],
+                                                         "headRefOid": head, "url": "u"}])
+    with database(path) as db:
+        runner = Runner.load(db, "t")
+        assert runner.pending["intent"]["sha"] == head
+        runner.run()
+        assert runner.state["pr_url"] == "u" and Runner.load(db, "t").pending is None
 
 
 LIMIT = "You've hit your usage limit. Upgrade to Pro or try again at 3:20 PM."
@@ -556,7 +747,7 @@ def test_a_failed_review_escalates_with_the_commits(branch_worktree, monkeypatch
     assert routes.after_review({**state, "auto_gate": False}) == "human_gate"
     assert routes.after_gate({"decision": {"action": "retry_review"}}) == "review"
     pushed = []
-    monkeypatch.setattr(publish, "_push_and_pr", lambda i, lease=None: pushed.append((i.title, i.body, i.draft)) or "u")
+    monkeypatch.setattr(publish, "_push_and_pr", lambda i, lease=None, **kwargs: pushed.append((i.title, i.body, i.draft)) or "u")
     assert nodes.escalate(state)["status"] == "escalated"
     title, body, draft = pushed[0]
     assert draft and title == "[needs human] Compatibility with 2026.3"
@@ -822,35 +1013,29 @@ def test_revise_fixes_and_verifies_without_a_review(branch_worktree, round_ran):
     assert routes.after_gate({"decision": {"action": "retry_review"}}) == "review"
 
 
-@pytest.mark.parametrize("auto_gate, after, end", [(True, "review", "open_pr"), (False, "human_gate", "human_gate")])
-def test_the_compiled_graph_ends_the_fixing_from_verify(monkeypatch, auto_gate, after, end):
+@pytest.mark.parametrize("auto_gate, end", [(True, "open_pr"), (False, "human_gate")])
+def test_the_runner_ends_the_fixing_from_verify(monkeypatch, auto_gate, end):
     """answer -> verify -> open_pr (CI) and revise -> verify -> human_gate (local): the routes aren't
     enough, verify needs the edges too."""
-    from langgraph.checkpoint.memory import MemorySaver
-    from factory import graph as graph_mod
     reached = []
     monkeypatch.setattr(nodes, "fix", lambda state: {"answers": {}} if auto_gate else {})
     monkeypatch.setattr(nodes, "verify", lambda state: {"build_ok": True, "problems": []})
     monkeypatch.setattr(nodes, "open_pr", lambda state: reached.append("open_pr") or {"status": "pr_opened"})
-    monkeypatch.setattr(nodes, "human_gate",
-                        lambda state: reached.append("human_gate") or {"decision": {"action": "reject"}})
-    monkeypatch.setattr(nodes, "finish", lambda state: {})
-    graph = graph_mod.build_graph().compile(checkpointer=MemorySaver())
-    config = {"configurable": {"thread_id": "t"}}
     start = {"auto_gate": auto_gate, "review": {"concerns": CONCERNS}, "answers": None}
     if not auto_gate:
         start.update(answers={}, revised=True, decision={"action": "revise"})
-    graph.update_state(config, start, as_node=after)
-    graph.invoke(None, config)
+    runner = Runner(start, "fix")
+    runner.run()
+    if runner.step == "human_gate":
+        reached.append("human_gate")
     assert reached == [end]
 
 
 def test_a_gate_from_before_the_review_round_resumes(branch_worktree, monkeypatch):
     state, wt = branch_worktree
     state = {**state, "review": {"verdict": "approve", "concerns": ["A.kt:1 old"], "summary": "ok"}}
-    shown = []
-    monkeypatch.setattr(nodes, "interrupt", lambda value: shown.append(value) or {"action": "approve"})
-    update = nodes.human_gate(state)
+    shown = [nodes.gate_prompt(state)]
+    update = nodes.human_gate(state, {"action": "approve"})
     assert "- reviewer (required): approve - ok" in shown[0]["review"]
     assert "1. [other] (reviewer) A.kt:1 old" in shown[0]["review"]
     after = {**state, **update}
@@ -861,9 +1046,8 @@ def test_a_legacy_zero_concern_approval_keeps_its_reviewer_and_summary(branch_wo
     state, wt = branch_worktree
     state = {**state, "review": {"reviewer": "codex:gpt-6.2-sol:medium", "verdict": "approve",
                                  "concerns": [], "summary": "clean fix"}}
-    shown = []
-    monkeypatch.setattr(nodes, "interrupt", lambda value: shown.append(value) or {"action": "approve"})
-    update = nodes.human_gate(state)
+    shown = [nodes.gate_prompt(state)]
+    update = nodes.human_gate(state, {"action": "approve"})
     expected = "- codex:gpt-6.2-sol:medium (required): approve - clean fix"
     assert expected in shown[0]["review"]
     after = {**state, **update}
@@ -875,8 +1059,7 @@ def test_a_guard_failing_retry_review_after_a_revise_reviews_the_repair(branch_w
     state, wt = branch_worktree
     state = {**state, "attempts": 1, "auto_gate": False, "review": {"concerns": []}, "answers": {}}
     for action in ("revise", "retry_review"):
-        monkeypatch.setattr(nodes, "interrupt", lambda value, action=action: {"action": action})
-        state.update(nodes.human_gate(state))
+        state.update(nodes.human_gate(state, {"action": action}))
     (wt / ".kotlin").mkdir()
     (wt / ".kotlin" / "x.salive").write_text("")
     git(wt, "add", "-A")
@@ -901,6 +1084,17 @@ def test_the_failure_reason_skips_codex_startup_lines():
     assert nodes._failure_reason(e) == "[timed out after 1800 s]"
     e = RuntimeError(f"codex reviewer failed (1):\nReading prompt from stdin...\n{LIMIT}")
     assert nodes._failure_reason(e) == LIMIT
+
+
+def test_bump_preserves_line_endings_and_skips_noop_writes(tmp_path, monkeypatch):
+    props = tmp_path / "gradle.properties"
+    props.write_bytes(b"pluginUntilBuild = 253.*\r\nother=value\n")
+    state = dict(worktree=str(tmp_path), target_build="263.1", target_version="2026.3")
+    monkeypatch.setattr(nodes, "commit_all", lambda *a: True)
+    nodes.bump_versions(state)
+    assert props.read_bytes() == b"pluginUntilBuild = 263.*\r\nother=value\n"
+    monkeypatch.setattr(Path, "write_bytes", lambda *a: pytest.fail("no-op write"))
+    nodes.bump_versions(state)
 
 
 def test_bump_commit_says_what_and_why(branch_worktree):

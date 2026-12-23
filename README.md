@@ -2,7 +2,7 @@
 
 [![tests](https://github.com/ArtsiomCh/jetbrains-plugin-compat-factory/actions/workflows/tests.yml/badge.svg)](https://github.com/ArtsiomCh/jetbrains-plugin-compat-factory/actions/workflows/tests.yml)
 
-A LangGraph "software factory" that keeps a JetBrains plugin compatible with new IDE builds. For the newest
+A Python runner that keeps a JetBrains plugin compatible with new IDE builds. For the newest
 build on a channel, it widens `pluginUntilBuild` if needed, builds, runs the tests and the Plugin Verifier, and
 when something breaks, has a coding agent fix it and reviewer agents review the fix, once. The result is a PR that a
 human merges, or, when nothing needed changing, a tag that records the build as checked.
@@ -71,6 +71,7 @@ Read in this order; each page links to the next level of detail.
 
 - [docs/case-study.md](docs/case-study.md): one real PR, what the first version of the factory got wrong, the rules that came of it, and a public example on a fork.
 - [docs/architecture.md](docs/architecture.md): the graph, how a run flows through it, what each module does, where the tests are.
+- [docs/option-d.md](docs/option-d.md) tracks the staged implementation and recovery contract.
 - [docs/design.md](docs/design.md): how the factory behaves and why, by topic: scope, fixes, review, loops, pausing, CI security.
 - [docs/prompts.md](docs/prompts.md): what the agents are told, where each prompt section lives, and how to change one safely.
 - [docs/operations.md](docs/operations.md): local runs, setting up the hub, adding a plugin repo, replays, paused PRs, setup checks.

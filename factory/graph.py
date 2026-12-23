@@ -1,88 +1,237 @@
-"""Wiring: nodes + edges (diagram: docs/architecture.md).
-
-detect_target -> prepare_worktree -> bump_versions -> verify
-detect_target -> hand_over (a paused draft the factory gives up) | done (nothing to do)
-prepare_worktree -> hand_over (a paused draft someone pushed to, or whose base conflicts)
-verify  -> review | no_changes (clean, nothing committed) | fix (problems, attempts left)
-           | escalate (out of attempts) | cleanup_done (also_fix: nothing to fix, or no progress)
-           | pause (CI: the coder at its usage limit) | hand_over (a resumed run ending without a PR)
-           | open_pr (CI) / human_gate (local) once the review round is done or after a revise
-fix     -> verify | agent_unavailable (coder at its usage limit, nothing worth a PR)
-fix / verify / review -> pause | out_of_time (CI: not enough of the job's 6 hours left for the next phase)
-review  -> human_gate | fix (reviewer/guard concerns) | open_pr / escalate / pause (auto_gate;
-           escalate when the reviewer failed, pause when it was at its usage limit)
-human_gate (interrupt) -> open_pr | fix (revise + note) | review (retry_review) | done (reject)
-open_pr -> human_gate (local: the guards refused the ready PR's commit) | END
-"""
+"""Sequential factory runner. See docs/architecture.md for the routes."""
 from __future__ import annotations
 
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import RetryPolicy
+import dataclasses
+import sqlite3
+import time
+from pathlib import Path
 
-from . import nodes, routes
-from .repo_ops import SetupError
+from . import nodes, publish, routes, snapshots, transcripts
+from .repo_ops import (SetupError, check_nested_repositories, discard_changes, head_sha, rev, sh,
+                       sh_stdout, worktree_edits)
 from .state import FactoryState
 
-# Network-bound steps get retries; agent and build steps are retried by the fix loop instead.
-# retry_on is explicit: LangGraph's default skips RuntimeError and OSError, i.e. every failed
-# git/gh call (sh raises RuntimeError) and urllib error, so it would retry almost nothing.
-# These nodes are idempotent (publish.execute; recording an intent replaces the file), so a retry after a
-# partial success is safe.
-# SetupError (a RuntimeError) is excluded: a missing login or JDK fails the same way every time.
+NETWORK = {"detect_target", "prepare_worktree", "open_pr", "escalate", "no_changes", "pause", "hand_over"}
+ROUTES = {"detect_target": routes.after_detect, "prepare_worktree": routes.after_prepare,
+          "bump_versions": lambda state: "verify", "verify": routes.after_verify, "fix": routes.after_fix,
+          "review": routes.after_review, "human_gate": routes.after_gate, "open_pr": routes.after_open_pr}
 
 
 def transient(e: Exception) -> bool:
     return isinstance(e, (RuntimeError, OSError)) and not isinstance(e, SetupError)
 
 
-NET_RETRY = RetryPolicy(max_attempts=3, initial_interval=5.0, retry_on=transient)
-# For the review node's git calls and sources download: the reviewer's own failures are caught and
-# retried in the node (nodes.review), so they escalate instead of crashing the run.
-REVIEW_RETRY = RetryPolicy(max_attempts=2, initial_interval=5.0, retry_on=transient)
+def retried(name: str, call, attempts: int = 3, wait: float = 5.0):
+    for attempt in range(1, attempts + 1):
+        try:
+            return call()
+        except Exception as e:
+            if attempt == attempts or not transient(e):
+                raise
+            print(transcripts.redact(f"[{name}] attempt {attempt} failed ({type(e).__name__}: {e}); retrying"))
+            time.sleep(wait * attempt)
+    raise AssertionError("unreachable")
 
 
-def build_graph() -> StateGraph:
-    g = StateGraph(FactoryState)
+@dataclasses.dataclass
+class Runner:
+    state: FactoryState
+    step: str = "detect_target"
+    db: sqlite3.Connection | None = None
+    thread: str = ""
+    revision: int = 0
+    head: str = ""
+    base: str = ""
+    lease: str = ""
+    pending: dict | None = None
+    identity: list | None = None
+    fixtures_checked: bool = False
 
-    g.add_node("detect_target", nodes.detect_target, retry_policy=NET_RETRY)
-    g.add_node("prepare_worktree", nodes.prepare_worktree, retry_policy=NET_RETRY)
-    g.add_node("bump_versions", nodes.bump_versions)
-    g.add_node("verify", nodes.verify)
-    g.add_node("fix", nodes.fix)
-    g.add_node("review", nodes.review, retry_policy=REVIEW_RETRY)
-    g.add_node("human_gate", nodes.human_gate)
-    g.add_node("open_pr", nodes.open_pr, retry_policy=NET_RETRY)
-    g.add_node("escalate", nodes.escalate, retry_policy=NET_RETRY)
-    g.add_node("no_changes", nodes.no_changes, retry_policy=NET_RETRY)
-    g.add_node("cleanup_done", nodes.cleanup_done)
-    g.add_node("agent_unavailable", nodes.agent_unavailable)
-    g.add_node("out_of_time", nodes.out_of_time)
-    g.add_node("pause", nodes.pause, retry_policy=NET_RETRY)
-    g.add_node("hand_over", nodes.hand_over, retry_policy=NET_RETRY)
-    g.add_node("done", nodes.finish)
+    @classmethod
+    def load(cls, db, thread):
+        try:
+            saved = snapshots.read(db, thread)
+        except ValueError as e:
+            raise SetupError(str(e)) from e
+        if saved is None:
+            raise SetupError(f"No run with thread {thread}")
+        return cls(db=db, thread=thread, **saved)
 
-    g.add_edge(START, "detect_target")
-    g.add_conditional_edges("detect_target", routes.after_detect, ["prepare_worktree", "hand_over", "done"])
-    g.add_conditional_edges("prepare_worktree", routes.after_prepare, ["bump_versions", "hand_over"])
-    g.add_edge("bump_versions", "verify")
-    g.add_conditional_edges("verify", routes.after_verify, ["review", "no_changes", "fix", "escalate", "cleanup_done",
-                                                            "pause", "hand_over", "out_of_time", "open_pr",
-                                                            "human_gate"])
-    g.add_conditional_edges("fix", routes.after_fix, ["verify", "agent_unavailable", "hand_over", "pause", "out_of_time"])
-    g.add_conditional_edges("review", routes.after_review, ["fix", "human_gate", "open_pr", "escalate", "pause",
-                                                            "hand_over", "out_of_time"])
-    g.add_conditional_edges("human_gate", routes.after_gate, ["open_pr", "fix", "review", "done"])
-    g.add_conditional_edges("open_pr", routes.after_open_pr, {"human_gate": "human_gate", "end": END})
-    g.add_edge("escalate", END)
-    g.add_edge("no_changes", END)
-    g.add_edge("cleanup_done", END)
-    g.add_edge("agent_unavailable", END)
-    g.add_edge("out_of_time", END)
-    g.add_edge("pause", END)
-    g.add_edge("hand_over", END)
-    g.add_edge("done", END)
-    return g
+    def save(self, **overrides):
+        if self.db is not None:
+            fields = dict(state=self.state, step=self.step, head=self.head, base=self.base,
+                          lease=self.lease, pending=self.pending, identity=self.identity,
+                          fixtures_checked=self.fixtures_checked)
+            self.revision = snapshots.save(self.db, self.thread, self.revision, **(fields | overrides))
 
+    def prepared(self):
+        if wt := self.state.get("worktree"):
+            self.identity = self.checkout_identity()
+            self.fixtures_checked = False
+            self.head = head_sha(wt)
+            self.base = rev(wt, nodes._tracking(self.state, nodes._base(self.state)))
+            self.state["pinned_base"] = self.base
+            self.lease = rev(wt, nodes._tracking(self.state, self.state["branch"]))
+        self.save()
 
-# For LangSmith Deployment / `langgraph dev`: the server supplies the checkpointer.
-graph = build_graph().compile()
+    def check(self, *, timed_out=False, allow_edits=False):
+        wt = self.state.get("worktree")
+        if not wt:
+            return
+        if self.checkout_identity() != self.identity:
+            raise SetupError(f"Checkout identity changed in {wt}. Restore the original checkout or start a new run.")
+        branch = sh_stdout(["git", "branch", "--show-current"], cwd=wt).strip()
+        head = head_sha(wt)
+        ref = nodes._tracking(self.state, nodes._base(self.state))
+        base = rev(wt, ref)
+        differences = []
+        if branch != self.state["branch"]:
+            differences.append(f"branch expected {self.state['branch']}, found {branch or 'detached HEAD'}")
+        if head != self.head:
+            differences.append(f"HEAD expected {self.head}, found {head}")
+        if base != self.base and not (
+                base and self.base and sh(["git", "merge-base", "--is-ancestor", self.base, base], cwd=wt)[0] == 0
+                and sh(["git", "merge-base", "--all", base, head], cwd=wt) == (0, self.base + "\n")):
+            differences.append(f"{ref} expected {self.base} or a fast-forward with the same merge base, "
+                               f"found {base or 'missing'}")
+        # The disposable build's timeout path can only park a commit or end.
+        # The bundle reads the branch ref, never the index or verifier leftovers.
+        ending = self.state.get("out_of_time") and self.step in ("pause", "hand_over", "out_of_time")
+        parking = self.state.get("from_prep") and self.state.get("intent_file") and (timed_out or ending)
+        if not parking and not allow_edits and worktree_edits(wt):
+            differences.append("expected a clean worktree, found edits (inspect git status)")
+        if differences:
+            raise SetupError(f"Checkout changed in {wt}: " + "; ".join(differences)
+                             + ". Restore the saved state or start a new run.")
+
+    def checkout_identity(self):
+        wt = Path(self.state["worktree"])
+        if not wt.is_dir():
+            raise SetupError(f"Missing worktree {wt}. Restore the original checkout or start a new run.")
+        paths = sh_stdout(["git", "rev-parse", "--path-format=absolute", "--show-toplevel",
+                           "--absolute-git-dir", "--git-common-dir"], cwd=wt).splitlines()
+        root, git_dir, common = map(Path, paths)
+        if not root.samefile(wt):
+            raise SetupError(f"Unexpected checkout root in {wt}.")
+        if self.state.get("from_prep") and self.state.get("repo_path"):
+            repo = Path(self.state["repo_path"])
+            if (wt != nodes.worktree_path(self.state, repo) or wt.is_symlink()
+                    or not common.samefile(repo / ".git") or not git_dir.parent.samefile(common / "worktrees")
+                    or not Path((git_dir / "gitdir").read_text(encoding="utf-8").strip()).samefile(wt / ".git")):
+                raise SetupError(f"Unexpected prepared checkout in {wt}.")
+        return [[str(path.resolve()), info.st_dev, info.st_ino]
+                for path in (root, git_dir, common) for info in [path.stat()]]
+
+    def disposable(self):
+        return bool(self.state.get("from_prep") and self.state.get("intent_file") and self.state.get("repo_path"))
+
+    def discard_worker_edits(self, wt):
+        self.check(allow_edits=True)
+        discard_changes(wt, nested=True)
+
+    def after_verification(self, update):
+        """Return whether to stop after saving a completed local verdict."""
+        if not self.state.get("worktree"):
+            return False
+        if update.get("out_of_time"):
+            self.check(timed_out=True)
+            return False
+        self.check(allow_edits=True)
+        if update.get("verified_sha") != self.head:
+            raise SetupError("Verification commit differs from the saved HEAD.")
+        wt = self.state["worktree"]
+        if self.state.get("verify_only") or not worktree_edits(wt):
+            return False
+        if not self.disposable():
+            return True
+        # Only this disposable checkout passed a clean precheck immediately before
+        # the build. Keep the reports used for platform sources and review.
+        discard_changes(wt, nested=True)
+        self.check()
+        update.setdefault("history", []).append("Restored the verified commit after build edits")
+        return False
+
+    def reserve(self, attempt, charged):
+        self.check()
+        # Only the durable copy spends the attempt now. A normal return replaces it with
+        # the node's actual charge (including quota and job-time refunds).
+        reserved = {**self.state, "attempts": attempt, "charged_attempts": charged + 1,
+                    "keep_goal_prev": bool(self.head and self.state.get("goal_sha") == self.head),
+                    "attempt_result": "unfinished", "decision": {}, "verified_sha": "", "build_ok": False,
+                    "history": [*self.state.get("history", []), f"Agent attempt {attempt}: interrupted"]}
+        self.save(state=reserved, step="verify")
+
+    def intend(self, intent, update):
+        self.check()
+        if self.head and intent.sha and intent.sha != self.head:
+            raise SetupError("Publication commit differs from the saved HEAD.")
+        self.pending = {"intent": dataclasses.asdict(intent), "update": update}
+        self.save()
+
+    def call(self):
+        if self.pending:
+            self.check()
+            return nodes.publish_intent(self.state, publish.Intent(**self.pending["intent"]),
+                                        self.pending["update"], self.lease, retry=True)
+        if self.step == "fix":
+            worker = {**self.state, "_reserve": self.reserve}
+            if self.disposable() and self.fixtures_checked:
+                worker["_discard"] = self.discard_worker_edits
+            return nodes.fix(worker)
+        if self.step in NETWORK - {"detect_target", "prepare_worktree"}:
+            return getattr(nodes, self.step)({**self.state, "_intend": self.intend, "_lease": self.lease})
+        return getattr(nodes, "finish" if self.step == "done" else self.step)(self.state)
+
+    def run(self, decision=None, *, prepare=False, log=lambda name, lines: None):
+        while self.step != "end":
+            name = self.step
+            stop_for_edits = False
+            if prepare and name == "bump_versions":
+                return
+            if name == "human_gate" and decision is None:
+                return
+            if name == "human_gate":
+                if decision["action"] != "reject":
+                    self.check()
+                update = nodes.human_gate(self.state, decision)
+                decision = None
+            else:
+                if name != "done":
+                    self.check()
+                # Later turns can inherit ignored Git fixtures from this same checkout's build.
+                if (name in ("verify", "fix") and self.disposable() and not self.state.get("verify_only")
+                        and not self.fixtures_checked):
+                    check_nested_repositories(self.state["worktree"])
+                    self.fixtures_checked = True
+                    self.save()
+                update = retried(name, self.call, 3 if name in NETWORK else 2 if name == "review" else 1)
+            if name == "bump_versions" and self.state.get("worktree"):
+                self.head = head_sha(self.state["worktree"])
+            if name == "fix" and self.state.get("worktree"):
+                if update.get("attempt_result") == "committed":
+                    self.head = update["timeline"][0]["origin"]["commit"]
+            if name == "verify":
+                stop_for_edits = self.after_verification(update)
+            if name == "review":
+                self.check()
+            for key, value in update.items():
+                if key in ("history", "timeline"):
+                    self.state.setdefault(key, []).extend(value)
+                else:
+                    self.state[key] = value
+            self.pending = None
+            self.step = ROUTES[name](self.state) if name in ROUTES else "end"
+            if name == "verify" and self.state.get("verify_only"):
+                self.state["status"] = "verify_only"
+                self.step = "end"
+            if name == "prepare_worktree":
+                self.prepared()
+            elif name != "detect_target" or self.step != "prepare_worktree":
+                self.save()
+            if name == "fix":
+                self.check()
+            log(name, update.get("history", []))
+            if stop_for_edits:
+                raise SetupError(f"Verification saved. Inspect git status in {self.state['worktree']}, "
+                                 f"preserve your edits and restore a clean checkout at {self.head}, "
+                                 f"then resume --thread {self.thread}.")

@@ -7,8 +7,8 @@ from urllib.parse import parse_qs, quote_plus, urlsplit
 
 import pytest
 import yaml
-from langgraph.checkpoint.base import empty_checkpoint
-from langgraph.checkpoint.sqlite import SqliteSaver
+from factory.graph import Runner
+from factory.snapshots import database
 
 import run
 from factory import hub, pause, publish, quota, selfeval
@@ -360,11 +360,9 @@ def test_evaluation_schema_requires_grounded_findings_or_no_finding(data):
 
 def test_checkpoint_is_read_only_and_scoped_to_its_thread(tmp_path):
     db = str(tmp_path / "factory.sqlite")
-    with SqliteSaver.from_conn_string(db) as saver:
+    with database(db) as conn:
         for thread in ("wanted", "unrelated"):
-            checkpoint = empty_checkpoint()
-            checkpoint["channel_values"] = {"history": [thread], "status": "escalated"}
-            saver.put({"configurable": {"thread_id": thread, "checkpoint_ns": ""}}, checkpoint, {}, {})
+            Runner({"history": [thread], "status": "escalated"}, "end", conn, thread).save()
     assert selfeval.checkpoint(db, "wanted")["history"] == ["wanted"]
     with pytest.raises(ValueError):
         selfeval.checkpoint(db, "unknown")
@@ -794,15 +792,14 @@ def test_stop_reason(state, outcome, stop):
 
 
 def test_checkpoint_without_a_timeline_still_evaluates_and_continues(tmp_path, monkeypatch):
-    with SqliteSaver.from_conn_string(str(tmp_path / "f.sqlite")) as saver:
-        graph = run.build_graph().compile(checkpointer=saver)
-        config = {"configurable": {"thread_id": "old", "checkpoint_ns": ""}}
-        old = empty_checkpoint()
-        old["channel_values"] = {"history": ["before"], "attempts": 1}
-        old["channel_versions"] = {"history": "1", "attempts": "1"}
-        saver.put(config, old, {"source": "loop", "step": 1, "parents": {}}, old["channel_versions"])
-        graph.update_state(config, {"timeline": [event()], "history": ["after"]}, as_node="fix")
-        values = graph.get_state(config).values
+    with database(str(tmp_path / "f.sqlite")) as db:
+        Runner({"history": ["before"], "attempts": 1}, "verify", db, "old").save()
+        runner = Runner.load(db, "old")
+        monkeypatch.setattr("factory.nodes.verify", lambda state: {"timeline": [event()], "history": ["after"],
+                                                                   "build_ok": True, "has_changes": False})
+        monkeypatch.setattr("factory.nodes.no_changes", lambda state: {})
+        runner.run()
+        values = Runner.load(db, "old").state
         assert values["history"] == ["before", "after"] and values["timeline"] == [event()]
     prompts = []
     out, path = deliver(monkeypatch, tmp_path, {"status": "escalated", "history": ["before"]},

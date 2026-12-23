@@ -153,7 +153,7 @@ def cleanup_run(tmp_path: Path, monkeypatch, bare_github):
     git(checkout, "config", "user.email", "t@t")
     monkeypatch.setenv("FACTORY_REVIEWER", "none")
     pushed = []
-    monkeypatch.setattr(publish, "_push_and_pr", lambda i, lease=None: pushed.append((i.title, i.body)) or "https://x/pull/3")
+    monkeypatch.setattr(publish, "_push_and_pr", lambda i, lease=None, **kwargs: pushed.append((i.title, i.body)) or "https://x/pull/3")
 
     def start(usages: str, agent):
         state = {"repo_path": str(checkout), "base_branch": "main", "branch": "compat-cleanup/263.1",
@@ -373,16 +373,12 @@ def test_push_refuses_a_cleanup_pr_opened_meanwhile(monkeypatch):
 
 
 def test_start_refuses_a_used_thread(tmp_path):
-    from langgraph.checkpoint.sqlite import SqliteSaver
-    from langgraph.graph import END, START, StateGraph
-    sys.path.insert(0, str(ROOT))
-    from run import thread_exists
+    from factory.graph import Runner
+    from factory.snapshots import database
+    from factory.repo_ops import SetupError
 
-    g = StateGraph(dict)
-    g.add_node("n", lambda s: {})
-    g.add_edge(START, "n")
-    g.add_edge("n", END)
-    with SqliteSaver.from_conn_string(str(tmp_path / "f.sqlite")) as saver:
-        used, new = ({"configurable": {"thread_id": t}} for t in ("used", "new"))
-        g.compile(checkpointer=saver).invoke({"x": 1}, used)
-        assert thread_exists(saver, used) and not thread_exists(saver, new)
+    with database(str(tmp_path / "f.sqlite")) as db:
+        Runner({"also_fix": ["deprecated"]}, "end", db, "used").save()
+        with pytest.raises(SetupError, match="thread has changed"):
+            Runner({}, "detect_target", db, "used").save()
+        Runner({}, "detect_target", db, "new").save()

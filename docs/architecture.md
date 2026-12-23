@@ -8,6 +8,12 @@ The graph's fields and edges are defined once, in [state.py](../factory/state.py
 
 Every edge of [graph.py](../factory/graph.py); the routing functions are in [routes.py](../factory/routes.py).
 
+`Runner.run` applies one node update at a time. History and timeline append in order.
+Other fields replace their prior values. Preparation stops before the bump and compute
+seeds a fresh runner with the prepared state. Verify-only ends after verification.
+A local gate returns control to the CLI. A saved decision continues through the same
+routes as an interactive one. See [recovery boundaries](design.md#recovery-boundaries).
+
 ```mermaid
 flowchart TD
     S([start]) --> D[detect_target]
@@ -56,16 +62,33 @@ A cleanup run (`also_fix`) uses its own branch prefix and skips only an open cle
 `resume_mode` set, it picks a paused draft instead (`_pick_paused`).
 `run.py detect` runs the same node alone: a preview of what a run would pick.
 
-**Prepare and bump.** `prepare_worktree` checks for conflicting local tracking refs before fetching
+**Prepare and bump.** `run.py` holds a per-repository OS lock across preparation and
+execution. Resume reloads the snapshot under the lock and checks the worktree root,
+Git directory and common repository against the local paths and file IDs saved by
+`Runner.prepared`. CI captures them after materialization on each machine.
+`prepare_worktree` checks for conflicting local tracking refs before fetching
 the base and, if present, the factory branch without pruning unrelated tracking refs.
+An empty worktree directory can be reused. Before removing a previous checkout, preparation
+checks ignored files too. `remove_worktree` uses the same nested repository scan as
+prepared CI, then leaves the final removal check to Git without forcing it.
+The scan checks for `.git` files and directories and for bare repositories by
+their `HEAD`, `objects` and `refs` layout regardless of the directory name.
 It makes a fresh git worktree next to the plugin repo
 (`.compat-worktrees/<repo>-[cleanup-]<build>`) from `refs/remotes/<remote>/<base>`, or, when resuming, from the paused PR's
 head, merging a moved base in. `bump_versions` widens `pluginUntilBuild` (and `platformVersion` when given)
-in `gradle.properties` and commits that.
+in `gradle.properties` and commits that. It preserves line endings and skips unchanged files.
 
 **The fix loop.** `verify` runs `./gradlew buildPlugin test verifyPlugin` (or `verify_cmd`) with the target
 in `compatFactoryTargetIde`, parses the verifier reports into `problems`, and for a cleanup run counts the
-goal usages (`goal_baseline`, `goal_prev`, `goal_count`). `fix` calls `coder_spec`, which uses the state
+goal usages (`goal_baseline`, `goal_prev`, `goal_count`). The runner checks checkout identity
+across verification and matches the verdict to the saved HEAD. After a completed build
+leaves edits, `Runner.after_verification` restores and rechecks the disposable prepared
+worktree before routing. The runner saves a successful scan for existing nested
+repositories with the checkout identity before the first verify or fix. Only this
+prepared checkout can clean new nested repositories after a build or on worker
+discard. Both paths recheck identity before cleanup and leave ignored files and
+build output alone. Local runs save the next step and stop with the files intact.
+Verify-only ends with its verdict. `fix` calls `coder_spec`, which uses the state
 and the `FACTORY_AGENT` and `FACTORY_AGENT_RETRY` settings without side effects. It selects
 `FACTORY_AGENT_RETRY` when configured and an earlier attempt exists, after a failed build or verify or
 a revise. Otherwise it selects `FACTORY_AGENT`. `fix` reads the coder's quota, downloads platform sources,
@@ -84,7 +107,10 @@ keeps the round in `review` and `reviewed_sha`. The routes then send one attempt
 `open_pr` on CI, `human_gate` locally. `routes.removal_round` ends a cleanup's removal attempts at the round.
 
 **Gate and publish.** Locally, `human_gate` interrupts with the diffstat, the round's list (`_review_lines`)
-and why CI would hold the PR (`held_reason`); `run.py resume` answers it. On CI (`auto_gate`) a
+and why CI would hold the PR (`held_reason`); `run.py resume` answers it. An explicit
+rejection at that gate goes straight to `done` without checking the remote or worktree.
+Plain resume can finish that saved rejection at `done` if no write is pending.
+On CI (`auto_gate`) a
 finished run goes straight to `open_pr`, which opens it ready or, with a `held_reason`, as a draft
 (`held_as_draft`). A local ready PR whose commit fails the guards goes from `open_pr` back to `human_gate`,
 unpublished. `open_pr` and `escalate` push the branch with a lease and open a PR (escalations as drafts); the
@@ -92,10 +118,11 @@ body comes from `_pr_body` (the round with each concern's reviewer, kind and ans
 usages removed and left, the factory log). `no_changes` pushes the `compat-checked/<build>` tag on CI. Each of
 these nodes, `pause` and `hand_over` describe their GitHub write as a `publish.Intent`, which `_publish`
 carries out ([publish.py](../factory/publish.py)) or, in a run continued from `prepare` with `--intent`, records for `run.py publish`.
+Each invocation reconciles the checked intent with GitHub before writing, including the
+first attempt in a fresh publish job.
 A run can also be split at the other end: `run.py prepare` runs the graph up to `bump_versions` and leaves
-a record and a bundle, and `start --from-prep` seeds a new thread with that state
-(`update_state(..., as_node="prepare_worktree")`), so the graph's own route continues it
-([prep.py](../factory/prep.py)).
+a record and a bundle. `start --from-prep` restores the prepared state with the new checkout paths
+and starts at the bump ([prep.py](../factory/prep.py)).
 
 **Agent selection.** [providers.py](../factory/providers.py) validates the hub dispatch and repository
 settings in `plugins`. The reusable workflows read the caller's event and variables in `roles` and
@@ -112,7 +139,9 @@ For custom commands or missing role data it collects all known credentials.
 ([pause.py](../factory/pause.py)). A later run's `detect_target` restores the run state from that block,
 `prepare_worktree` checks the head is the factory's last push and drops the restored round when its commit
 left the branch or a base merge came in (`_drop_round`), and the normal flow continues. Publishing a
-resumed PR goes through `publish._publish_resumed`, ordered so a crash at any step leaves it resumable. A resumed
+resumed PR goes through `publish._publish_resumed`, ordered so a crash at any step leaves it resumable.
+`publish.checked` takes the original body from preparation. Retries compare the live
+body against that version and the pending and final updates derived from it. A resumed
 draft the factory can't continue goes to `hand_over`.
 
 **Run retrospective.** After the graph stops, `run.py retro` reads the thread's SQLite checkpoint
@@ -147,7 +176,8 @@ bundle or extra permission is needed. Both evaluators check citations against th
 
 | File | Responsibility | Side effects |
 |---|---|---|
-| [graph.py](../factory/graph.py) | Wires nodes and edges; retry policies for network-bound nodes | none |
+| [graph.py](../factory/graph.py) | Sequential runner, retries, checkout checks and attempt reservations | git reads, prepared worktree cleanup and snapshots |
+| [snapshots.py](../factory/snapshots.py) | Checkout lock and versioned JSON snapshot per thread with a revision check | disk, SQLite |
 | [routes.py](../factory/routes.py) | Edge routing as pure functions of state; attempt budget, the round's answer and held concerns | none |
 | [state.py](../factory/state.py) | `FactoryState`: inputs, working state, `history` (append-only) | none |
 | [nodes.py](../factory/nodes.py) | The graph's nodes, in flow order; PR bodies, titles and the publish intents | git, gh, Gradle, agents |
@@ -170,7 +200,6 @@ bundle or extra permission is needed. Both evaluators check citations against th
 | [.github/workflows/compat-factory.yml](../.github/workflows/compat-factory.yml) | The hub (off until `FACTORY_HUB_ENABLED`): reads `plugins.yml`, runs each plugin through the public repository's `compat-plugin.yml` pinned by commit, whose jobs fetch the factory at that file's commit | |
 | [.github/workflows/compat-plugin.yml](../.github/workflows/compat-plugin.yml) | One plugin in the hub: `prepare` (App token), optional `codex-login`, then `compute` (no GitHub access) and `publish` (App token) | |
 | [.github/workflows/compat-evaluate.yml](../.github/workflows/compat-evaluate.yml) | Closed PR evaluation for one plugin: `gather` (read-only App token + hub `actions: read`), `evaluate` (AI logins, no GitHub access), `comment` (`issues: write`, `pull-requests: write`, no AI login) | |
-| [langgraph.json](../langgraph.json) | The graph for `langgraph dev` and LangSmith Deployment | |
 | [requirements.lock](../requirements.lock) | CI's Python packages: exact versions with hashes ([operations](operations.md#bump-pinned-versions)) | |
 
 ## Files the coder writes

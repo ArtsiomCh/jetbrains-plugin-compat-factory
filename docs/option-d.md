@@ -1,0 +1,80 @@
+# Option D implementation plan
+
+Keep this checklist current during implementation. At each batch boundary compare the
+diff to the acceptance checks, report progress and any deviation, update design and
+architecture documentation and record the decision in history. Check off a batch only
+after its tests and independent review. Keep the deployed workflow pinned until cutover.
+
+## 1. Replace the execution engine (complete)
+
+- [x] Record the scope and recovery contract here.
+- [x] Capture routing, retry, append-only history and timeline, CLI output and gate behavior.
+- [x] Run the existing nodes and routes in Python. Preserve detect, prepare, seed from the
+  prepared bundle, verify-only, local approval and resume, unattended runs, publication
+  and read-only retro. Remove LangGraph, Studio, their configuration and dependencies.
+- [x] Persist the snapshot described below. Exercise stale approval, interrupted workers,
+  charges and refunds, post-push recovery and a controlled pause.
+- [x] Update the operator, architecture and design documentation and decision history.
+- [x] Pass the full offline suite on the combined changes. All 1,241 tests passed on
+  2026-12-23 after the bare repository and interrupted rejection fixes.
+- [x] Address first review findings on checkout exclusion, verifier leftovers, pinned
+  comparisons, interrupted cleanup, paused PR ownership and file preservation.
+- [x] Restore the verified commit after completed prepared builds leave edits, preserve
+  local files and verdicts, and test the worker and published branch against a bare remote.
+- [x] Pin local checkout identity, guard successive same-commit pauses, recognize
+  checked first-pause reruns and isolate nested fixture cleanup to prepared CI.
+- [x] Check for pre-existing repositories once per prepared checkout. Exercise
+  ignored and build fixtures through a worker commit, re-verification and publication,
+  and discard unignored fixtures from a stopped worker.
+- [x] Preserve nested repositories under ignored build output on repeat local
+  preparation. Allow explicit rejection of a pending gate after worktree loss and
+  keep checkout checks for other actions.
+- [x] Protect bare repositories in both scans, recover an interrupted rejection
+  without a checkout and document manual inspection after a first-pause label failure.
+- [x] Fresh Claude and Codex focused rechecks passed on the combined fixes.
+
+### Recovery contract
+
+Keep one versioned SQLite snapshot per thread and replace it atomically. Include the
+next step, state, expected checkout identity and commit, budgets, gate and outstanding
+publication details. Save after preparation and each completed worker commit (verification
+pending), verification, review, at approval and pause, and around publication. Reserve
+an attempt durably before launching a worker. Apply existing charge and refund rules
+when it returns. An interrupted attempt stays reserved.
+
+Resume only from a known boundary. Preserve unknown edits and unexpected HEADs and
+stop for inspection. Never carry verification, review or approval across a changed
+commit. Before retrying a write reconcile the remote branch, PR or tag with the intent.
+Continue controlled CI pauses through the existing paused draft and metadata. Losing
+an ephemeral runner abruptly loses unpublished work. Ordinary logs and transcripts
+support retro. There is no action journal, session table, exact replay, partial worktree
+reconstruction or database conversion. Finish old local threads with their original
+version and start new threads in a fresh database.
+
+## Remaining batches
+
+- [ ] **2. Provider sessions.** Add `FACTORY_ORCHESTRATOR=vendor:model:effort`. Inherit
+  the native coder by default, require an explicit selection for a custom coder and use
+  Astra medium for the hub. Implement schema-constrained resumed Claude and Codex CLI
+  sessions. Pinned two-turn Windows probes passed. Keep optional IDs local and rebuild
+  from compact state on loss. Test inheritance, invalid settings and lost sessions.
+- [ ] **3. Bounded decisions.** Validate JSON for inspect, consult, grill, implement,
+  review, revise, finish and escalate in Python. Automatically verify changes. Isolate
+  the coordinator from shell and publication authority. Test invalid actions and attempts
+  to bypass verification, guards or publication checks. Confirm Codex command isolation
+  before activation. Pinned Windows feature listing still shows `unified_exec` enabled
+  when explicitly disabled, even though `shell_tool` switches off.
+- [ ] **4. Consultation and implementation.** Use independent blind consultants, grill
+  consequential designs and dispatch fresh workers with scoped tasks. Test isolation
+  and that workers receive the approved scope and relevant evidence.
+- [ ] **5. Review.** Use fresh reviewers and track accepted, rejected, duplicate, defer
+  and escalate dispositions. Allow one focused recheck. Exercise cleanup progress,
+  unresolved concerns, draft guards and escalation.
+- [ ] **6. Operational limits.** Enforce 15 decisions, two consults, one grill, existing
+  attempt caps, one correction and two no-progress turns. Test quota and time exits,
+  CI isolation, retro metrics and security boundaries. Repeat pinned probes on Linux
+  and test handoffs across runners.
+- [ ] **7. Validate and cut over once.** Compare outcomes with representative existing
+  runs, verify the rollback procedure and complete independent review. Move hub pins
+  last under separate approval, preserve the schedule and retain the previous working
+  pins for rollback.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the factory locally with a SQLite checkpointer, so a paused run can be resumed later.
+"""Run the factory locally with a SQLite snapshot, so a paused run can be resumed later.
 
   python run.py start  --repo ../my-plugin   # use the GitHub default branch, detect latest IDE, ask at the gate
   python run.py start  --repo ../my-plugin --remote private --base main   # override both choices
@@ -29,18 +29,13 @@ import os
 import re
 import shlex
 import sys
-import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.types import Command
-
-from factory import prep, providers, publish, selfeval, transcripts
+from factory import nodes, prep, providers, publish, selfeval, snapshots, transcripts
 from factory.agents import SAME_VENDOR_REVIEW_NOTE, reviewer_spec, same_vendor_review
-from factory.graph import build_graph, transient
+from factory.graph import Runner, retried
 from factory.nodes import detect_target, worktree_path
 from factory.repo_ops import (CLEANUP_KINDS, TRANSCRIPTS_ENV, SetupError, check_remote, select_remote, has_blocking,
                               parse_also_fix, sh)
@@ -73,29 +68,15 @@ def log(node: str, lines) -> None:
         print(f"[{node}] {transcripts.redact(line, secrets)}")
 
 
-def thread_exists(saver, config) -> bool:
-    """A start on a used thread would merge into its old values: input fields left out (also_fix,
-    the goal counts) keep their previous values, so a plain start could run as a cleanup."""
-    return saver.get_tuple(config) is not None
-
-
-def drive(graph, inp, config, interactive: bool) -> str | None:
+def drive(runner, decision, interactive: bool) -> str | None:
     """Returns the final status, the verify-only verdict, or None while paused at the gate."""
-    thread = config["configurable"]["thread_id"]
+    thread = runner.thread
     while True:
-        paused = None
-        for chunk in graph.stream(inp, config, stream_mode="updates"):
-            for node, update in chunk.items():
-                if node == "__interrupt__":
-                    if update:  # empty for a static breakpoint (--verify-only), handled below
-                        paused = update[0].value
-                    continue
-                log(node, (update or {}).get("history", []))
-        if paused is None:
-            snap = graph.get_state(config)
-            final = snap.values
-            if snap.next:  # stopped at the --verify-only breakpoint
-                print("\n=== Verify only: stopped before", ", ".join(snap.next), "===")
+        runner.run(decision, log=log)
+        if runner.step == "end":
+            final = runner.state
+            if final.get("status") == "verify_only":
+                print("\n=== Verify only: stopped after verify ===")
                 for p in final.get("problems", []):
                     print(transcripts.redact(f"\n[{p['kind']}] {p['source']}\n{p['text']}"))
                 ok = final.get("build_ok") and not has_blocking(final.get("problems", []))  # as routes.after_verify
@@ -107,6 +88,7 @@ def drive(graph, inp, config, interactive: bool) -> str | None:
             step_output({"status": final.get("status", ""), "pr_url": final.get("pr_url", "")})
             return final.get("status")
 
+        paused = nodes.gate_prompt(runner.state)
         print("\n=== Waiting for you ===\n" + json.dumps(transcripts.redact_data(paused), indent=2, default=str))
         if refusal := paused.get("publish_refused"):
             print(f"\nFix the branch or restore the destination, then: python run.py resume --thread {thread} --action approve")
@@ -117,11 +99,11 @@ def drive(graph, inp, config, interactive: bool) -> str | None:
             return None
         action = input(f"{' / '.join(GATE_ACTIONS)} > ").strip() or "reject"
         note = input("note for the agent > ").strip() if action == "revise" else ""
-        inp = Command(resume={"action": action, "note": note})
+        decision = {"action": action, "note": note}
 
 
-def drive_local(graph, inp, config, interactive: bool, db: str, value: str) -> str | None:
-    thread = config["configurable"]["thread_id"]
+def drive_local(runner, decision, interactive: bool, db: str, value: str) -> str | None:
+    thread = runner.thread
     out = selfeval.local_dir(db, thread)
     previous = os.environ.get(TRANSCRIPTS_ENV)
     evidence = Path(previous) if previous else out / "transcripts"
@@ -129,7 +111,7 @@ def drive_local(graph, inp, config, interactive: bool, db: str, value: str) -> s
     try:
         if value != "off" and previous is None:
             os.environ[TRANSCRIPTS_ENV] = str(evidence.resolve())
-        status = drive(graph, inp, config, interactive)
+        status = drive(runner, decision, interactive)
         outcome = status or ""
         return status
     except (KeyboardInterrupt, EOFError):
@@ -142,21 +124,8 @@ def drive_local(graph, inp, config, interactive: bool, db: str, value: str) -> s
         if previous is None:
             os.environ.pop(TRANSCRIPTS_ENV, None)
         if outcome and outcome != publish.REFUSED and value != "off":
-            selfeval.deliver(lambda: graph.get_state(config).values, out, tree=FACTORY_TREE, outcome=outcome,
+            selfeval.deliver(lambda: runner.state, out, tree=FACTORY_TREE, outcome=outcome,
                              setting_override=value, evidence=evidence)
-
-
-def retried(name: str, call, attempts: int = 3, wait: float = 5.0):
-    """The graph's NET_RETRY, for a node's work called outside the graph."""
-    for attempt in range(1, attempts + 1):
-        try:
-            return call()
-        except Exception as e:
-            if attempt == attempts or not transient(e):
-                raise
-            print(transcripts.redact(f"[{name}] attempt {attempt} failed ({type(e).__name__}: {e}); retrying"))
-            time.sleep(wait * attempt)
-    raise AssertionError("unreachable")
 
 
 def detect(inp: dict, attempts: int = 3, wait: float = 5.0) -> bool:
@@ -185,7 +154,8 @@ def publish_recorded(path: str, prep_dir: Path, bundle: Path, repo: Path, attemp
     prep.materialize(record, prep_dir, repo.resolve(), None)
     # No bundle for a write that pushes no commit (a tag, a hand-over).
     intent, lease = publish.checked(intent, record, repo.resolve(), bundle if bundle.exists() else None)
-    update = retried("publish", lambda: publish.execute(intent, lease), attempts, wait)
+    # The first call in a rerun may follow a successful write by an earlier job.
+    update = retried("publish", lambda: publish.reconcile(intent, lease), attempts, wait)
     log("publish", update["history"])
     print(f"\nstatus={update['status']} pr={update.get('pr_url', '-')}")
     step_output({"status": update["status"], "pr_url": update.get("pr_url", "")})
@@ -199,14 +169,9 @@ def prepare_run(inp: dict, out: Path, verify_only: bool) -> str:
     out = out.resolve()  # git writes the bundle from the plugin's directory
     (out / prep.RECORD).unlink(missing_ok=True)  # an earlier run's must not be continued for this one
     prep.check_full_history(Path(inp["repo_path"]))
-    graph = build_graph().compile(checkpointer=MemorySaver(), interrupt_before=["bump_versions"])
-    config = {"configurable": {"thread_id": "prepare"}}
-    for chunk in graph.stream(inp, config, stream_mode="updates"):
-        for node, update in chunk.items():
-            if node != "__interrupt__":
-                log(node, (update or {}).get("history", []))
-    snap = graph.get_state(config)
-    values, work = snap.values, tuple(snap.next) == ("bump_versions",)
+    runner = Runner(inp)
+    runner.run(prepare=True, log=log)
+    values, work = runner.state, runner.step == "bump_versions"
     if work:
         prep.write(values, out, verify_only)
     status = "prepared" if work else values.get("status", "")
@@ -219,16 +184,15 @@ def prepare_run(inp: dict, out: Path, verify_only: bool) -> str:
     return status
 
 
-def seed(graph, config, record: dict, prep_dir: Path, repo: Path, options: dict) -> None:
-    """A new thread that starts where `prepare` stopped: as if prepare_worktree had just run here, so the
-    graph's own route takes it on to bump_versions. No checkpoint is copied: it holds the other
-    runner's paths."""
+def seed(runner, record: dict, prep_dir: Path, repo: Path, options: dict) -> None:
+    """Continue on this machine with new checkout paths and the prepared history."""
     state = record["state"]
     wt = worktree_path(state, repo)
     prep.materialize(record, prep_dir, repo, wt)
-    graph.update_state(config, {**state, **options, "repo_path": str(repo), "worktree": str(wt),
-                                "history": [*state.get("history", []), f"Continued from the prepared run in {wt.name}"]},
-                       as_node="prepare_worktree")
+    runner.state = {**state, **options, "repo_path": str(repo), "worktree": str(wt), "from_prep": True,
+                    "history": [*state.get("history", []), f"Continued from the prepared run in {wt.name}"]}
+    runner.step = "bump_versions"
+    runner.prepared()
 
 
 def refusal_line(e: Exception) -> str:
@@ -347,7 +311,7 @@ def main() -> int:
 
     r = sub.add_parser("resume")
     r.add_argument("--thread", required=True)
-    r.add_argument("--action", required=True, choices=GATE_ACTIONS)
+    r.add_argument("--action", choices=GATE_ACTIONS, help="only for a pending human gate")
     r.add_argument("--note", default="")
 
     retro = sub.add_parser("retro")
@@ -438,16 +402,16 @@ def main() -> int:
         return 0
     if args.cmd == "prepare":
         # detect_target's run_id travels in the record: the continuing run's write is this run's.
-        prepare_run(target_input(args), Path(args.out), args.verify_only)
+        with snapshots.checkout_lock(args.repo):
+            prepare_run(target_input(args), Path(args.out), args.verify_only)
         return 0
     if args.cmd == "publish":
         publish_recorded(args.intent, Path(args.prep), Path(args.bundle), Path(args.repo))
         return 0
-    with SqliteSaver.from_conn_string(args.db) as saver:
-        graph = build_graph().compile(checkpointer=saver,
-                                      interrupt_after=["verify"] if verify_only else None)
-
+    with snapshots.database(args.db) as db, ExitStack() as locks:
+        decision = None
         if args.cmd == "start":
+            locks.enter_context(snapshots.checkout_lock(args.repo))
             options = {"max_fix_attempts": args.max_fix_attempts, "auto_gate": args.auto_gate,
                        "self_eval": value, "verify_only": verify_only, "agent_roles": roles,
                        "custom_coder": bool(os.environ.get("FACTORY_AGENT_CMD"))}
@@ -455,8 +419,10 @@ def main() -> int:
                 options["platform_version"] = args.platform_version
             if args.verify_cmd:
                 options["verify_cmd"] = shlex.split(args.verify_cmd, posix=os.name != "nt")
-            config = {"configurable": {"thread_id": args.thread or f"compat-{uuid.uuid4().hex[:8]}"}}
-            if thread_exists(saver, config):
+            thread = args.thread or f"compat-{uuid.uuid4().hex[:8]}"
+            runner = Runner({}, db=db, thread=thread)
+            print(f"thread={thread}")
+            if db.execute("SELECT 1 FROM runs WHERE thread=?", (thread,)).fetchone():
                 ap.error(f"thread {args.thread} already has a run; use `resume`, or start without --thread")
             if args.intent:
                 # An earlier run's write must not be published for this one, which may end without any.
@@ -465,40 +431,49 @@ def main() -> int:
                 result_bundle(args.intent).unlink(missing_ok=True)
                 options["intent_file"] = str(Path(args.intent).resolve())
             if record:
-                seed(graph, config, record, Path(args.from_prep), Path(args.repo).resolve(), options)
-                inp = None
+                seed(runner, record, Path(args.from_prep), Path(args.repo).resolve(), options)
             else:
-                inp = {**target_input(args), **options, "history": []}
+                runner.state = {**target_input(args), **options, "history": []}
             interactive = not (args.no_wait or args.auto_gate)
-            if record or verify_only:
-                status = drive(graph, inp, config, interactive)
-            else:
-                status = drive_local(graph, inp, config, interactive, args.db, value)
-            if record and status == publish.PENDING:
-                bundle_result(Path(args.intent), Path(args.repo).resolve())
         else:
-            config = {"configurable": {"thread_id": args.thread}}
-            if not thread_exists(saver, config):
-                raise SetupError(f"No run with thread {args.thread} in {args.db}")
-            state = graph.get_state(config).values
-            if saved := state.get("agent_roles"):
+            runner = Runner.load(db, args.thread)
+            if repo := runner.state.get("repo_path"):
+                locks.enter_context(snapshots.checkout_lock(repo))
+                # Another process may have finished between discovery and acquisition.
+                runner = Runner.load(db, args.thread)
+            state = runner.state
+            if runner.step == "end":
+                raise SetupError("This run has already finished.")
+            if args.action:
+                if runner.step != "human_gate" or runner.pending:
+                    raise SetupError("No pending human gate. Omit --action to recover the interrupted run.")
+                decision = {"action": args.action, "note": args.note}
+            # A crash can leave only finish() to record the saved rejection.
+            rejecting = args.action == "reject" or (
+                runner.step == "done" and runner.pending is None and state.get("status") == "running"
+                and (state.get("decision") or {}).get("action") == "reject")
+            if not rejecting and (saved := state.get("agent_roles")):
                 # Never checkpoint or execute command text from a checkpoint.
                 if state.get("custom_coder") and not os.environ.get("FACTORY_AGENT_CMD"):
                     ap.error("resume requires the original FACTORY_AGENT_CMD")
                 if not state.get("custom_coder"):
                     os.environ.pop("FACTORY_AGENT_CMD", None)
                 os.environ.update({key: saved[key] for key in providers.ROLES})
-            if repo := state.get("repo_path"):
+            if not rejecting and (repo := state.get("repo_path")):
                 with _remote_preflight():
                     check_remote(repo, state.get("remote") or "origin", state.get("remote_identity") or "",
                                  state.get("repo_url"))
-            inp = Command(resume={"action": args.action, "note": args.note})
+            if not rejecting and state.get("worktree") and runner.checkout_identity() != runner.identity:
+                raise SetupError("Checkout identity changed. Restore the original checkout or start a new run.")
+            interactive = True
             value = state.get("self_eval", os.environ.get(selfeval.SETTING) or "auto")
             os.environ[selfeval.SETTING] = value
-            if state.get("verify_only") or state.get("intent_file"):
-                status = drive(graph, inp, config, interactive=True)
-            else:
-                status = drive_local(graph, inp, config, True, args.db, value)
+        if runner.state.get("verify_only") or runner.state.get("intent_file") or record:
+            status = drive(runner, decision, interactive)
+        else:
+            status = drive_local(runner, decision, interactive, args.db, value)
+        if status == publish.PENDING:
+            bundle_result(Path(runner.state["intent_file"]), Path(runner.state["repo_path"]))
     if status == publish.REFUSED:  # as an uncaught publish.Refused, so scripts see the refusal
         return 2
     return 1 if status in FAILED_STATUSES else 0

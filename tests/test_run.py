@@ -58,7 +58,7 @@ def test_resuming_needs_the_auto_gate(monkeypatch, extra):
 def test_detect_and_start_decide_on_the_same_input(monkeypatch, tmp_path):
     seen = {}
     monkeypatch.setattr(run, "detect_target", lambda inp: seen.setdefault("detect", inp) and {"history": []})
-    monkeypatch.setattr(run, "drive", lambda graph, inp, config, interactive: seen.setdefault("start", inp) and "done")
+    monkeypatch.setattr(run, "drive", lambda runner, decision, interactive: seen.setdefault("start", runner.state) and "done")
     monkeypatch.setattr(sys, "argv", ["run.py", "detect", *ARGS])
     run.main()
     monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", *ARGS, "--auto-gate"])
@@ -93,14 +93,10 @@ def test_detect_retries_a_transient_failure(monkeypatch):
     ([{"kind": "unverified", "text": "u", "source": "verifier"}], True, "verify_problems", 1),
 ])
 def test_verify_only_fails_on_blocking_problems(monkeypatch, tmp_path, capsys, problems, build_ok, status, rc):
-    class Graph:  # paused at the verify-only breakpoint
-        def stream(self, inp, config, stream_mode):
-            return iter([{"verify": {"history": []}}])
-
-        def get_state(self, config):
-            return type("Snap", (), {"next": ("fix",), "values": {"problems": problems, "build_ok": build_ok}})()
-
-    monkeypatch.setattr(run, "build_graph", lambda: type("B", (), {"compile": lambda self, **kw: Graph()})())
+    monkeypatch.setattr(run.nodes, "detect_target", lambda state: {"status": "running"})
+    monkeypatch.setattr(run.nodes, "prepare_worktree", lambda state: {})
+    monkeypatch.setattr(run.nodes, "bump_versions", lambda state: {})
+    monkeypatch.setattr(run.nodes, "verify", lambda state: {"problems": problems, "build_ok": build_ok})
     out = tmp_path / "github_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", *ARGS, "--verify-only"])
@@ -115,14 +111,8 @@ def test_verify_only_fails_on_blocking_problems(monkeypatch, tmp_path, capsys, p
     ({"status": "already_handled"}, "status=already_handled\npr_url=\n"),
 ])
 def test_start_writes_the_status_and_pr_to_the_step_output(monkeypatch, tmp_path, values, expected):
-    class Graph:
-        def stream(self, inp, config, stream_mode):
-            return iter([{"open_pr": {"history": []}}])
-
-        def get_state(self, config):
-            return type("Snap", (), {"next": (), "values": values})()
-
-    monkeypatch.setattr(run, "build_graph", lambda: type("B", (), {"compile": lambda self, **kw: Graph()})())
+    monkeypatch.setattr(run.nodes, "detect_target", lambda state: {"status": "already_handled"})
+    monkeypatch.setattr(run.nodes, "finish", lambda state: values)
     out = tmp_path / "github_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(out))
     monkeypatch.setattr(sys, "argv", ["run.py", "--db", str(tmp_path / "f.sqlite"), "start", *ARGS,

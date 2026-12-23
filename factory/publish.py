@@ -50,12 +50,13 @@ class Intent:
     title: str = ""
     body: str = ""
     draft: bool = False
-    label: str = ""         # pr: added once it's open (a first pause), then the title and body again
+    label: str = ""         # pr: added only on creation (a first pause)
     label_text: str = ""
     cleanup: bool = False   # pr: a cleanup PR someone opened meanwhile is refused
     number: int = 0         # resumed, hand_over
     url: str = ""
     lease: str = ""         # resumed, hand_over: the PR head the run started from
+    prior_body: str = ""    # the same head can be paused again with a later review
     op: str = ""            # the run's id: in a resumed or hand-over write's done marker (done_marker); every
                             # recorded write has it, and checked() takes only the prepared run's
     block: str | None = None  # resumed: the state block to leave; None ends the pause (the label goes)
@@ -68,6 +69,7 @@ class Intent:
     # For the provenance marker only; load() takes them from STATS_FILE, never from the intent itself.
     review_rounds: int | None = None
     stop: str = ""
+    pinned_base: str = ""
 
 
 # Paused fields that come from the PR's own block at publish time, not from the run.
@@ -237,7 +239,7 @@ def _pr_body(i: Intent, block: str | None) -> str:
     marker = ""
     try:
         if i.op:
-            base = rev(i.worktree, f"refs/remotes/{current_remote()}/{i.base}")
+            base = i.pinned_base or rev(i.worktree, f"refs/remotes/{current_remote()}/{i.base}")
             marker = Provenance(base, i.sha, factory_sha(), i.op, i.attempts, mode, i.branch.split("/", 1)[1],
                                 _run_number("GITHUB_RUN_ID"), _run_number("GITHUB_RUN_ATTEMPT"), i.review_rounds,
                                 i.stop).render()
@@ -258,7 +260,45 @@ def status(i: Intent) -> str:
     return {"hand_over": "handed_over", "tag": "already_compatible"}[i.kind]
 
 
-def execute(i: Intent, lease: str | None = None) -> dict:
+def reconcile(i: Intent, lease: str | None) -> dict:
+    """After an uncertain push, reuse only the original lease or this intent's exact result."""
+    if i.kind in ("pr", "tag"):
+        if problem := _invalid(i):
+            raise Refused(f"not a factory write: {problem}")
+        ref = f"refs/heads/{i.branch}" if i.kind == "pr" else f"refs/tags/{i.tag}"
+        out = sh_stdout(["git", "ls-remote", "--refs", current_remote(), ref], cwd=i.worktree, timeout=300)
+        tip = next((line.split()[0] for line in out.splitlines() if line.endswith("\t" + ref)), "")
+        if i.kind == "tag":
+            if tip == i.sha:
+                return {"status": status(i), "history": [i.done]}
+            if tip:
+                raise Refused(f"Remote {ref} points at another commit")
+        else:
+            if tip not in (lease or "", i.sha):
+                raise RuntimeError(f"Push rejected: remote {ref} changed since preparation")
+            matching = []
+            for pr in head_prs(i.branch, i.worktree, "all"):
+                if pr.get("isCrossRepository") or pr["headRefName"] != i.branch:
+                    continue
+                if pr["headRefOid"] != i.sha:
+                    continue
+                if pr.get("state") in ("CLOSED", "MERGED"):
+                    return {"status": "already_handled", "history": [f"PR {pr['url']} already closed"]}
+                if pr.get("baseRefName", i.base) != i.base or tip != i.sha:
+                    raise Refused(f"PR {pr['url']} no longer matches the saved write")
+                matching.append(pr)
+            if i.label and matching:
+                return _existing_pause(_initial_pr(i), matching)
+            return execute(i, lease, pushed=tip == i.sha)
+    return execute(i, lease)
+
+
+def _initial_pr(i: Intent) -> Intent:
+    pause = pause_mod.BLOCK.search(i.body) if i.label else None
+    return replace(i, body=_pr_body(i, pause.group(0).strip() if pause else None))
+
+
+def execute(i: Intent, lease: str | None = None, *, pushed: bool = False) -> dict:
     """The node's update: status, pr_url and the log line. Idempotent, so NET_RETRY (or `run.py publish`'s
     own retry) can repeat it after any step succeeded. lease: a new PR branch's expected tip ("" = must
     not exist), from a prepared run (checked()); None leaves it to the fetched <remote>/<branch>."""
@@ -276,15 +316,14 @@ def execute(i: Intent, lease: str | None = None) -> dict:
                     "history": [f"PR {i.url} is no longer the factory's paused draft; left as it is"]}
         url = i.url
     elif i.kind == "pr":
-        pause = pause_mod.BLOCK.search(i.body) if i.label else None
-        i = replace(i, body=_pr_body(i, pause.group(0).strip() if pause else None))
-        url = _push_and_pr(i, lease)
+        i = _initial_pr(i)
+        result = _push_and_pr(i, lease, pushed=pushed)
+        if isinstance(result, dict):
+            return result
+        url = result
         if i.label:
-            # At once: unlabelled, the draft would only mark its build handled, and no run would pick it
-            # up. A crash between the two calls leaves a draft titled [paused] to label by hand.
             number = int(url.rstrip("/").rsplit("/", 1)[1])
             add_label(number, i.worktree, i.label, i.label_text)
-            update_pr(number, i.worktree, title=i.title, body=i.body)  # when _push_and_pr found it (a retry)
     else:
         try:
             url = _publish_resumed(i)
@@ -300,6 +339,8 @@ def _hand_over(i: Intent) -> bool:
     leaves a commented draft the next run may resume."""
     pr, marker = pr_view(i.number, i.worktree), done_marker(i.op)
     labelled = pr["state"] == "OPEN" and has_label(pr, pause_mod.LABEL)
+    if labelled and (pr.get("body") or "").replace("\r\n", "\n") != i.prior_body:
+        return False
     if not (labelled and pr.get("isDraft") and pr.get("headRefOid") == i.lease):
         if marker not in comments_text(i.number, i.worktree):
             return False
@@ -317,24 +358,71 @@ def _branch_prs(i: Intent) -> list[dict]:
     return [p for p in head_prs(i.branch, i.worktree) if p["headRefName"] == i.branch and not p.get("isCrossRepository")]
 
 
-def _push_and_pr(i: Intent, lease: str | None = None) -> str:
+def _retry_body(expected_body: str, actual: str, *, first_pause=False) -> str:
+    try:
+        marker = parse_provenance(actual)
+        expected = parse_provenance(expected_body)
+        if (marker.run_id == expected.run_id and expected.github_run_id
+                and marker.github_run_id == expected.github_run_id
+                and expected.github_run_attempt and marker.github_run_attempt):
+            original = replace(expected, github_run_attempt=marker.github_run_attempt)
+            expected_body = expected_body.replace(expected.render(), original.render(), 1)
+            if first_pause and pause_mod.BLOCK.search(expected_body):
+                stamp = pause_mod.parse(actual).paused_at
+                if type(stamp) not in (float, int) or not 0 < stamp <= pause_mod.now():
+                    return ""
+                block = replace(pause_mod.parse(expected_body), paused_at=stamp)
+                expected_body = expected_body.replace(_block_of(expected_body), pause_mod.render(block), 1)
+    except ValueError:
+        pass  # Without valid provenance only an exact match can succeed.
+    return expected_body
+
+
+def _existing_pause(i: Intent, prs: list[dict]) -> dict:
+    # A crash before labelling and a maintainer removing the label look identical.
+    if len(prs) != 1:
+        raise Refused(f"Ambiguous paused PRs from {i.branch}")
+    pr = pr_view(prs[0]["number"], i.worktree)
+    try:
+        actual = (pr.get("body") or "").replace("\r\n", "\n")
+        marker = parse_provenance(actual)
+    except ValueError as error:
+        raise Refused("Cannot identify the paused PR's operation") from error
+    body = _retry_body(i.body.replace("\r\n", "\n"), actual, first_pause=True)
+    if (pr.get("state") != "OPEN" or pr.get("isDraft") is not True or not has_label(pr, i.label)
+            or pr.get("headRefName") != i.branch or pr.get("headRefOid") != i.sha
+            or pr.get("baseRefName") != i.base or marker.run_id != i.op
+            or pr.get("title") != i.title or actual != body):
+        raise Refused(f"Paused PR from {i.branch} no longer matches the saved write")
+    url = pr["url"]
+    return {"pr_url": url, "status": status(i), "history": [i.done.replace("{url}", url)]}
+
+
+def _push_and_pr(i: Intent, lease: str | None = None, *, pushed: bool = False) -> str | dict:
     wt = i.worktree
     # detect_target's open-PR check may be hours old (another run, a PR reopened while this one waited
     # at the gate), and the lease below accepts a tip fetched after that PR's push. A PR at our own
     # commit is this write's earlier attempt (a retry), not someone else's.
-    if theirs := [p for p in _branch_prs(i) if p.get("headRefOid") != i.sha]:
+    prs = _branch_prs(i)
+    if i.label and prs:
+        return _existing_pause(i, prs)
+    if theirs := [p for p in prs if p.get("headRefOid") != i.sha]:
         raise RuntimeError(f"PR {theirs[0]['url']} from {i.branch} was opened while this run worked; "
                            "not overwriting it")
     # The lease: a branch left by a run that died before opening its PR is factory-owned (detect_target
     # found no PR for it) and is replaced; the lease still refuses if the branch moved since
     # prepare_worktree's fetch (<remote>/<branch>, or none). The recorded commit, not whatever HEAD is now.
     # 5 min, not sh's hour: the job's time guard leaves budget.PUBLISH for the push and the PR calls.
-    if lease is None:
-        lease = rev(wt, f"refs/remotes/{current_remote()}/{i.branch}")
-    expect = f"refs/heads/{i.branch}:{lease}"
-    sh(["git", "push", "--no-follow-tags", f"--force-with-lease={expect}", current_remote(),
-        f"{i.sha}:refs/heads/{i.branch}"], cwd=wt, check=True, timeout=300)
-    if existing := [p for p in _branch_prs(i) if p.get("baseRefName", i.base) == i.base]:
+    if not pushed:
+        if lease is None:
+            lease = rev(wt, f"refs/remotes/{current_remote()}/{i.branch}")
+        expect = f"refs/heads/{i.branch}:{lease}"
+        sh(["git", "push", "--no-follow-tags", f"--force-with-lease={expect}", current_remote(),
+            f"{i.sha}:refs/heads/{i.branch}"], cwd=wt, check=True, timeout=300)
+    prs = _branch_prs(i)
+    if i.label and prs:
+        return _existing_pause(i, prs)
+    if existing := [p for p in prs if p.get("baseRefName", i.base) == i.base]:
         return existing[0]["url"]
     # The body on stdin: a failed call's error shows its command line, which the log would then show
     # (a run's text must not reach workflow commands), and Windows limits a command line to 32k.
@@ -367,8 +455,18 @@ def _publish_resumed(i: Intent) -> str:
     pr = pr_view(number, wt)
     remote = pr["headRefOid"]
     done = done_marker(i.op)
+    actual = (pr.get("body") or "").replace("\r\n", "\n")
+    try:
+        prior = pause_mod.parse(i.prior_body)
+    except ValueError as e:
+        raise NotOurs(f"PR {pr['url']} has no saved pause to resume") from e
+    pending = pause_mod.with_block(i.prior_body, _progress_block(i, prior, i.lease, local))
+    body = _pr_body(i, i.block or _progress_block(i, prior, local)).replace("\r\n", "\n")
+    if i.block is None:
+        body += f"\n\n{done}"
+    result = remote == local and actual == _retry_body(body, actual) and pr.get("title") == i.title
     if (i.block is None and pr["state"] == "OPEN" and not has_label(pr, pause_mod.LABEL)
-            and done in (pr.get("body") or "") and remote == local and pr.get("baseRefName") == i.base
+            and result and pr.get("baseRefName") == i.base
             and not (i.ready and pr.get("isDraft"))):
         # This write finished; its response was lost. Not told apart: a takeover in the seconds
         # between the final body update and the label removal.
@@ -377,21 +475,18 @@ def _publish_resumed(i: Intent) -> str:
         raise NotOurs(f"PR {pr['url']} is no longer open, labelled {pause_mod.LABEL} and based on {i.base}")
     if remote not in (i.lease, local):  # local: this write's own push, before a retry
         raise NotOurs(f"PR {pr['url']} was pushed to during the run")
-    if not pr.get("isDraft") and not (i.ready and remote == local):  # ready: this write's, before a retry
+    if not pr.get("isDraft") and not (i.ready and result):
         raise NotOurs(f"PR {pr['url']} was marked ready by someone")
-    try:
-        prior = pause_mod.parse(pr["body"])
-    except ValueError as e:  # prepare_worktree read it at the start: a hand edit since
-        raise NotOurs(f"PR {pr['url']}'s state block was edited during the run ({e})") from e
+    if not (result or (remote == i.lease and actual == i.prior_body)
+            or (local != i.lease and actual == pending)):
+        raise NotOurs(f"PR {pr['url']}'s pause changed during the run")
     if remote != local:
-        update_pr(number, wt, body=pause_mod.with_block(pr["body"], _progress_block(i, prior, i.lease, local)))
+        update_pr(number, wt, body=pending)
         # The lease: the PR head this run started from. A merge commit or new commits fast-forward it.
         sh(["git", "push", "--no-follow-tags", f"--force-with-lease={i.branch}:{i.lease}", current_remote(),
             f"{local}:refs/heads/{i.branch}"], cwd=wt, check=True, timeout=300)
-    body = _pr_body(i, i.block or _progress_block(i, prior, local))
-    if i.block is None:
-        body += f"\n\n{done}"  # after the cut to GitHub's limit, which would drop it from the end
-    update_pr(number, wt, title=i.title, body=body)
+    if not result:
+        update_pr(number, wt, title=i.title, body=body)
     if i.ready and pr.get("isDraft"):
         rc, out, err = run(["gh", "pr", "ready", str(number)], cwd=wt, timeout=300, env=gh_env(wt))
         # A lost response fails too: look again. One comment per write, retries included.
@@ -459,7 +554,8 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
         return Intent(kind="tag", worktree=str(repo), sha=base_sha, tag=tag, done=f"Pushed tag {tag}"), None
     if i.kind == "hand_over":
         return Intent(kind="hand_over", worktree=str(repo), number=resume["number"], url=resume["url"],
-                      lease=resume["head"], op=_run_id(record), comment=i.comment, done="Handed over {url}"), None
+                      lease=resume["head"], prior_body=resume["body"], op=_run_id(record),
+                      comment=i.comment, done="Handed over {url}"), None
     if bundle is None:
         raise Refused(f"a {i.kind} write needs the run's bundle")
     sha = _import(repo, bundle, branch)
@@ -498,7 +594,8 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
     _keep_attempts(progress["attempts"], record, progress["charged"])
     block = _canonical(i.block, record, sha) if i.block is not None else None
     out = Intent(kind="resumed", **common, body=i.body, number=resume["number"], url=resume["url"],
-                 lease=resume["head"], block=block, progress=progress, ready=i.ready, held=i.held, op=_run_id(record),
+                 lease=resume["head"], prior_body=resume["body"], block=block, progress=progress,
+                 ready=i.ready, held=i.held, op=_run_id(record),
                  attempts=progress["attempts"], done="")
     return replace(out, done=f"{status(out)}: {{url}}"), None
 

@@ -179,7 +179,8 @@ def test_a_due_paused_pr_resumes_with_its_state(picking):
     prs, state = picking
     prs.extend([pr(5, block(resets_at=NOW + 600)), pr(6, draft=False), pr(7)])
     update = nodes.detect_target(state)
-    assert update["status"] == "running" and update["resume"] == {"number": 7, "url": prs[2]["url"], "head": SHA_A}
+    assert update["status"] == "running" and update["resume"] == {
+        "number": 7, "url": prs[2]["url"], "head": SHA_A, "body": prs[2]["body"]}
     assert update["branch"] == "compat/263.1" and update["attempts"] == 2 and update["resume_heads"] == [SHA_A]
     assert update["charged_attempts"] == 1 and update["reviewed_sha"] == SHA_B
     assert "PR 5" not in str(update)  # its limit hasn't reset
@@ -317,6 +318,8 @@ def gh(monkeypatch):
 
 
 def paused_state(**over):
+    if resume := over.get("resume"):
+        resume.setdefault("body", body_with(block(head=resume["head"])))
     state = {"worktree": ".", "branch": "compat/263.1", "base_branch": "main", "target_build": "263.1",
              "target_version": "2026.3", "auto_gate": True, "attempts": 1, "history": [], "run_id": RUN,
              "review_unavailable": "codex is at its usage limit", "reviewer_limit": {"cli": "codex", "resets_at": NOW},
@@ -327,7 +330,7 @@ def paused_state(**over):
 
 def test_a_first_pause_opens_a_labelled_draft(gh, monkeypatch):
     opened = []
-    monkeypatch.setattr(publish, "_push_and_pr", lambda i, lease=None: opened.append((i.title, i.body, i.draft))
+    monkeypatch.setattr(publish, "_push_and_pr", lambda i, lease=None, **kwargs: opened.append((i.title, i.body, i.draft))
                         or "https://github.com/o/r/pull/9")
     update = nodes.pause(paused_state())
     title, body, draft = opened[0]
@@ -336,6 +339,26 @@ def test_a_first_pause_opens_a_labelled_draft(gh, monkeypatch):
     p = pause.parse(body)
     assert (p.role, p.cli, p.head, p.attempts, p.paused_at) == ("reviewer", "codex", SHA_C, 1, NOW)
     assert ("label+", 9, pause.LABEL) in gh
+
+
+def test_older_retry_cannot_undo_a_later_pause_at_the_same_head(gh, monkeypatch):
+    view = pr(9, block(head=SHA_C), head=SHA_C)
+    monkeypatch.setattr(publish, "pr_view", lambda *args: view)
+    monkeypatch.setattr(publish, "factory_sha", lambda: SHA_B)
+    monkeypatch.setattr(publish, "sh", lambda *a, **k: pytest.fail("no push"))
+    first = paused_state(resume=nodes._resume_update(view, "main", NOW, True)["resume"],
+                         pinned_base=SHA_A, attempts=3, paused_at=NOW - 3600)
+    assert nodes.pause(first)["status"] == "still_paused"
+    view.update(gh.pop()[2])
+    assert nodes.pause(first)["status"] == "still_paused" and not gh
+    second = {**first, "resume": nodes._resume_update(view, "main", NOW, True)["resume"],
+              "attempts": 4, "run_id": "1" * 32, "reviewed_sha": SHA_C}
+    assert nodes.pause(second)["status"] == "still_paused"
+    view.update(gh.pop()[2])
+    saved = pause.parse(view["body"])
+    assert saved.attempts == 4 and saved.round["sha"] == SHA_C
+    assert nodes.pause(first)["status"] == "already_handled" and not gh
+    assert nodes.hand_over(first)["status"] == "already_handled" and not gh
 
 
 def test_a_resumed_publish_records_the_head_before_pushing(gh, monkeypatch):
@@ -359,23 +382,35 @@ def test_a_retried_publish_doesnt_push_twice(gh, monkeypatch):
     """NET_RETRY after this node's own push (and gh pr ready): the PR head and readiness are its own."""
     pushes = []
     monkeypatch.setattr(publish, "sh", lambda cmd, **k: pushes.append(cmd) or (0, ""))
-    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: {**pr(9, block(head=SHA_A, pending_head=SHA_C)),
-                                                            "headRefOid": SHA_C, "isDraft": False})
-    monkeypatch.setattr(publish, "run", lambda cmd, **k: pytest.fail("already ready"))
+    view = pr(9)
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: view)
+    monkeypatch.setattr(publish, "run", lambda cmd, **k: (0, "", ""))
     state = paused_state(resume={"number": 9, "url": "u", "head": SHA_A}, review_unavailable="",
                          reviewer_limit=None, review={"verdict": "approve", "concerns": [], "summary": "ok"})
+    assert nodes.open_pr(state)["status"] == "pr_opened"
+    pending, final = gh[0][2], gh[1][2]
+    pushes.clear()
+    view.update(pending, headRefOid=SHA_C)
+    assert nodes.open_pr(state)["status"] == "pr_opened" and pushes == []
+    view.update(final, isDraft=False)
+    monkeypatch.setattr(publish, "run", lambda cmd, **k: pytest.fail("already ready"))
+    gh.clear()
     assert nodes.open_pr(state)["status"] == "pr_opened" and pushes == []
     assert gh[-1] == ("label-", 9, pause.LABEL)
 
 
 def test_a_finished_write_retried_after_a_lost_response_changes_nothing(gh, monkeypatch):
     """The label went and the response was lost: the PR, unlabelled with this write's marker, is done."""
-    done = {**pr(9, block(head=SHA_C)), "labels": [], "headRefOid": SHA_C, "isDraft": False}
-    done["body"] += "\n\n" + publish.done_marker(RUN)
+    done = pr(9)
     monkeypatch.setattr(publish, "pr_view", lambda n, cwd: done)
-    monkeypatch.setattr(publish, "sh", lambda cmd, **k: pytest.fail("no push"))
+    monkeypatch.setattr(publish, "sh", lambda cmd, **k: (0, ""))
+    monkeypatch.setattr(publish, "run", lambda cmd, **k: (0, "", ""))
     state = paused_state(resume={"number": 9, "url": "u", "head": SHA_A}, review_unavailable="",
                          reviewer_limit=None, review={"verdict": "approve", "concerns": [], "summary": "ok"})
+    nodes.open_pr(state)
+    done.update(gh[1][2], labels=[], headRefOid=SHA_C, isDraft=False)
+    gh.clear()
+    monkeypatch.setattr(publish, "sh", lambda cmd, **k: pytest.fail("no push"))
     update = nodes.open_pr(state)
     assert (update["status"], update["pr_url"], gh) == ("pr_opened", done["url"], [])
     # Without the marker it's the maintainer's takeover: left alone.
@@ -389,6 +424,7 @@ def test_the_recorded_progress_survives_a_crash_after_the_push(gh, monkeypatch):
     monkeypatch.setattr(publish, "run", lambda cmd, **k: (0, "", ""))
     state = paused_state(resume={"number": 9, "url": "u", "head": SHA_A}, attempts=2, review_unavailable="",
                          reviewer_limit=None, review={"verdict": "approve", "concerns": [], "summary": "ok"})
+    state["resume"]["body"] = body_with(block(attempts=1))
     nodes.open_pr(state)
     recorded = pause.parse(gh[0][2]["body"])
     assert (recorded.head, recorded.pending_head, recorded.attempts) == (SHA_A, SHA_C, 2)  # this run's attempts
@@ -485,7 +521,7 @@ def paused_pr(monkeypatch):
 
 
 def test_a_hand_over_comments_then_unlabels(gh, paused_pr):
-    resume = {"number": 9, "url": "u", "head": SHA_A}
+    resume = {"number": 9, "url": "u", "head": SHA_A, "body": paused_pr[0]["body"]}
     update = nodes.hand_over({"worktree": ".", "resume": resume, "hand_over": "merging main conflicts", "run_id": RUN})
     assert update["status"] == "handed_over" and gh[-1] == ("label-", 9, pause.LABEL)
     assert gh[0][0] == "comment" and "conflicts" in gh[0][2] and publish.done_marker(RUN) in gh[0][2]
@@ -498,6 +534,7 @@ def test_a_hand_over_retried_after_its_comment_doesnt_comment_again(gh, paused_p
     view, comments = paused_pr
     comments.append("handed over\n\n" + publish.done_marker(RUN))
     state = {"worktree": ".", "resume": {"number": 9, "url": "u", "head": SHA_A}, "hand_over": "x", "run_id": RUN}
+    state["resume"]["body"] = view["body"]
     assert nodes.hand_over(state)["status"] == "handed_over" and gh == [("label-", 9, pause.LABEL)]
     # Then the label went too and that response was lost: done, nothing written.
     view["labels"], gh[:] = [], []

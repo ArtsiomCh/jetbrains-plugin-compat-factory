@@ -10,8 +10,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from langgraph.types import interrupt
-
 from . import pause as pause_mod  # the `pause` node below would shadow the module
 from . import budget, publish, quota, routes, transcripts
 from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_NOTES_BYTES, MESSAGE_TIMEOUT, SAME_VENDOR_REVIEW_NOTE,
@@ -27,7 +25,7 @@ from .repo_ops import (BLOCKING_KINDS, GRADLE_RAN, MACHINE_FAILURE, NO_VERIFIER_
                        TRANSCRIPTS_ENV, SetupError, branch_guards, build_scripts_changed, branch_prs, bump_gradle_properties,
                        branch_of, build_tuple, changed_lines, check_remote, check_tracking_refs, commit_all, commits_ahead, default_branch,
                        discard_changes, get_prop, goal_texts, handles_build, has_blocking, head_sha,
-                       ignored, labelled_prs, open_prs, reason_for, parse_verifier_reports, remote_ref_exists,
+                       ignored, labelled_prs, open_prs, reason_for, parse_verifier_reports, remote_ref_exists, remove_worktree,
                        require_github_repo, select_remote, sh, sh_stdout, stage_all, tail, target_verified, untrusted_env, using_remote,
                        verified_builds, verified_ides)
 
@@ -39,6 +37,8 @@ def _base(state) -> str:
 
 
 def _tracking(state, branch=None) -> str:
+    if branch is None and state.get("pinned_base"):
+        return state["pinned_base"]
     return f"refs/remotes/{state.get('remote') or 'origin'}/{branch or _base(state)}"
 
 
@@ -100,7 +100,8 @@ _PAUSED_BRANCH = re.compile(r"compat(?:-cleanup)?/(\d+(?:\.\d+)+)")
 
 def _resume_update(pr: dict, base: str, now: float, any_time: bool) -> dict | None:
     """The run state for resuming `pr`, or for handing it over; None when it's not due yet."""
-    resume = {"number": pr["number"], "url": pr["url"], "head": pr["headRefOid"]}
+    resume = {"number": pr["number"], "url": pr["url"], "head": pr["headRefOid"],
+              "body": (pr.get("body") or "").replace("\r\n", "\n")}
     if pr.get("baseRefName") != base:  # retargeted: the run would merge and review against the wrong branch
         return {"status": "running", "resume": resume,
                 "hand_over": f"it now targets {pr.get('baseRefName')}, not {base}"}
@@ -229,11 +230,8 @@ def prepare_worktree(state):
             raise SetupError(f"Missing remote branch: {branch}")
         # A stale tip would become the new run's force-with-lease expectation.
         sh(["git", "update-ref", "--no-deref", "-d", destinations[branch]], cwd=repo, check=True)
-    # Always fresh: a leftover worktree holds an older run's commits on an older base. A resumed
-    # run never gets here again, because the checkpoint is past this node.
     if wt.exists():
-        sh(["git", "worktree", "remove", "--force", str(wt)], cwd=repo)
-        shutil.rmtree(wt, ignore_errors=True)
+        remove_worktree(repo, wt)
     sh(["git", "worktree", "prune"], cwd=repo, check=True)
     if state.get("resume"):
         return _prepare_resume(state, repo, wt)
@@ -292,10 +290,10 @@ def bump_versions(state):
     props = wt / "gradle.properties"
     if not props.exists():
         return {"history": ["No gradle.properties; leaving version ranges to the agent"]}
-    text, notes = bump_gradle_properties(props.read_text(), branch_of(state["target_build"]),
-                                         state.get("platform_version"))
-    props.write_text(text)
+    original = props.read_bytes().decode("utf-8", "surrogateescape")
+    text, notes = bump_gradle_properties(original, branch_of(state["target_build"]), state.get("platform_version"))
     if notes:
+        props.write_bytes(text.encode("utf-8", "surrogateescape"))
         target = f"{state['target_version']} ({state['target_build']})"
         commit_all(wt, f"Widen compatibility to {target}\n\n" + "\n".join(notes) + "\n\n"
                    f"So the plugin installs on {target}; the build, tests and Plugin Verifier on it "
@@ -573,12 +571,6 @@ def fix(state):
     sources = platform_sources(state)
     state = {**state, **sources}
     history += sources.get("history", [])
-    # Edits already in the worktree are the maintainer's (made at human_gate before "revise"): kept
-    # in their own commit, so discarding this attempt can't take them along.
-    if commit_all(wt, f"Keep edits made in the worktree before agent attempt {attempt}\n\n"
-                      "They were uncommitted when the attempt started, most likely the maintainer's "
-                      "while the run waited at human_gate."):
-        history.append(f"Committed edits found in the worktree before agent attempt {attempt}")
     # A new attempt makes a review outage stale: the next review (or the verify) decides again.
     update = {"attempts": attempt, "decision": {},  # the maintainer's note has been used
               "history": history, "agent_unavailable": "", "review_unavailable": "",
@@ -595,6 +587,8 @@ def fix(state):
     notes_file = new_notes_file()
     answering = routes.owes_answer(state)
     answers_file = new_answers_file() if answering else ""
+    if reserve := state.get("_reserve"):
+        reserve(attempt, charged)
     agent = run_coding_agent(wt, build_fix_prompt(state, msg_file, notes_file, answers_file),
                              read_dirs=list((state.get("platform_sources") or {}).values()),
                              target_ide=target_ide(state), attempt=attempt,
@@ -608,11 +602,12 @@ def fix(state):
     notes = read_message_file(Path(wt) / notes_file, MAX_NOTES_BYTES).strip()
     concerns = (state.get("review") or {}).get("concerns") or []
     given = read_answers(Path(wt) / answers_file, len(concerns)) if answering else {}
+    discard = state.get("_discard", discard_changes)
     if agent.stopped == "timeout" and timeout < AGENT_TIMEOUT:
         # Cut short by the job's deadline, not the coder's own 70 minutes: time's, not an attempt (as a
         # verify cut short). Its edits are kept for the maintainer; the resumed run starts it afresh.
         saved = _save_edits(wt, attempt)
-        discard_changes(wt)
+        discard(wt)
         transcripts.keep(agent.session, attempt)
         out = _out_of_time(state, f"during agent attempt {attempt} ({timeout // 60} min)")
         return {**out, "history": [*history, f"Agent attempt {attempt}: cut at the job's deadline, edits "
@@ -633,7 +628,7 @@ def fix(state):
         stopped = _STOPPED.get(agent.stopped, "error")
         # 2026-11-27: a capped attempt's half-done edits were committed.
         saved = _save_edits(wt, attempt)
-        discard_changes(wt)
+        discard(wt)
         why = f"turn limit, then the wrap-up: {agent.stopped}" if agent.wrapped_up else agent.stopped
         outcome, reasons = f"unfinished ({why}), edits discarded{saved}", {}
     elif not stage_all(wt):
@@ -647,7 +642,7 @@ def fix(state):
             recovered = " (message asked for again)" if message else ""
         if message is None:
             saved, stopped = _save_edits(wt, attempt), "no_message"
-            discard_changes(wt)
+            discard(wt)
             outcome, reasons = f"no commit message saying what and why{wrapped}, edits discarded{saved}", {}
         else:
             # Pushed as written, past both exits (_publish, run.log); the edits themselves aren't redacted.
@@ -874,8 +869,7 @@ def _round(head: str, result: dict, history: list[str], events: list[dict]) -> d
 
 
 def _required_review(call, spec: str) -> dict:
-    """{"review"}, {"error"} or {"no_time": where}. Retried once, in this thread, not by LangGraph, whose last
-    failure would crash the run with its commits; not a usage limit or a login, which fail the same way again."""
+    """Retry here so a second failure can escalate. Login and quota failures won't improve on retry."""
     try:
         try:
             return {"review": call(spec, "required")}
@@ -984,12 +978,11 @@ def _upgraded_review(state) -> dict:
     return {"review": updated, **({"answers": {}} if state.get("answers") is None else {})}
 
 
-def human_gate(state):
-    # Nothing with side effects before interrupt(): the node re-runs from the top on resume.
+def gate_prompt(state):
     upgraded = _upgraded_review(state)
     state = {**state, **upgraded}
     _, stat = sh(["git", "diff", "--stat", f"{_tracking(state)}...HEAD"], cwd=state["worktree"])
-    decision = interrupt({
+    return {
         "question": f"Open a PR for {state['target_version']} compatibility?",
         "branch": state["branch"],
         "worktree": state["worktree"],
@@ -1004,8 +997,11 @@ def human_gate(state):
         "publish_refused": _refusal(state),
         "resume_with": {"action": "approve | revise | reject | retry_review",
                         "note": "optional, used by revise (fix, verify, back here, no review)"},
-    })
-    # running again: finish records a reject only from it, and a later gate mustn't show a stale refusal.
+    }
+
+
+def human_gate(state, decision):
+    upgraded = _upgraded_review(state)
     update = {**upgraded, "decision": decision, "status": "running",
               "history": [f"Maintainer: {decision.get('action')}"]}
     if decision.get("action") in ("revise", "retry_review"):
@@ -1117,14 +1113,21 @@ def _publish(state, intent: publish.Intent, **update) -> dict:
     secrets = transcripts.secret_values()
     texts = {f: _redact_outside_blocks(getattr(intent, f), secrets)
              for f in ("title", "body", "label_text", "comment", "done") if getattr(intent, f)}
-    intent = dataclasses.replace(intent, **texts, progress=transcripts.redact_data(intent.progress, secrets))
+    intent = dataclasses.replace(intent, **texts, progress=transcripts.redact_data(intent.progress, secrets),
+                                 pinned_base=state.get("pinned_base", ""))
+    if intend := state.get("_intend"):
+        intend(intent, update)
+    return publish_intent(state, intent, update, state.get("_lease"))
+
+
+def publish_intent(state, intent, update, lease=None, *, retry=False):
     if path := state.get("intent_file"):
         # Every kind carries the run's id, so the publisher can tell this run's write from another's.
         publish.record(dataclasses.replace(intent, op=intent.op or _op(state)), path)
         return {**update, "status": publish.PENDING, "history": [f"Recorded the {intent.kind} write for run.py publish"]}
     # As run.py publish's checked() does in CI. Only the hard guards: approving over the model's concerns
     # stays the maintainer's call.
-    if publish.is_ready(intent) and (issues := publish.ready_issues(intent.worktree, _tracking(state, intent.base),
+    if publish.is_ready(intent) and (issues := publish.ready_issues(intent.worktree, _tracking(state),
                                                                     intent.sha)):
         refusal = "the commits break the guards: " + "; ".join(issues)
         if state.get("auto_gate"):
@@ -1142,7 +1145,10 @@ def _publish(state, intent: publish.Intent, **update) -> dict:
                 raise
             return {"status": publish.REFUSED, "history": [f"{REFUSED_PREFIX}{e}"]}
     with using_remote(remote, identity):
-        done = publish.execute(intent)
+        if retry:
+            done = publish.reconcile(intent, lease)
+        else:
+            done = publish.execute(intent) if lease is None else publish.execute(intent, lease)
     return done if done["status"] == "already_handled" else {**update, **done}
 
 
@@ -1160,14 +1166,13 @@ def _resumed(state, title: str, body: str, block: str | None, ready: bool, done:
     wt, resume = state["worktree"], state["resume"]
     return publish.Intent(kind="resumed", worktree=wt, done=done, sha=head_sha(wt), branch=state["branch"],
                           base=_base(state), title=title, body=body, number=resume["number"], url=resume["url"],
-                          lease=resume["head"], block=block, progress=publish.progress(state), ready=ready,
+                          lease=resume["head"], prior_body=resume.get("body", ""), block=block,
+                          progress=publish.progress(state), ready=ready,
                           held=held, op=_op(state), attempts=state.get("attempts", 0))
 
 
 def _op(state) -> str:
-    """The same for every attempt of the run's one write (NET_RETRY rebuilds the intent), so a retry finds
-    the marker an earlier attempt left. detect_target sets run_id; only a thread checkpointed before it
-    did falls back to a new id per attempt."""
+    """Keep one operation ID across publication retries, including paused PR updates."""
     return state.get("run_id") or publish.new_op()
 
 
@@ -1268,6 +1273,7 @@ def hand_over(state):
     return _publish(state, publish.Intent(
         kind="hand_over", worktree=cwd, done=f"Handed over {{url}}: {reason}",
         number=resume["number"], url=resume["url"], lease=resume["head"], op=_op(state),
+        prior_body=resume.get("body", ""),
         comment=f"The factory handed this paused PR over and won't continue it: {reason}."))
 
 

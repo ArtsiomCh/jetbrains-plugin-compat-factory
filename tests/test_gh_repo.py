@@ -4,11 +4,11 @@ import os
 import sys
 
 import pytest
-from langgraph.checkpoint.sqlite import SqliteSaver
+from factory.snapshots import database
 
 import run
 from factory import nodes, publish, repo_ops, selfeval
-from factory.graph import build_graph, transient
+from factory.graph import Runner, transient
 from factory.repo_ops import SetupError, check_remote, github_repo, sh
 
 TOKEN = "ghs_s3cretTokenValue1234"
@@ -177,7 +177,6 @@ def test_check_remote_refuses_another_gh_repo(fork, monkeypatch):
 
 
 def test_the_graphs_first_node_checks_too(fork, monkeypatch):
-    """`langgraph dev` runs the graph without run.py."""
     monkeypatch.setenv("GH_REPO", "b/parent")
     monkeypatch.setattr(nodes, "_detect", lambda s: pytest.fail("ran"))
     with pytest.raises(SetupError, match="GH_REPO is b/parent"):
@@ -186,10 +185,8 @@ def test_the_graphs_first_node_checks_too(fork, monkeypatch):
 
 def test_resume_refuses_a_gh_repo_naming_another_repository(fork, tmp_path, monkeypatch):
     db = str(tmp_path / "f.sqlite")
-    config = {"configurable": {"thread_id": "t"}}
-    with SqliteSaver.from_conn_string(db) as saver:
-        build_graph().compile(checkpointer=saver).update_state(config, {"repo_path": str(fork)},
-                                                               as_node="detect_target")
+    with database(db) as conn:
+        Runner({"repo_path": str(fork)}, "human_gate", conn, "t").save()
     monkeypatch.setenv("GH_REPO", "b/parent")
     monkeypatch.setattr(run, "drive", lambda *a, **k: pytest.fail("resumed"))
     monkeypatch.setattr(sys, "argv", ["run.py", "--db", db, "resume", "--thread", "t", "--action", "approve"])
@@ -344,11 +341,9 @@ def test_reused_hosted_thread_checks_new_url_against_cached_path(fork, monkeypat
     git(fork, "remote", "set-url", "origin", "https://github.com/a/plugin.git")
     monkeypatch.setattr(nodes, "WORK_ROOT", fork.parent)
     monkeypatch.setattr(nodes, "_detect", lambda state: {"status": "already_handled"})
-    graph = build_graph().compile(checkpointer=run.MemorySaver())
-    config = {"configurable": {"thread_id": "hosted"}}
-    graph.invoke({"repo_url": "https://github.com/a/plugin", "base_branch": "dev"}, config)
+    saved = nodes.detect_target({"repo_url": "https://github.com/a/plugin", "base_branch": "dev"})
     with pytest.raises(SetupError, match="repo_url") as e:
-        graph.invoke({"repo_url": "https://github.com/other/plugin"}, config)
+        nodes.detect_target({**saved, "repo_url": "https://github.com/other/plugin"})
     assert not transient(e.value)
 
 
@@ -404,10 +399,8 @@ def test_hosted_thread_reclones_missing_cache_but_never_an_explicit_path(fork, m
         git(fork, "remote", "rename", "origin", remote)
     monkeypatch.setattr(nodes, "WORK_ROOT", fork.parent)
     monkeypatch.setattr(nodes, "_detect", lambda state: {"status": "already_handled"})
-    graph = build_graph().compile(checkpointer=run.MemorySaver())
-    config = {"configurable": {"thread_id": "hosted"}}
     state = {"repo_url": url, "base_branch": "dev", "remote": remote}
-    graph.invoke(state, config)
+    cached = nodes.detect_target(state)
     del state["remote"]
     saved = fork.rename(fork.with_name("saved"))
 
@@ -419,8 +412,8 @@ def test_hosted_thread_reclones_missing_cache_but_never_an_explicit_path(fork, m
 
     monkeypatch.setattr(nodes, "sh", restore)
     with pytest.raises(SetupError, match="repo_url"):
-        graph.invoke({**state, "repo_url": "https://github.com/other/plugin"}, config)
-    assert graph.invoke(state, config)["remote_identity"] == "a/plugin"
+        nodes.detect_target({**cached, **state, "repo_url": "https://github.com/other/plugin"})
+    assert nodes.detect_target({**cached, **state})["remote_identity"] == "a/plugin"
     fork.rename(saved)
     assert nodes._repo({**state, "repo_path": str(fork), "remote_identity": "a/plugin"}) == fork
     assert not fork.exists()
@@ -457,11 +450,9 @@ def test_direct_graph_and_local_writes_follow_the_selected_remote(fork, gh, monk
 
 def test_resume_never_reselects_or_retargets(fork, tmp_path, monkeypatch):
     db = str(tmp_path / "saved.sqlite")
-    config = {"configurable": {"thread_id": "t"}}
-    with SqliteSaver.from_conn_string(db) as saver:
-        build_graph().compile(checkpointer=saver).update_state(
-            config, {"repo_path": str(fork), "remote": "upstream", "remote_identity": "b/parent"},
-            as_node="detect_target")
+    with database(db) as conn:
+        Runner({"repo_path": str(fork), "remote": "upstream", "remote_identity": "b/parent"},
+               "human_gate", conn, "t").save()
     monkeypatch.setattr(sys, "argv", ["run.py", "--db", db, "resume", "--thread", "t", "--action", "approve"])
     git(fork, "remote", "set-url", "upstream", "https://github.com/a/fork")
     with pytest.raises(SetupError, match="changed since detection"):

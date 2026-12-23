@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlencode
 
-from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from . import snapshots
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 from . import agents, budget, publish, quota, routes, transcripts
@@ -780,15 +780,10 @@ def has_friction(state: dict, outcome: str, attempts: int) -> bool:
 def checkpoint(db: str, thread: str) -> dict:
     uri = Path(db).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
-        row = conn.execute(
-            "SELECT type, CASE WHEN length(checkpoint) <= 8388608 THEN checkpoint END "
-            "FROM checkpoints WHERE thread_id = ? AND checkpoint_ns = '' ORDER BY checkpoint_id DESC LIMIT 1",
-            (thread,),
-        ).fetchone()
-    if row is None or row[1] is None or row[0] not in ("msgpack", "json"):
+        saved = snapshots.read(conn, thread, bounded=True)
+    if saved is None:
         raise ValueError("no usable checkpoint")
-    serializer = JsonPlusSerializer(allowed_msgpack_modules=None)
-    return serializer.loads_typed(row)["channel_values"]
+    return saved["state"]
 
 
 def local_dir(db: str, thread: str) -> Path:

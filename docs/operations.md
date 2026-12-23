@@ -35,7 +35,8 @@ pytest
 - **Blocked fetch.** If a local tracking ref such as `refs/remotes/origin/release` blocks `release/2026`, inspect the reported ref and remove it only if you know it is stale. Otherwise use a fresh checkout.
 - **On a fork**, select the fork explicitly if needed. For example, `python run.py detect --repo ../my-plugin --remote private` checks the repository named by `private`. On github.com, any inherited `GH_REPO` and every push URL must name that same repository (exit 2, `status=setup_error` on mismatch).
 - **A preview.** `run.py detect --repo ../my-plugin` runs only the first node, which asks GitHub what a run would pick (a new build, a cleanup with `--also-fix`, a paused draft with `--paused any`) and changes nothing.
-- `langgraph dev` opens the same graph in LangGraph Studio, where you can step through nodes and resume the interrupt. Its API runs whatever repository, verify command and agents a caller passes, with your logins: keep it on localhost (its default), and don't share the address.
+- **Recover locally.** Give a long run a known `--thread` ID. After an interruption, stop any surviving worker and run `python run.py resume --thread <id>` from the same directory. Supply `--action` only for a pending gate. Recovery can complete a previously approved or automatic publication. Inspect any unexpected edits or changed commits before continuing. Preserve your changes separately and restore the saved checkout, or use a new checkout and thread. Never run two copies against the same worktree.
+- **Upgrading.** Finish old threads on the old version. Start with a fresh database using `python run.py --db new.sqlite start ...` and pass the same `--db` before `resume` or `retro`. There is no conversion.
 
 ## Choose agents
 
@@ -184,6 +185,7 @@ A draft labelled `compat-factory-paused` holds work an AI's usage limit stopped 
 - **It continues itself:** the first nightly run after the reset with no new build to check picks it up, merges a moved default branch in, and finishes it (marked ready), escalates it, or pauses it again. To continue it now, run the hub by hand with only `plugin` set (or no inputs, for every plugin).
 - **To take it over:** remove the label (or close it, or mark it ready). The factory leaves it alone from then on. It also hands it over itself, with a comment and a mention, on a merge conflict, a push it didn't make, or after 7 days.
 - **Don't edit the hidden `compat-factory-state` block** at the end of the body; an unreadable one hands the PR over.
+- **If the first pause created a draft but failed to label it**, a retry stops because a maintainer may have removed the label. Check the publish log and PR timeline for a failed initial label request and any takeover. Compare the open draft's branch, head commit, base, title, body and hidden operation marker with the original run. Only if the failure was transient, the draft still matches and nobody took over, add `compat-factory-paused` manually and retry the original publish job. If ownership is unclear, leave it unlabelled for the maintainer.
 - **To try it:** set the variable `FACTORY_FAKE_LIMIT` to `reviewer` in the hub's `factory-ai` environment (`gh variable set FACTORY_FAKE_LIMIT --env factory-ai -R <owner>/<hub> --body reviewer`), start a run that gets a model review (a cleanup with a real diff; a version-bump-only change gets none), and delete the variable once compute's factory step has started (it's read when that step starts), or every later run pauses again. `coder:2` fakes the coder's limit at attempt 2 instead, which pauses only when a review or the build asked for that attempt. `second` fakes the second reviewer's limit: it doesn't pause, the round goes on without it, and the PR says why.
 
 ## Set up the hub
@@ -301,7 +303,7 @@ Run them in the factory checkout, with its venv active. `upload` checks the logi
 CI runs only pinned code ([design](design.md#ci-setup)).
 - **The factory, in a hub:** copy `compat-factory.yml` from this repository's main into the hub again, keeping your own `cron` if you changed it. Its pin, inputs, secrets and action pins come with it, already tested together here. The plugins job refuses a `FACTORY_SHA` that isn't on this repository's default branch or a `uses:` pin that differs from it.
 - **Actions:** merge Dependabot's PRs; each keeps the SHA and its version comment together.
-- **Agent CLIs:** change the version in `compat-plugin.yml`, `compat-evaluate.yml` and `langgraph.json` together, after checking the flags `agent_command`, `reviewer_command` and `claude_reviewer_command` pass still exist.
+- **Agent CLIs:** change the version in `compat-plugin.yml` and `compat-evaluate.yml` together, after checking the flags `agent_command`, `reviewer_command` and `claude_reviewer_command` pass still exist.
 - **Python packages:** after changing `pyproject.toml`'s dependencies, or to take updates, regenerate the lock and run the tests against it:
 
 ```bash
@@ -312,8 +314,6 @@ echo setuptools | uv pip compile pyproject.toml - --generate-hashes --no-header 
 ## Deploy options
 
 - **GitHub Actions** (in use). `prepare` decides whether there is work for `compute`. When selected, `codex-login` follows `roles` independently of `prepare` and restores, refreshes when due, and copies a configured login before compute. By default the fixer starts at `claude:opus:medium` and runs `claude:opus:high` after a failed build or verify, or a revise (`FACTORY_AGENT_RETRY`, [design](design.md#coder-attempts)). With a Codex login, the required reviewer defaults to `codex:gpt-6.2-sol:medium` (fallback `codex:gpt-6-luna:high`) and the second to `claude:opus:medium`. With an empty or unset login the required one defaults to `claude:opus:high` (fallback `claude:sonnet:high`) and there is no second. With `--auto-gate`, the PR opens ready for review, or as a draft saying why when a correctness or compatibility concern was declined or left unanswered; merging is the human gate. Escalations are drafts. Pushes and PRs use the App's token so their events start the plugin repo's workflows. ([design](design.md#ci-setup), [setup](#set-up-the-hub))
-- **LangSmith Deployment.** `langgraph deploy`; start runs with `repo_url` instead of `repo_path`, and resume the interrupt in Studio or through `langgraph-sdk`. The image needs a JDK, `gh` and the agent CLIs (`dockerfile_lines` in `langgraph.json`), logged in; Gradle builds are heavy for a shared runtime. Anyone who can start a run there runs code with those logins, so give access only to operators you'd hand the logins to.
-- **AWS Bedrock AgentCore Runtime.** Each session gets its own isolated environment. Wrap `graph` in a `BedrockAgentCoreApp` entrypoint and pass a Postgres or DynamoDB checkpointer for the gate.
 
 ## Verify against your setup
 

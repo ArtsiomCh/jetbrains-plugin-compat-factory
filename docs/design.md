@@ -8,7 +8,7 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
 
 - **Deterministic work stays deterministic.** Version bumps, verifier parsing, routing and the guards are
   plain Python ([repo_ops.py](../factory/repo_ops.py), [routes.py](../factory/routes.py)), unit-tested
-  without an LLM or LangGraph.
+  without a model.
 - **Agents are wrapped, not rebuilt.** The coder is Claude Code (`claude -p`) or Codex (`codex exec`) in
   an isolated git worktree; the reviewer is a fresh read-only session of either. Both run on the CLI's own
   login (a subscription), not an API key: `claude -p` with `ANTHROPIC_API_KEY` set bills the API instead.
@@ -164,8 +164,8 @@ clone of intellij-community (larger and slower).
   usage limit. Command output, assistant messages and stderr cannot turn a failed attempt into a free one.
 - **Unfinished attempts are discarded** back to the commit they started from: turn limit (after the
   wrap-up), timeout, usage limit, API error. Half-done edits are never committed; they go to the run's
-  artifact as `attempt-N/edits.patch` instead. Edits already in the worktree when an attempt starts (the
-  maintainer's, at the gate) are committed first, so a discard can't take them. A coder that commits itself
+  artifact as `attempt-N/edits.patch` instead. Unknown edits before launch stop the run for inspection.
+  A coder that commits itself
   has its commits folded back into staged changes, so they get the same checks.
 - **Build output stays out of commits:** files added under `build/`, `.gradle/`, `.intellijPlatform/` or
   `.kotlin/` (at any depth, in any case, matched literally) are unstaged before each factory commit, even
@@ -220,7 +220,7 @@ Nobody reviews that answer again: a human reads both in the PR.
   made without it. They are line heuristics (`guard_checks`): they catch the obvious cases and the
   reviewers cover the rest. Every verify runs them (`branch_guards`) as blocking problems, before the round
   and after it, so the coder repairs a violation within its attempts like a failed build. The round itself
-  checks them first too (a `retry_review` after commits made at the gate) and runs no reviewer while they
+  checks them first too and runs no reviewer while they
   fail, since a flagged instruction file could steer it. A ready PR's write runs them again on the commit it
   publishes, locally too: a commit made at the gate after the review is refused, not published
   ([human gate](#human-gate)).
@@ -292,20 +292,74 @@ were discarded isn't, so the resumed run gets it back. The review itself is one 
 
 History: [5 attempts][h-1129-time], [one round][h-1217-round].
 
+## Recovery boundaries
+
+The Python runner atomically replaces a versioned SQLite snapshot for each local thread.
+It records preparation, the bump, completed attempts awaiting verification, verification,
+review, the gate and its decision, the publication intent and the terminal result including
+a controlled pause. An OS lock next to the worktrees excludes concurrent factory runs
+on the same plugin checkout across databases, including during worktree recreation.
+A revision check rejects competing updates. Before launch it reserves a
+charged attempt. A normal return settles the existing quota and time refunds. After an
+interruption a clean checkout continues at verification with that reservation spent.
+An interrupted cleanup keeps the previous comparison when verifying the same commit.
+The local snapshot pins the resolved paths and filesystem identities of the worktree
+root, Git directory and common repository. A replacement clone at the same commit,
+a changed branch, HEAD or unknown edit blocks reuse of saved evidence and approval.
+The tracked base may fast-forward if the merge base stays unchanged. Comparisons and
+provenance use the saved base commit. Only untracked build output excluded by staging
+is ignored. An explicit `resume --action reject` at a pending human gate can end the
+thread even if the worktree is gone. If interrupted after saving that rejection,
+plain `resume` can finish it without a checkout when no write is pending.
+All other gate actions require the saved checkout.
+There is no reconstruction of partial edits.
+
+Verification starts clean. A completed build, passing or failing, must still have the
+same checkout, branch and HEAD, a valid base and a verdict for that exact commit.
+If the build left tracked edits or unexpected untracked files, only the disposable
+prepared CI checkout restores the verified commit and checks for a clean tree before
+continuing. Before the first verification or worker, it checks once for nested Git
+repositories, including ignored ones, and stops if any exist. On the same checkout,
+later turns can reuse ignored fixtures and build output. Only this checkout may remove
+other nested fixtures when restoring a build or discarding a stopped worker's edits.
+Build reports remain available to the worker and reviewers. A local run
+saves the verdict and next step, preserves the files and stops for inspection. Restore
+a clean tree at the saved commit before resuming. Verify-only reports its verdict
+and leaves the files alone. A timed-out prepared CI build may park the committed
+branch with leftovers still on disk. It checks the branch and HEAD and never stages
+those leftovers.
+
+A fresh preparation can reuse an empty directory. It stops for inspection if a previous
+worktree contains unknown files, even ignored ones, or Git refuses safe removal.
+Ordinary build output can be replaced. A nested checkout or bare Git repository
+anywhere in the worktree, including under ignored build output, blocks removal.
+
+A pending write keeps its original commit, operation ID and branch lease. Recovery checks
+the destination and guards again. It reconciles a pushed tag or branch and existing PR,
+including the paused draft's ownership checks. A first pause retry accepts only a labelled
+draft with the expected refs, operation marker, title and body. For the same operation
+and Actions run, compare using the original attempt and valid first-pause time, which
+must be positive and no later than the publisher's clock. CRLF and LF compare equally.
+A fresh publish job also
+checks for a closed or merged PR at the saved head before pushing. A missing label could
+mean a maintainer took over, so the retry stops for inspection. CI uses its existing preparation bundle,
+checked intent and paused PR. Abrupt loss of a runner loses unpublished work. Retro reads
+the latest snapshot, history, timeline and ordinary evidence files.
+
 ## Human gate
 
-Locally, `human_gate` calls `interrupt()`: the run is checkpointed in SQLite and resumed later with
+Locally, the runner saves `human_gate` in SQLite and accepts
 `approve`, `revise` (with a note), `reject` or `retry_review`. The gate shows the same review list as the PR
 body, and why CI would hold the PR as a draft. `revise` runs one attempt on the note, the verify,
 and comes back to the gate without a review; a cleanup starts no new removal round. `retry_review` runs a
 new review round, whose concerns get a new answer. In CI (`--auto-gate`) there is no interrupt: a finished
 change opens a PR, ready or held as a draft ([Review](#review)), and merging it is the gate. Escalations are
 drafts titled `[needs human]`. An `approve` overrides the reviewers' concerns, not the guards: a ready PR
-whose commit fails them (one the maintainer made at the gate) is refused, as CI's checked publishing refuses
+whose commit fails them is refused, as CI's checked publishing refuses
 it. A failed destination check after approval also sends the PR back for a fresh decision.
 The refusal writes nothing and goes back to a new, checkpointed gate that shows why (`publish_refused`);
 that `run.py` call exits 2 with `status=publish_refused`. The next `resume` is answered as any gate:
-Restore the original destination before resuming. `approve` checks the guards again on the current HEAD,
+Restore the original destination before resuming. `approve` checks the guards again on the saved HEAD,
 and `reject`, `revise` and `retry_review` work as usual.
 Under `--auto-gate` there is no gate to go back to: the refusal ends the run.
 
@@ -353,7 +407,10 @@ trims review, concern and answer prose (keeping numbers, kinds and statuses) bef
   branch, or when a base merge came in since, which the round never saw. When a resumed run starts at an
   older head after an interrupted push, carried answers are dropped so the round's answer is owed again. The trigger is the nightly run,
   not the reset time: the coder's subscription is kept free in the day.
-- **Publishing a resumed PR** records the commit about to be pushed and this run's progress in the block
+- **Publishing a resumed PR** checks the body saved at preparation. An older run cannot
+  overwrite a later pause at the same commit. A retry also accepts its own exact pending
+  or final update. Hand-over checks the original body before changing a labelled draft.
+  Publishing records the commit about to be pushed and this run's progress in the block
   first, pushes with a lease on the head it started from, then updates title and body, marks it ready (or
   leaves a held draft a draft), and removes the label last. A run that dies before marking it ready leaves
   the PR resumable, its push recognised and its attempts counted; one that dies after leaves a finished PR
@@ -400,8 +457,7 @@ Locally that environment also points gh at an empty config directory and clears 
 helpers, so gh and git over HTTPS in build code don't use the maintainer's stored logins (SSH keys and
 an ssh-agent still work). It is not a sandbox:
 the code runs as the maintainer and can read their files and keyring, so a local run is only for plugins
-whose code the maintainer trusts ([operations](operations.md#run-locally)). The same holds for a LangGraph
-server: whoever can start a run chooses the repository, the verify command and the agents.
+whose code the maintainer trusts ([operations](operations.md#run-locally)).
 
 The texts a run writes are redacted before they leave it: the run log (`run.log`, error messages,
 tracebacks), the PR's title, body and comments (`nodes._publish`), the pause block's texts
@@ -428,7 +484,7 @@ A missing base stops preparation. When the remote has no factory branch, a new r
 branch's tracking ref so a stale tip cannot become the push lease. A paused run needs its branch to exist.
 A checkpoint keeps both choices and a credential-free repository identity
 (lowercase owner/name). Resume, worktree
-preparation and local publication recheck it. Older checkpoints retain `origin` and have no saved identity to compare.
+preparation and local publication recheck it.
 
 In split runs the trusted preparation record supplies the URL and bundle ref namespace. Rebuilding maps
 the prepared refs to `refs/remotes/origin/` and sets up only `origin`. The intent cannot choose a destination.
@@ -440,7 +496,7 @@ and in a fork's clone that's the parent (`gh repo fork` marks upstream `gh-resol
 The `www.` and `ssh.` aliases of github.com are recognized. User info in the URL
 is skipped. A github.com URL naming no owner/repository fails the run, as does a failed `git remote get-url`. `check_remote`
 refuses (exit 2) an inherited `GH_REPO` naming another repository and a push URL to another one; run.py runs
-it before `start`, `detect`, `prepare` and `resume`, and `detect_target` again for `langgraph dev`. Errors
+it before `start`, `detect`, `prepare` and `resume`. The detection node also checks the destination. Errors
 print URLs without user info.
 
 PRs from forks don't count: a fork's PR from a `compat/<build>` branch would otherwise mark the build
@@ -570,7 +626,7 @@ a public repository's artifacts and the Codex login policy (below) rule it out. 
 - **No caches** in any job: one written where plugin code ran would be restored in the trusted jobs.
 - **Pinned code:** the jobs run only code a reviewed commit chose. Actions are pinned by commit SHA (a tag
   can be moved; Dependabot proposes the bumps), the agent CLIs by exact version (`@anthropic-ai/claude-code`,
-  `@openai/codex`, also in `langgraph.json`'s image), bumped by hand after checking their flags still hold.
+  `@openai/codex`), bumped by hand after checking their flags still hold.
   Python packages come from `requirements.lock`: exact versions with hashes, wheels only, setuptools
   included so the factory itself installs with `--no-deps --no-build-isolation` and nothing is resolved
   at run time. Linux and Python 3.12 only, as the jobs; local installs still resolve from `pyproject.toml`.

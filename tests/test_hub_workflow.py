@@ -48,8 +48,7 @@ def test_every_action_is_pinned_by_commit(workflow):
 
 
 def test_every_cli_install_is_pinned():
-    root = WORKFLOWS.parents[1]
-    texts = [p.read_text(encoding="utf-8") for p in (*WORKFLOWS.glob("*.yml"), root / "langgraph.json")]
+    texts = [p.read_text(encoding="utf-8") for p in WORKFLOWS.glob("*.yml")]
     installs = [pkg for text in texts for line in re.findall(r"npm install -g ([^\n\"]+)", text)
                 for pkg in line.split()]
     assert installs and all(re.fullmatch(r"@[\w-]+/[\w-]+@\d+\.\d+\.\d+", p) for p in installs), installs
