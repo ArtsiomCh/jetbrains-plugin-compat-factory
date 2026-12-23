@@ -196,7 +196,7 @@ jobs:
       contents: read
       actions: read
     # The plugins job's FACTORY_REPO at its FACTORY_SHA (an expression can't go here).
-    uses: ArtsiomCh/jetbrains-plugin-compat-factory/.github/workflows/compat-evaluate.yml@a8e732d45e46bbde64ae62d240a8158ebabd6e2e
+    uses: ArtsiomCh/jetbrains-plugin-compat-factory/.github/workflows/compat-evaluate.yml@38f6e3f6f578fa827f15b34dfeab991d77fa7815
     with:
       repo: ${{ matrix.repo }}
       owner: ${{ matrix.owner }}
