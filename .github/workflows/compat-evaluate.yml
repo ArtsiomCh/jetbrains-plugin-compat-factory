@@ -63,7 +63,7 @@ jobs:
             echo "::error::The hub must run from a private repository (docs/design.md#ci-setup)"; exit 1; }
 
       # Read-only on the plugin repo; hub run verification uses github.token (actions: read).
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: app
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
@@ -274,7 +274,7 @@ jobs:
     steps:
       # issues:write and pull-requests:write: a PR's comments and labels go through the issues endpoints but
       # an App needs both; pull-requests also covers reading the PR's state.
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         id: app
         with:
           client-id: ${{ secrets.APP_CLIENT_ID }}
