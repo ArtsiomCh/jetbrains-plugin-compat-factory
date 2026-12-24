@@ -190,7 +190,8 @@ class Runtime:
             while True:
                 if worker:
                     tasks = []
-                    intent = coordinate_fix(session, self.read, fresh=self.fresh, dispatch_fresh=tasks.append,
+                    fresh = self.fresh if self.counts["consults"] < limits.CAPS["consults"] else None
+                    intent = coordinate_fix(session, self.read, fresh=fresh, dispatch_fresh=tasks.append,
                                             consequential=False, timeout=budget.REVIEW, reserve_panel=self.charge,
                                             grill_available=self.counts["grills"] < limits.CAPS["grills"],
                                             inspection=self.inspection, correct=self.correct)

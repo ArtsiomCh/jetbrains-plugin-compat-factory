@@ -101,16 +101,32 @@ def _codex(model, effort, schema, session, cwd, prompt, timeout):
         rc, out, err = run([*cmd, "-"], cwd=cwd, input=prompt, timeout=timeout, env=_environment("codex"))
         if rc in (TIMEOUT_RC, LAUNCH_FAILED_RC):
             return "", None, {}, "timeout" if rc == TIMEOUT_RC else "launch failed"
-        events = [json.loads(line) for line in out.splitlines() if line.strip()]
-        if not all(isinstance(e, dict) for e in events):
-            raise ValueError
+        events = []
+        damaged = False
         failures = []
-        for event in events:
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise ValueError
+            except (ValueError, RecursionError):
+                if not rc:
+                    raise
+                damaged = True
+                continue
+            events.append(event)
             if event.get("type") in ("turn.failed", "error"):
                 message = event.get("message") or event.get("error")
                 if isinstance(message, dict):
                     message = message.get("message")
-                failures.append(str(message or ""))
+                if message and not isinstance(message, str):
+                    if not rc:
+                        raise ValueError
+                    damaged = True
+                    message = ""
+                failures.append(message or "")
             if event.get("type") in ("item.started", "item.completed"):
                 item = event.get("item")
                 if not isinstance(item, dict) or item.get("type") not in ("agent_message", "reasoning"):
@@ -118,7 +134,14 @@ def _codex(model, effort, schema, session, cwd, prompt, timeout):
         if rc and not out:
             return "", None, {}, _failure(err, session, codex_stderr=rc == 1)
         if rc or failures:
-            return "", None, {}, _failure("\n".join(failures) if events else err, session)
+            message = "\n".join(failures).strip()
+            # Only a lone failure proves the resumed turn never ran. Keep diagnostics on mixed streams.
+            if rc == 1 and not damaged and len(events) == len(failures) == 1 and message:
+                failure = _failure(message, session)
+                if failure == "missing session" and err.strip():
+                    return "", None, {}, _failure(err, "")
+                return "", None, {}, failure
+            return "", None, {}, _failure(message or err, "")
         [thread] = [e.get("thread_id") for e in events if e.get("type") == "thread.started"]
         [done] = [e for e in events if e.get("type") == "turn.completed"]
         if events[-1] is not done:

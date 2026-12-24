@@ -35,15 +35,20 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
 - **Design advice cannot set the task.** At an eligible fix with no guard findings,
   the coordinator can consult the configured primary and second reviewers in
   fresh sessions. One valid response counts as partial advice, even when only one
-  reviewer is configured. Zero gives no advice. This never uses up the formal review.
-  The coordinator can request a grill. There is no mandatory risk trigger. Once
+  reviewer is configured. With no valid optional advice, the next decision is limited
+  to escalating or proceeding with the eligible fix without advice. Required consultation
+  still needs a valid proposal. Advice never uses up the formal review.
+  The coordinator can request a grill on a proposal. There is no mandatory risk trigger. Once
   requested, every configured critic must accept the design in a fresh session.
   An incomplete or rejected critique stops the handoff for human attention.
   The worker gets the existing fix instructions with advice marked as untrusted data.
 - **Limits follow the work.** Reserve at most 15 coordinator decisions, two consultation
-  panels and one grill before their calls. Proposal selections, dispositions and one
+  panels and one grill before their calls. After the second panel, Python removes
+  `consult` from the choices. Proposal selections, dispositions and one
   correction for malformed or unauthorized output count toward the 15. A confirmed
-  session loss can recover within a turn. Quota, timeout and provider failures never
+  session loss can recover within a turn. Partial output from a failed Codex
+  orchestration call can identify login or quota errors but cannot establish
+  session loss. Quota, timeout and provider failures never
   use the correction. After escalation, budget exhaustion or two consecutive turns
   without progress, continue on the existing Python route when safe. New evidence
   or a phase change counts as progress. Checkout and guard checks still apply.
@@ -191,6 +196,11 @@ version. Downloaded only before an agent runs (~190 MB per build, ~340 MB unpack
 directories. Any failure runs without sources, and the prompts then say so. No `actions/cache`: most
 scheduled runs never reach an agent.
 
+When a source jar repeats a central directory entry at the same local header offset,
+extract it once if the metadata matches and reject the archive if it conflicts.
+Entries at different offsets remain separate even with identical names. Path,
+overlap and checksum checks still apply.
+
 Not done: web access to GitHub sources (a wider prompt-injection surface; the jar has the same code), a
 clone of intellij-community (larger and slower).
 
@@ -201,7 +211,9 @@ clone of intellij-community (larger and slower).
   message; its time comes out of the attempt's. A cap stops claude cleanly with its JSON, where a timeout
   kills it. A Codex or custom (`FACTORY_AGENT_CMD`) coder has no turn cap and no wrap-up.
   The built-in Codex coder uses `workspace-write` with network access and a fresh writable
-  `GRADLE_USER_HOME` per invocation. Gradle downloads may repeat. Commands can send readable files
+  `GRADLE_USER_HOME` per invocation. Gradle downloads may repeat. If cleanup fails,
+  the temporary cache may remain. Python warns and preserves the worker result.
+  Commands can send readable files
   over the network. Use only trusted plugins or an isolated machine. Reviewers remain read-only.
   Codex runs with `--json`. Only a failed call's CLI error or failed-turn messages can signal a
   usage limit. Command output, assistant messages and stderr cannot turn a failed attempt into a free one.

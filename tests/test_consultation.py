@@ -108,8 +108,24 @@ def test_partial_coverage(second, replies):
 
 @pytest.mark.parametrize("replies", [[None, None], [RuntimeError(), DESIGN | {"design": ""}]])
 def test_no_valid_advice(replies):
-    flow = Flow(["consult"], replies)
+    flow = Flow(["consult", "implement"], replies)
+    flow.run()
+    assert '"allowed": ["escalate", "implement"]' in flow.prompts[-1]
+    task = flow.worker.call_args.args[0]
+    assert not task.advice and task.prompt == agents.build_fix_prompt(flow.at.state)
+
+
+def test_no_valid_advice_cannot_waive_required_critique():
+    flow = Flow(["consult"], [None, None])
     with pytest.raises(ValueError, match="no valid"):
+        flow.run(True)
+    flow.worker.assert_not_called()
+
+
+def test_empty_panel_rechecks_fallback_decision():
+    flow = Flow(["consult", "implement"], [None, None])
+    flow.read.side_effect = [flow.at] * 4 + [boundary(attempts=3)]
+    with pytest.raises(ValueError, match="stale"):
         flow.run()
     flow.worker.assert_not_called()
 

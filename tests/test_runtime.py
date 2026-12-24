@@ -209,14 +209,46 @@ def test_nested_decisions_and_advice_stop_at_worker(runner, monkeypatch):
     assert saved.state["limits"] == dict(limits.initial(), decisions=15, consults=2, grills=1)
 
 
-@pytest.mark.parametrize("actions,counts", [(("consult",), dict(consults=2)),
-                                             (("escalate",), {})])
-def test_optional_advice_at_cap_or_escalation_preserves_route(runner, monkeypatch, actions, counts):
+def test_escalation_preserves_route(runner, monkeypatch):
     workers = failed(monkeypatch, runner)
-    runner.state["limits"] = dict(limits.initial(), **counts)
-    runner.sessions = Script(*actions)
+    runner.sessions = Script("escalate")
     runner.run()
     assert workers == [None] and runner.state["status"] == "paused"
+
+
+@pytest.mark.parametrize("used", [1, 2])
+def test_optional_advice_exhaustion_keeps_review_classification(runner, monkeypatch, used):
+    reviewed(runner, monkeypatch, "compatibility", dict(items=[dict(n=1, confirmed=True, reason="checked")]))
+    runner.state["limits"] = dict(limits.initial(), consults=used)
+    verify = nodes.verify
+    monkeypatch.setattr(nodes, "verify", lambda s: verify(s) if s.get("attempts") else
+                        dict(build_ok=False, problems=[], verified_sha=runner.head))
+    fix = nodes.fix
+
+    def first_fix(s):
+        assert not s.get("_advice")
+        monkeypatch.setattr(nodes, "fix", fix)
+        s["_reserve"](1, 0)
+        return dict(attempts=1, charged_attempts=1, attempt_result="committed",
+                    timeline=[{"origin": {"commit": "first"}}])
+
+    monkeypatch.setattr(nodes, "fix", first_fix)
+    prefix = ["consult", Turn(None, "timeout", {}, 0, False)] if used == 1 else []
+    runner.sessions = Script(*prefix, "implement", *runner.sessions.actions)
+    runner.run()
+    assert '"consult"' not in runner.sessions.calls[len(prefix)][1]
+    assert ("codex", Dispositions) in runner.sessions.sessions
+    assert not runner.state["coordination"].get("disabled")
+    assert runner.state["limits"]["consults"] == 2
+
+
+def test_empty_panel_cannot_exceed_decision_limit(runner, monkeypatch):
+    workers = failed(monkeypatch, runner)
+    runner.state["limits"] = dict(limits.initial(), decisions=14)
+    runner.sessions = Script("consult", Turn(None, "timeout", {}, 0, False))
+    runner.run()
+    assert workers == [None] and len(runner.sessions.calls) == 2
+    assert runner.state["limits"] == dict(limits.initial(), decisions=15, consults=1)
 
 
 def test_spent_grill_is_not_offered_and_requires_a_valid_new_selection(runner, monkeypatch):
@@ -312,7 +344,7 @@ def reviewed(runner, monkeypatch, kind, result, answer="changed"):
     runner.state["auto_gate"] = True
     finding = dict(n=1, kind=kind, text="issue", reviewer="claude")
     review = dict(reviews=[dict(role="required", reviewer="codex")], concerns=[finding])
-    monkeypatch.setattr(nodes, "review", lambda s: nodes._round("a", review, [], []))
+    monkeypatch.setattr(nodes, "review", lambda s: nodes._round(runner.head, review, [], []))
 
     def fix(s):
         s["_reserve"](1, 0)

@@ -9,9 +9,11 @@ Agent specs are `<cli>[:<model>[:<effort>]]`, e.g. `claude:opus:high` or `codex:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shlex
+import shutil
 import tempfile
 import time
 import uuid
@@ -278,6 +280,22 @@ def _codex_failure(jsonl: str, rc: int, err: str) -> str:
     return failure or ("" if is_usage_limit(diagnostic) else diagnostic)
 
 
+def _remove_gradle_cache(home: str) -> None:
+    # A locked file must not stop removal of its siblings or mask the worker outcome.
+    failed = False
+
+    def mark_failed(*_):
+        nonlocal failed
+        failed = True
+
+    try:
+        shutil.rmtree(home, onerror=mark_failed)
+    except OSError:
+        failed = True
+    if failed:
+        logging.getLogger(__name__).warning("Could not remove the temporary Codex Gradle cache")
+
+
 def run_coding_agent(worktree: str, prompt: str, read_dirs=(), target_ide: str | None = None,
                      wrap_up: str = "", wrap_up_writes: tuple[str, ...] = (), spec: str | None = None,
                      timeout: int = AGENT_TIMEOUT, attempt: int = 1) -> AgentRun:
@@ -295,10 +313,13 @@ def run_coding_agent(worktree: str, prompt: str, read_dirs=(), target_ide: str |
     started = time.monotonic()
     codex = cmd[0] == "codex" and not custom
     if codex:
-        with tempfile.TemporaryDirectory(prefix="factory-gradle-", ignore_cleanup_errors=True) as home:
+        home = tempfile.mkdtemp(prefix="factory-gradle-")
+        try:
             env["GRADLE_USER_HOME"] = home
             cmd[-1:-1] = ["-c", "sandbox_workspace_write.network_access=true", "--add-dir", home]
             rc, out, err = run(cmd, cwd=worktree, timeout=timeout, input=stdin, env=env)
+        finally:
+            _remove_gradle_cache(home)
     else:
         rc, out, err = run([*cmd, "--session-id", session] if builtin else cmd, cwd=worktree,
                            timeout=timeout, input=stdin, env=env)

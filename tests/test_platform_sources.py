@@ -1,6 +1,7 @@
 import http.client
 import io
 import os
+import struct
 import time
 import urllib.error
 import zipfile
@@ -17,6 +18,60 @@ def jar(entries: dict[str, str]) -> bytes:
         for name, text in entries.items():
             z.writestr(name, text)
     return buf.getvalue()
+
+
+def repeated_record() -> bytearray:
+    data = jar({"A.java": "source"})
+    central = data.index(b"PK\x01\x02")
+    end = data.index(b"PK\x05\x06")
+    record = data[central:end]
+    trailer = bytearray(data[end:])
+    # Both entry counts and the central directory size change, the local header stays put.
+    struct.pack_into("<HHI", trailer, 8, 2, 2, 2 * len(record))
+    return bytearray(data[:end] + record + trailer)
+
+
+def test_repeated_central_record_uses_first_reference(tmp_path):
+    ps._unpack(io.BytesIO(repeated_record()), tmp_path)
+    assert (tmp_path / "A.java").read_bytes() == b"source"
+    assert ps.is_complete(tmp_path)
+
+
+@pytest.mark.parametrize("field", [8, 16, 20, 24, 38, 46],
+                         ids=["flags", "crc", "compressed-size", "size", "attributes", "name"])
+def test_conflicting_references_to_one_header_are_rejected(tmp_path, field):
+    data = repeated_record()
+    data[data.rindex(b"PK\x01\x02") + field] ^= 1
+    with pytest.raises(zipfile.BadZipFile, match="Conflicting entries"):
+        ps._unpack(io.BytesIO(data), tmp_path)
+    assert not ps.is_complete(tmp_path)
+
+
+def test_real_overlap_still_fails(tmp_path):
+    data = bytearray(jar({"A.java": "a", "B.java": "b"}))
+    # Extend A's compressed data one byte into B's local header.
+    struct.pack_into("<I", data, data.index(b"PK\x01\x02") + 20, 2)
+    with pytest.raises(zipfile.BadZipFile, match="Overlapped"):
+        ps._unpack(io.BytesIO(data), tmp_path)
+    assert not ps.is_complete(tmp_path)
+
+
+def test_repeated_record_still_checks_crc(tmp_path):
+    data = repeated_record()
+    data[data.index(b"source")] ^= 1
+    with pytest.raises(zipfile.BadZipFile, match="CRC"):
+        ps._unpack(io.BytesIO(data), tmp_path)
+    assert not ps.is_complete(tmp_path)
+
+
+def test_distinct_headers_with_same_name_keep_last_write(tmp_path):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("A.java", "first")
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            z.writestr("A.java", "last")
+    ps._unpack(buf, tmp_path)
+    assert (tmp_path / "A.java").read_bytes() == b"last"
 
 
 @pytest.fixture

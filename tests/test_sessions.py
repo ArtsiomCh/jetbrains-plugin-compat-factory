@@ -76,6 +76,8 @@ def cli(request, monkeypatch):
             assert json.loads(schema.read_text()) == Answer.model_json_schema()
             assert output.is_relative_to(cwd) and not output.exists()
         mode = invoke.mode
+        if mode == "partial":
+            return invoke.result
         if mode == "resume stderr":
             invoke.mode = "ok"
             return 1, "", invoke.stderr
@@ -139,6 +141,48 @@ def test_continuity_and_recovery(cli):
     assert restored.answer == result.answer and restored.recovered
     assert [(prompt, sid) for _, prompt, sid in calls] == [
         ("state\n\nnext", ""), ("next", ids[0]), ("next", ids[0]), ("state\n\nnext", "")]
+
+
+@pytest.mark.parametrize("cli", [ASTRA], indirect=True)
+@pytest.mark.parametrize("rc,out,err,error", [
+    (1, '{', '401 Unauthorized', 'login failed'),
+    (1, '{"type":"thread.started"}', 'usage limit reached', 'usage limit'),
+    (1, '{"type":"turn.failed","error":{}}', '401 Unauthorized', 'login failed'),
+    (1, '{"type":"error","message":"private"}\n{', '401 Unauthorized', 'provider failed'),
+    (1, '{\n{"type":"turn.failed","error":{"message":"usage limit reached"}}', '401 Unauthorized', 'usage limit'),
+    (1, '{"type":"thread.started"}', 'no rollout found for thread id ID', 'provider failed'),
+    (1, '{"type":"error","message":"no rollout found for thread id ID"}\n{', '', 'provider failed'),
+    (1, '{"type":"error","message":"no rollout found for thread id ID"}', '401 Unauthorized', 'login failed'),
+    (1, '{"type":"error","message":"no rollout found for thread id ID"}', 'usage limit reached', 'usage limit'),
+    (0, '{"type":"error","message":"no rollout found for thread id ID"}', '', 'provider failed'),
+    (1, '{\n{"type":"item.started","item":{"type":"command_execution"}}', '401 Unauthorized', 'invalid response'),
+    (0, '{', '401 Unauthorized', 'invalid response'),
+])
+def test_codex_partial_output_never_replays(cli, rc, out, err, error):
+    session, fake, calls, ids = cli
+    assert turn(session).answer
+    fake.mode = "partial"
+    fake.result = rc, out.replace("ID", ids[0]), err.replace("ID", ids[0])
+    result = turn(session)
+    assert result.error == error and not result.malformed and not result.recovered
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("cli", [ASTRA], indirect=True)
+@pytest.mark.parametrize("other", [
+    {"type": "item.completed", "item": {"type": "agent_message"}},
+    {"type": "item.started", "item": {"type": "reasoning"}},
+    {"type": "turn.started"}, {"type": "turn.completed"}, {"type": "thread.started"},
+    {"type": "error"}, {"type": "unknown"},
+])
+def test_codex_mixed_failure_never_replays(cli, other):
+    session, fake, calls, ids = cli
+    assert turn(session).answer
+    fake.mode = "partial"
+    missing = {"type": "error", "message": f"no rollout found for thread id {ids[0]}"}
+    fake.result = 1, "\n".join(map(json.dumps, [other, missing])), ""
+    result = turn(session)
+    assert result.error == "provider failed" and not result.recovered and len(calls) == 2
 
 
 @pytest.mark.parametrize("cli", [ASTRA], indirect=True)

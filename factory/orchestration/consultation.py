@@ -149,11 +149,11 @@ def coordinate_fix(coordinator: Session[Choice], checked_boundary: Callable[[], 
     if choice.action == "consult":
         question = _question(at)
         proposals = panel(Proposal, question + "\nGive a design of 1-1000 characters.")
-        if not proposals:
+        if not proposals and consequential:
             raise ValueError("no valid consultation")
-        records = {"coverage": "partial" if len(proposals) == 1 else "full",
+        records = {"coverage": ("none", "partial", "full")[len(proposals)],
                    "proposals": {uuid4().hex: p for p in proposals}}
-        actions = ("escalate", "grill") if grill_available else ("escalate",)
+        actions = ("escalate", "grill") if proposals and grill_available else ("escalate",)
         if not consequential:
             actions += (fix,)
         choice = choose(actions, records)
@@ -166,7 +166,7 @@ def coordinate_fix(coordinator: Session[Choice], checked_boundary: Callable[[], 
             records["proposals"] = {choice.proposal_id: selected}
             records["critiques"] = critiques
             choice = choose(("escalate", fix), records)
-        if choice.action == fix:
+        if proposals and choice.action == fix:
             advice = json.dumps({"coverage": records["coverage"],
                                  "design": records["proposals"][choice.proposal_id]["design"],
                                  "considerations": [{"objections": p["objections"], "checks": p["checks"]}

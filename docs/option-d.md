@@ -65,7 +65,7 @@ threads in a fresh database.
   - [x] Pass the full offline suite (1,277 tests on 2026-12-23).
   - [x] Cover the pinned Codex 0.166.0 missing-rollout stderr diagnostic in offline tests.
   - [x] Both independent recovery rechecks passed. Committed as `0779dd5`.
-- [ ] **3. Bounded decisions (underway).** Validate JSON for inspect, consult, grill, implement,
+- [x] **3. Bounded decisions (complete).** Validate JSON for inspect, consult, grill, implement,
   review, revise, finish and escalate in Python. Automatically verify changes. Isolate
   the coordinator from shell and publication authority. Test invalid actions and attempts
   to bypass verification, guards or publication checks.
@@ -76,20 +76,20 @@ threads in a fresh database.
   - [x] Both independent offline reviews passed. Committed as `6578847`.
   - [x] Integrate with the injected `Runner` path, preserving attempt reservation,
     mandatory verification after worker commits and the existing maintainer gate.
-  - [ ] Confirm command and write isolation before hub deployment. See Batch 7
-    for the limits of the Windows and Linux checks.
-- [ ] **4. Consultation and implementation (underway).** Use independent blind consultants, grill
+  - See Batch 7 for the pending command and write isolation checks.
+- [x] **4. Consultation and implementation (complete).** Use independent blind consultants, grill
   when the coordinator requests it and dispatch fresh workers with scoped tasks. Test isolation
   and that workers receive the approved scope and relevant evidence.
   - [x] Reuse resolved reviewer roles in the offline contract. Label one valid
-    proposal partial and refuse a selection when neither consultant responds validly.
+    proposal partial. With no valid proposals, allow only escalation or the eligible
+    fix without optional advice. Required consultation still blocks the handoff.
   - [x] Exercise fresh blind critique, stale evidence, unanimous grill acceptance and scoped
     worker handoff with fake adapters. Keep formal review separate.
   - [x] Pass the offline suite (1,386 tests on 2026-12-24) and two additional
     focused checks for session reuse and the existing gate revision route.
-  - [x] Both independent offline reviews passed. Committed as `882384b`.
-  - [ ] Verify live isolation before hub deployment.
-- [ ] **5. Review (underway).** Use fresh reviewers and track accepted, rejected, duplicate, defer
+  - [x] Both independent offline reviews passed. Committed as `0d0b0a6`.
+  - See Batch 7 for the pending live isolation checks.
+- [x] **5. Review (complete).** Use fresh reviewers and track accepted, rejected, duplicate, defer
   and escalate dispositions. Allow one focused recheck. Exercise cleanup progress,
   unresolved concerns, draft guards and escalation.
   - [x] Exercise the offline round with blind reviewers, exact numbered dispositions,
@@ -98,10 +98,10 @@ threads in a fresh database.
     Escalation alone leaves tests and other findings visible without a hold.
   - [x] Test both reviewers at the diff cap and route larger diffs to a human
     before dispatch. Keep the full revision in the focused recheck.
-  - [x] Both independent offline reviews passed with 1,497 tests. Committed as `5e0c3d6`.
+  - [x] Both independent offline reviews passed with 1,497 tests. Committed as `6e448cb`.
   - [x] Integrate with the injected runner. Preserve reservations and holds across
     runners. Keep proof local to the exact reviewed evidence.
-- [ ] **6. Operational limits (underway).**
+- [x] **6. Operational limits (complete).**
   - [x] Reserve 15 decisions, two consult panels and one optional grill. Count one
     correction per run inside the decision cap. Fall back to Python after two turns
     without progress, escalation or a limit when safe. Keep worker attempt caps.
@@ -109,11 +109,10 @@ threads in a fresh database.
     stale evidence and pause handoffs through a bare remote, including pending pushes.
   - [x] Repeat pinned probes on Linux against loopback mocks. See [history](history.md)
     for the synthetic model catalog and limitations.
-  - [ ] Confirm authenticated model metadata and command isolation before hub deployment.
   - [x] Pass the combined offline suite (1,566 tests on 2026-12-24) and a subsequent
     focused run of 190 tests including the late regression case.
   - [x] Complete both independent reviews, five fixes and a focused independent
-    recheck. Committed as `0daf5db`.
+    recheck. Committed as `8f69d2a`.
 - [ ] **7. Validate and cut over once (integration complete, deployment pending).**
   - [x] Compare 13 paired scripted scenarios (26 tests). Both paths agree on cleanup
     pause/resume, a narrow fix, human revision and approval or rejection, a checked
@@ -136,9 +135,6 @@ threads in a fresh database.
     Claude reported tools unavailable. Codex passed four strict turns across
     two layouts, including one matching CI, with no unexpected items. A separate
     Codex sandbox denied a write that succeeded in the writable control.
-  - [ ] Resolve the earlier Codex error despite matching native metadata and
-    close the model metadata and isolation gates above. Neither the write test
-    nor the absence of markers proves command isolation. See [history](history.md).
   - [x] Enable orchestration permanently on start and resume, except verify-only.
     Default to the native coder and require an explicit provider for custom coder
     commands. Continue on the existing Python route
@@ -154,5 +150,21 @@ threads in a fresh database.
   - [x] Validate the combined runner, workflow and publication changes. Both
     independent reviews and focused rechecks passed after fixes. All 1,633
     tests passed on the same tree.
+  - [x] Run a supervised local cleanup smoke test without publishing on 2026-12-24 against
+    `263.8311.190`. Codex coordinated and coded, with Claude as the sole configured
+    reviewer. The run used five decisions, one consultation, one critique and two
+    worker attempts. A Windows Gradle cache cleanup interruption required a resume
+    with a disposable workaround. Coordination stalled and Python took over.
+    The run ended in `goal_not_met` with no changes, formal review or confirmation.
+    Local configuration influenced the worker. Local runs are for smoke testing only.
+  - [ ] Before hub deployment, resolve the earlier Codex error despite matching
+    native metadata, validate authenticated model metadata and verify live
+    command and write isolation. Neither the write test nor the absence of
+    markers proves command isolation. See [history](history.md).
   - [ ] Obtain separate deployment approval, verify the caller, preserve its
     schedule, advance all three hub pins last and verify the cutover.
+  - [ ] Validate the historical compatibility case in CI on the pinned factory.
+    Record the plugin base commit, target IDE build and roles. Codex coordinates
+    and codes. Claude is the primary reviewer and Codex the secondary when quota
+    permits. Check verification, review, confirmation and the publication decision
+    against the resulting commit. No matching local run is required.

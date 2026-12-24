@@ -109,9 +109,23 @@ def _download(url: str, dest: Path, end: float) -> Path:
         _rmtree(tmp)
 
 
+def _entry_metadata(info: zipfile.ZipInfo) -> tuple:
+    return (info.orig_filename, info.filename, info.date_time, info.compress_type,
+            info.comment, info.extra, info.create_system, info.create_version,
+            info.extract_version, info.reserved, info.flag_bits, info.volume,
+            info.internal_attr, info.external_attr, info.CRC, info.compress_size, info.file_size)
+
+
 def _unpack(jar, tmp: Path) -> None:
     with zipfile.ZipFile(jar) as z:
+        # ideaIC 202.6397.94 repeats central records. Only the first reference has
+        # the correct overlap boundary in zipfile. Distinct offsets can share a name.
+        entries: dict[int, zipfile.ZipInfo] = {}
         for info in z.infolist():
+            first = entries.setdefault(info.header_offset, info)
+            if first is not info and _entry_metadata(first) != _entry_metadata(info):
+                raise zipfile.BadZipFile(f"Conflicting entries at offset {info.header_offset}")
+        for info in entries.values():
             name = info.filename
             # Zip-slip: an entry must stay inside tmp.
             if (not name.endswith(KEEP) or name.startswith(("/", "\\"))

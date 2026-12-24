@@ -149,6 +149,58 @@ def test_discarded_codex_attempt_keeps_redacted_events(monkeypatch, tmp_path):
     assert all("[REDACTED]" in e and secret not in e and "partial" not in e for e in excerpts)
 
 
+@pytest.mark.parametrize("run_fails", [False, True])
+def test_locked_gradle_cache_preserves_codex_outcome(monkeypatch, tmp_path, caplog, run_fails):
+    monkeypatch.delenv("FACTORY_AGENT_CMD", raising=False)
+    monkeypatch.setattr(agents.tempfile, "tempdir", str(tmp_path))
+    failure = OSError("coder failed")
+    homes = []
+
+    def invoke(cmd, env, **kwargs):
+        homes.append(env["GRADLE_USER_HOME"])
+        if run_fails:
+            raise failure
+        return 0, json.dumps({"type": "item.completed", "item": {
+            "type": "agent_message", "text": "done"}}), ""
+
+    def locked(home, **kwargs):
+        assert homes == [home] and Path(home).parent == tmp_path
+        raise PermissionError(f"secret in path {home}")
+
+    monkeypatch.setattr(agents, "run", invoke)
+    monkeypatch.setattr(agents, "shutil", SimpleNamespace(rmtree=locked))
+    if run_fails:
+        with pytest.raises(OSError) as error:
+            agents.run_coding_agent(".", "fix", spec="codex")
+        assert error.value is failure
+    else:
+        result = agents.run_coding_agent(".", "fix", spec="codex")
+        assert result.rc == 0 and result.output == "done"
+    assert "temporary Codex Gradle cache" in caplog.text
+    assert "secret" not in caplog.text and homes[0] not in caplog.text
+
+
+def test_gradle_cleanup_continues_after_first_lock(monkeypatch, tmp_path, caplog):
+    home = tmp_path / "private-cache"
+    home.mkdir()
+    for name in ("a", "b"):
+        (home / name).touch()
+    unlink = os.unlink
+    attempted = []
+
+    def lock_first(path, **kwargs):
+        attempted.append(Path(path).name)
+        if len(attempted) == 1:
+            raise PermissionError(str(home))
+        unlink(path, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", lock_first)
+    agents._remove_gradle_cache(str(home))
+    assert sorted(attempted) == ["a", "b"]
+    assert list(home.iterdir()) == [home / attempted[0]]
+    assert caplog.text.count("temporary Codex Gradle cache") == 1 and str(home) not in caplog.text
+
+
 @pytest.mark.parametrize("coder", ["claude:opus:medium", "codex:gpt-6.2-sol:high"])
 @pytest.mark.parametrize("reviewer", ["claude:sonnet:high", "codex:gpt-6-luna:high"])
 def test_provider_matrix(coder, reviewer):

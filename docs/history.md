@@ -3,6 +3,21 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-24 — Tighten consultation limits and preserve worker results
+
+The coordinator could still request a third consultation. Python now removes that
+choice after two panels. An empty optional panel used to interrupt coordination.
+The coordinator can now escalate or proceed without advice. Required advice
+and unanimous acceptance of a requested critique remain mandatory. Partial Codex
+failure output can explain login or quota errors without authorizing session recovery.
+
+A Windows lock interrupted a [supervised cleanup run](option-d.md) during removal
+of the worker's temporary Gradle cache. Cleanup now skips locked files, warns
+once without paths and preserves the worker result. An older platform source jar
+also repeated central directory records.
+Read identical references once while rejecting conflicting metadata at one offset
+and retaining archive safety checks.
+
 ## 2026-12-24 — Make orchestration permanent and separate confirmation from compute
 
 Batch 7 enables orchestration for agent runs on start and resume. Verify-only stays
