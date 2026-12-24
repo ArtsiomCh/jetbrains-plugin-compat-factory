@@ -48,10 +48,16 @@ inherit those variables. Scheduled runs use the variables directly.
 | Role | Local flag | Dispatch field | Persistent variable |
 |---|---|---|---|
 | Coder | `--agent` | `agent` | `FACTORY_AGENT` |
+| Coordinator | `--orchestrator` | `orchestrator` | `FACTORY_ORCHESTRATOR` |
 | Required reviewer | `--reviewer` | `reviewer` | `FACTORY_REVIEWER` |
 | Optional reviewer | `--reviewer-second` | `reviewer_second` | `FACTORY_REVIEWER_SECOND` |
 
-For example, pick one row and set the second reviewer to `none` to run just these two sessions.
+Orchestration is always active on agent runs, including resume. Verify-only skips it.
+The coordinator defaults to the native coder in a separate session. With a custom
+`FACTORY_AGENT_CMD`, select a coordinator explicitly. Log in to its CLI as well
+if it uses a different provider. Local resume restores the saved selection.
+
+For example, pick one row and set the second reviewer to `none` for a single reviewer.
 
 | Configuration | Coder | Reviewer |
 |---|---|---|
@@ -179,6 +185,57 @@ a new IDE build. Merged-unchanged PRs get only the `compat-factory-evaluated` la
 human commits or comments get one comment with an explanation and a prefilled report link, then the label.
 `FACTORY_SELF_EVAL=off` turns this off too.
 
+## Check a held draft
+
+After compute, the separate `confirm` job uses only the reviewer login and runs
+no plugin code. A fresh reviewer gets one check of eligible reported fixes on
+the exact revision. Check the job result and the publish log. Publish checks the
+job's receipt independently. A failed or missing check, unresolved finding,
+incomplete or truncated evidence, or ineligible claim leaves the affected
+correctness or compatibility finding open. Other kinds alone do not hold the PR.
+Rerunning publish cannot buy another review. Inspect the full diff before merging
+because confirmation cannot detect findings omitted by compute.
+
+## Recover after a one-way cutover
+
+The hub cutover is pending. This version always uses orchestration for agent runs.
+Fix failures on a newer revision. The older parser tested at `a8e732d` reads a
+new pause but drops the review hold and spent budget in `limits`, even when a
+pending push reached the remote.
+
+Before cutover, inventory paused drafts and local checkpoints. Record the hub
+caller revision, schedule, enabled state and configuration. Check that `FACTORY_SHA`
+and both reusable workflow references (`compat-plugin.yml` and `compat-evaluate.yml`)
+agree on a full commit reachable from the factory default branch.
+
+1. Stop the hub. Clear `FACTORY_HUB_ENABLED`, prevent dispatches and reruns, and
+   check queued and running jobs. The gate cannot stop admitted work. Stop local
+   writers too and wait for active writers to finish before reconciling writes.
+2. Check each plugin repository for drafts labelled `compat-factory-paused`,
+   including future resets. Check interrupted publish logs for missing labels.
+   Compare live branches, PRs and tags with pending intents before retrying any
+   write. For a pause, compare the branch and PR head with `head` and `pending_head`
+   in the hidden block. If the pending commit landed, reconcile on that commit
+   and collect interrupted answers again if needed. If the original head remains,
+   don't assume the push succeeded. Stop for inspection on any mismatch or unclear
+   ownership.
+3. Preserve checkpoints and worktrees. Account for every pause, including legacy
+   drafts without `limits`. Preserve recorded attempts, budgets and holds. If safe
+   continuation cannot be established, hand the draft to a maintainer. Remove
+   **only** the pause label, leaving the draft, branch and hidden block intact.
+   Record outstanding review and budget information with the maintainer.
+4. Fix and test the failure with orchestration enabled. Continue through Python
+   only when safe. Stop for human attention if a mandatory critique or safety
+   check cannot be satisfied. A correctness or compatibility fix needs fresh
+   reviewer confirmation. A failed, unavailable or unresolved recheck keeps the
+   PR in draft.
+5. Keep the hub stopped until all pending writes and drafts are accounted for.
+   Obtain separate deployment approval before advancing all three pins to the
+   reviewed fix. Preserve the schedule, verify the pins on the hub default branch
+   and check that handed-over drafts remain unlabelled for pause and unchanged.
+   On the first authorized run verify the revision and PR selection. Stop on a
+   mismatch.
+
 ## Paused PRs
 
 A draft labelled `compat-factory-paused` holds work an AI's usage limit stopped (its first line says which AI and until when, UTC), or work the CI job's 6 hours didn't leave time for.
@@ -209,7 +266,7 @@ An AI coding agent in your clone of this repository can do most steps with you: 
    cp .github/workflows/compat-factory.yml ../<hub>/.github/workflows/
    git -C ../<hub> add .github && git -C ../<hub> commit -m "Add the hub workflow" && git -C ../<hub> push
    ```
-   Leave its pin as it is: `FACTORY_SHA` and the run job's `uses:` name the same commit of this repository's main ([Bump pinned versions](#bump-pinned-versions) moves both). Private, because OpenAI allows the ChatGPT login CI uses for Codex only in private repositories, and the run's artifacts (prepare's bundle, the transcripts) hold plugin source that anyone signed in could download from a public one. The workflow refuses to run in a public repository. It can't hide runs made before a change of visibility: delete the hub's workflow runs before making it anything but private.
+   Leave its pin as it is: `FACTORY_SHA` and the run and evaluate jobs' `uses:` references name the same commit of this repository's main ([Bump pinned versions](#bump-pinned-versions) moves all three). Private, because OpenAI allows the ChatGPT login CI uses for Codex only in private repositories, and the run's artifacts (prepare's bundle, the transcripts) hold plugin source that anyone signed in could download from a public one. The workflow refuses to run in a public repository. It can't hide runs made before a change of visibility: delete the hub's workflow runs before making it anything but private.
 2. **A GitHub App** (Settings > Developer settings > GitHub Apps > New). Any unique name; the Homepage URL is required but unused, so the hub's URL will do. No webhook (untick Active). Repository permissions: Contents, Pull requests and Issues read/write, Environments read/write, Metadata read; no Workflows. An App has one set of permissions for all its installations, so each job narrows its token: prepare and publish to contents, pull requests and issues on one plugin repo, codex-login to environments on the hub. "Where can this GitHub App be installed": "Only on this account" when the hub and every plugin repo belong to one account; "Any account" when a plugin repo belongs to another (an organisation's), which then needs its own installation. Generate a private key, and note the App's Client ID (it starts with `Iv`; the numeric App ID next to it isn't used).
 3. **Install the App** on "Only select repositories": the hub and each plugin repo, once per account.
 4. **Two environments** in the hub (Settings > Environments), `factory-github` and `factory-ai`, each with Deployment branches and tags set to "Selected branches and tags" and only the default branch, by its exact name.
@@ -313,7 +370,7 @@ echo setuptools | uv pip compile pyproject.toml - --generate-hashes --no-header 
 
 ## Deploy options
 
-- **GitHub Actions** (in use). `prepare` decides whether there is work for `compute`. When selected, `codex-login` follows `roles` independently of `prepare` and restores, refreshes when due, and copies a configured login before compute. By default the fixer starts at `claude:opus:medium` and runs `claude:opus:high` after a failed build or verify, or a revise (`FACTORY_AGENT_RETRY`, [design](design.md#coder-attempts)). With a Codex login, the required reviewer defaults to `codex:gpt-6.2-sol:medium` (fallback `codex:gpt-6-luna:high`) and the second to `claude:opus:medium`. With an empty or unset login the required one defaults to `claude:opus:high` (fallback `claude:sonnet:high`) and there is no second. With `--auto-gate`, the PR opens ready for review, or as a draft saying why when a correctness or compatibility concern was declined or left unanswered; merging is the human gate. Escalations are drafts. Pushes and PRs use the App's token so their events start the plugin repo's workflows. ([design](design.md#ci-setup), [setup](#set-up-the-hub))
+- **GitHub Actions** (in use). `prepare` decides whether there is work for `compute`. When selected, `codex-login` follows `roles` independently of `prepare` and restores, refreshes when due, and copies a configured login before compute. By default the fixer starts at `claude:opus:medium` and runs `claude:opus:high` after a failed build or verify, or a revise (`FACTORY_AGENT_RETRY`, [design](design.md#coder-attempts)). With a Codex login, the required reviewer defaults to `codex:gpt-6.2-sol:medium` (fallback `codex:gpt-6-luna:high`) and the second to `claude:opus:medium`. With an empty or unset login the required one defaults to `claude:opus:high` (fallback `claude:sonnet:high`) and there is no second. With `--auto-gate`, the PR opens ready for review, or as a draft saying why when a correctness or compatibility concern [remains unresolved](#check-a-held-draft); merging is the human gate. Escalations are drafts. Pushes and PRs use the App's token so their events start the plugin repo's workflows. ([design](design.md#ci-setup), [setup](#set-up-the-hub))
 
 ## Verify against your setup
 

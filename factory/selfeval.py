@@ -291,8 +291,8 @@ _STOPPED_TEXT = {"": "didn't finish", "usage_limit": "hit a usage limit", "timeo
                  "job_time": "was cut off at the job's deadline", "error": "failed"}
 _STOP_TEXT = {
     "finished": "The run finished and its pull request is ready for the maintainer.",
-    "held_concerns": "The run finished, and its pull request waits as a draft because a correctness or "
-                     "compatibility concern was declined or left unanswered.",
+    "held_concerns": "Before confirmation, the factory held the pull request in draft because a correctness "
+                     "or compatibility concern was declined, went unanswered or had an unconfirmed fix.",
     "nothing_to_change": "The run stopped because there was nothing to change.",
     "coder_limit": "The run stopped because the coder was at its usage limit.",
     "reviewer_limit": "The run stopped because the reviewer was at its usage limit.",
@@ -1100,6 +1100,8 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
                               state.get("self_eval", os.environ.get(SETTING) or "auto"), roles)
             # Standalone retro can have a different environment from the checkpoint's CLI flags.
             vendors = agents.role_vendors(roles) if roles else {"claude", "codex"}
+            if coordinator := state.get("orchestrator"):
+                vendors.add(coordinator.partition(":")[0])
             if value != "off":
                 vendors.update(("claude", "codex") if value == "auto" else [value.partition(":")[0]])
             secrets = transcripts.secret_values(vendors=vendors)

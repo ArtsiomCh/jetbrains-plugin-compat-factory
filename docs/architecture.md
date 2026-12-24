@@ -120,6 +120,18 @@ these nodes, `pause` and `hand_over` describe their GitHub write as a `publish.I
 carries out ([publish.py](../factory/publish.py)) or, in a run continued from `prepare` with `--intent`, records for `run.py publish`.
 Each invocation reconciles the checked intent with GitHub before writing, including the
 first attempt in a fresh publish job.
+
+**Trusted confirmation.** In split CI, `open_pr` records a proposed write. Between
+compute and publish, `confirm` uses the pinned factory and the reviewer login, with
+no plugin execution or publisher credentials. A fresh reviewer checks eligible
+reported fixes once against the exact revision. [confirmation.py](../factory/confirmation.py)
+requires a complete answer for each claim and confirmation of every holding claim.
+The receipt travels as a job output, outside compute's artifacts. The publisher
+independently recomputes the digest from the run context, preparation record, intent,
+full branch diff and revision diff before clearing a review hold. Missing,
+truncated, incomplete or ineligible evidence cannot clear it. This boundary cannot
+detect findings omitted by compute. The ordinary publication guards still apply.
+
 A run can also be split at the other end: `run.py prepare` runs the graph up to `bump_versions` and leaves
 a record and a bundle. `start --from-prep` restores the prepared state with the new checkout paths
 and starts at the bump ([prep.py](../factory/prep.py)).
@@ -134,22 +146,23 @@ evaluator so `resume` can restore them without storing custom shell commands. St
 loads those roles and applies evaluator overrides before collecting secrets for redaction.
 For custom commands or missing role data it collects all known credentials.
 
-**Staged provider sessions.** The hub passes a separate `orchestrator` spec to compute. The runner
-saves that spec only on CLI runs. Tests can inject a session factory into `Runner`.
+**Provider sessions.** The hub passes a separate `orchestrator` spec to compute.
+Agent runs use the session factory on start and resume. Verify-only bypasses it.
+Tests can inject a session factory into `Runner`.
 [sessions.py](../factory/orchestration/sessions.py) provides the session interface.
 Its context manager binds one provider, model, effort and response schema to an isolated temporary
 directory. The CLI gets a prompt on stdin and a small environment with its own login. Claude uses
 safe mode with an empty tool list. Codex gets a new schema and answer path each turn, ignores user
 config and rules, and requests a read-only sandbox with shell, plugins, hooks and delegation disabled.
 Read-only still allows commands. The pinned Windows CLI reports `shell_tool` off but `unified_exec`
-on even with both disable flags. Confirm command isolation before enabling the dispatcher.
+on even with both disable flags. Command isolation remains unproven.
 
 Only the live session object holds the optional resume ID. Provider CLIs can retain local history.
 The caller gets a validated response or a bounded error category, token counts and elapsed time.
 A confirmed missing ID allows one fresh start with the caller's compact state within the same
 timeout. A changed ID, invalid output or other failure ends the turn without replay.
 
-**Offline decision turn.** [decisions.py](../factory/orchestration/decisions.py) takes an injected
+**Decision turn.** [decisions.py](../factory/orchestration/decisions.py) takes an injected
 session and a trusted reader that checks the checkout and returns the completed node, HEAD and state.
 It snapshots that boundary, recomputes the existing verify or review route and sends only the phase,
 eligible actions and build and blocking flags on every turn. It checks the checkout again, rejects
@@ -157,7 +170,7 @@ changed evidence and authorizes against fresh state. Inspect returns fixed verif
 counts and flags. The required reason stays out of the intent. The standalone turn cannot
 consult, grill or execute an intent.
 
-**Offline fix handoff.** [consultation.py](../factory/orchestration/consultation.py) adds an
+**Fix handoff.** [consultation.py](../factory/orchestration/consultation.py) adds an
 injected session factory and worker callback at a fix boundary. The resolved reviewer roles
 supply the lineup without another login or setting. Consultants get identical counts, flags
 and recognized categories. Critics also get the selected proposal, without attribution,
@@ -165,23 +178,23 @@ other proposals or coordinator rationale. Python checks the entire boundary afte
 turn and again before dispatch. Proposal IDs expire when the call returns. A grill narrows
 the available IDs to the one critiqued. The worker prompt carries that design, consultation
 coverage and all objections and checks. No record enters the review round or snapshot.
-The injected path passes advice transiently to `nodes.fix`, which owns quota, reservation,
+The runner passes advice transiently to `nodes.fix`, which owns quota, reservation,
 output files and launch. Verification and gate routing stay in Python.
 
-**Offline formal review.** [review.py](../factory/orchestration/review.py) models one round
+**Formal review.** [review.py](../factory/orchestration/review.py) models one round
 with injected read-only sessions and a trusted checkout reader. The reader checks identity,
 cleanliness and branch guards, supplies the verified boundary and computes the diff to HEAD
 from the base for review and from the reviewed commit for recheck. When model review
 is required, `ReviewRound.start` returns review unavailable before building a prompt
 if the branch diff exceeds `MAX_DIFF_CHARS`. Every turn ends with a
-fresh comparison of the evidence. The prototype uses the existing round and failure state
+fresh comparison of the evidence. The review uses the existing round and failure state
 formats and routes. It keeps dispositions and confirmation in memory, separate from answers.
 The caller must reserve the single recheck atomically before dispatch, even if it fails.
 Only an exact set of answers to the focused questions can supply confirmation. The assessment
 lists holds and escalations and grants no permission to publish.
 
 `Runner` still calls `nodes.review`, which owns quota, retries, parallel calls and audit
-events. With injection it requires a complete branch diff within the prompt cap.
+events. Model review requires a complete branch diff within the prompt cap.
 [runtime.py](../factory/orchestration/runtime.py) checkpoints an eligible boundary after
 verification or review. It opens a fresh coordinator session for that boundary, feeds
 inspection results into the next choice and reserves decisions and panels in SQLite
@@ -259,7 +272,7 @@ bundle or extra permission is needed. Both evaluators check citations against th
 | [jetbrains.py](../factory/jetbrains.py) | Latest build and release version from JetBrains' releases feed | network |
 | [run.py](../run.py) | CLI: `start` (also `--from-prep`), `resume`, `detect`, `prepare`, `publish`, `retro`; SQLite checkpoints; exit codes; step outputs for CI | |
 | [.github/workflows/compat-factory.yml](../.github/workflows/compat-factory.yml) | The hub (off until `FACTORY_HUB_ENABLED`): reads `plugins.yml`, runs each plugin through the public repository's `compat-plugin.yml` pinned by commit, whose jobs fetch the factory at that file's commit | |
-| [.github/workflows/compat-plugin.yml](../.github/workflows/compat-plugin.yml) | One plugin in the hub: `prepare` (App token), optional `codex-login`, then `compute` (no GitHub access) and `publish` (App token) | |
+| [.github/workflows/compat-plugin.yml](../.github/workflows/compat-plugin.yml) | One plugin in the hub: `prepare` (App token), optional `codex-login`, then `compute`, `confirm` (AI only) and `publish` (App token) | |
 | [.github/workflows/compat-evaluate.yml](../.github/workflows/compat-evaluate.yml) | Closed PR evaluation for one plugin: `gather` (read-only App token + hub `actions: read`), `evaluate` (AI logins, no GitHub access), `comment` (`issues: write`, `pull-requests: write`, no AI login) | |
 | [requirements.lock](../requirements.lock) | CI's Python packages: exact versions with hashes ([operations](operations.md#bump-pinned-versions)) | |
 

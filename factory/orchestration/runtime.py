@@ -1,4 +1,4 @@
-"""Injected runner boundary. No CLI or environment setting installs a session factory."""
+"""Runner coordination for normal starts and resumes, with isolated sessions supplied by the CLI."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -228,7 +228,7 @@ class Runtime:
                 self.local.update(boundary=token, inspected=[], dispatched=False)
             elif self.local.pop("dispatched", False):
                 self.counts["stalled"] = min(2, self.counts["stalled"] + 1)
-            if self.completed == "verify" and "finish" in _eligible(self.at):
+            if not self.state.get("intent_file") and self.completed == "verify" and "finish" in _eligible(self.at):
                 self.recheck()
             if self.local.get("disabled"):
                 return self.route, ""

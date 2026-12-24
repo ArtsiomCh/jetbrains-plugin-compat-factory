@@ -1,8 +1,7 @@
 # The hub: a private repository holding this file and plugins.yml runs the factory for every plugin repo
 # listed there, with a GitHub App instead of per-repo tokens (docs/design.md, "CI setup"). One plugin at a
-# time, each in three jobs of the public repository's compat-plugin.yml, pinned by commit below: prepare
-# (GitHub access, no plugin code), compute (plugin code and the agents, no GitHub access) and publish (the
-# App again, checking what compute recorded).
+# time through the public repository's compat-plugin.yml, pinned by commit below. Only compute runs
+# plugin code. Confirmation runs separately with one reviewer login and no GitHub access.
 # Off until the repository variable FACTORY_HUB_ENABLED is true, so a copy of this file never runs by itself.
 name: IDE compatibility factory
 
@@ -16,7 +15,7 @@ on:
         description: Coder (vendor:model:effort), blank uses the repository setting
         type: string
       orchestrator:
-        description: Reserved orchestrator (vendor:model:effort), blank inherits repository setting or coder
+        description: Orchestrator (vendor:model:effort), blank inherits repository setting or coder
         type: string
       reviewer:
         description: Required reviewer (vendor:model:effort)
@@ -138,17 +137,7 @@ jobs:
           FACTORY_AGENT_FALLBACK: ${{ vars.FACTORY_AGENT_FALLBACK }}
           FACTORY_REVIEWER_FALLBACK: ${{ vars.FACTORY_REVIEWER_FALLBACK }}
           FACTORY_SELF_EVAL: ${{ vars.FACTORY_SELF_EVAL }}
-        run: |
-          if [ -f .factory/factory/providers.py ]; then
-            python -I -m factory.providers
-          elif [ "$VERIFY_ONLY" = true ]; then
-            echo 'agents={"codex":false,"claude":false}' >> "$GITHUB_OUTPUT"
-          elif [ -n "$FACTORY_AGENT$FACTORY_AGENT_RETRY$FACTORY_AGENT_FALLBACK$INPUT_FACTORY_AGENT$INPUT_FACTORY_REVIEWER$INPUT_FACTORY_REVIEWER_SECOND" ]; then
-            echo "::error::Update all three factory pins to a revision supporting agent selection"
-            exit 1
-          else
-            echo 'agents={"codex":true,"claude":true}' >> "$GITHUB_OUTPUT"
-          fi
+        run: python -I -m factory.providers
 
       - name: Plugins to run
         id: matrix

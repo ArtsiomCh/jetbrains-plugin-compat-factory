@@ -230,7 +230,12 @@ def test_start_from_prep_configures_ci_reviewer(monkeypatch, tmp_path, capsys, c
                                                 logged):
     from_prep(monkeypatch, tmp_path, tmp_path / "intent.json")
     monkeypatch.setattr(run.prep, "read", lambda d: {"verify_only": verify_only})
-    monkeypatch.setattr(run, "seed", lambda *a: None)
+
+    def seed(runner, record, prep_dir, repo, options):
+        assert runner.sessions is (None if verify_only else run.sessions.session)
+        assert options.get("orchestrator") == (None if verify_only else "claude:opus:medium")
+
+    monkeypatch.setattr(run, "seed", seed)
     monkeypatch.setattr(run, "drive", lambda *a, **k: "already_handled")
     monkeypatch.delenv("FACTORY_AGENT_CMD", raising=False)
     monkeypatch.delenv("FACTORY_AGENT", raising=False)

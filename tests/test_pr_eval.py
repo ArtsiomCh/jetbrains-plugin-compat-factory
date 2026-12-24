@@ -801,7 +801,8 @@ def test_body_carries_review_rounds_and_the_target_build_but_never_the_hub_run()
     assert query["review_rounds"] == "2" and query["builds"] == "target 263.7307.200"
     assert "123456" not in json.dumps(query) and "hub_run" not in query
     assert "The factory used 2 fix attempts and 2 review rounds on it." in query["observed"]
-    assert "How its last run ended: the run finished, and its pull request waits as a draft" in query["observed"]
+    assert "How its last run ended: before confirmation, the factory held the pull request in draft" in query["observed"]
+    assert "had an unconfirmed fix" in query["observed"]
 
 
 def test_body_takes_review_rounds_from_the_run_end_comment_for_an_older_marker():

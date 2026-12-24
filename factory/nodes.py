@@ -1079,7 +1079,7 @@ def _review_lines(state) -> list[str]:
 def held_reason(state) -> str | None:
     """Why a finished PR waits as a draft for a human instead of going ready (docs/design.md, "Review")."""
     if state.get("limits", {}).get("hold"):
-        return "a correctness or compatibility concern lacks fresh confirmation"
+        return publish.CONFIRMATION_HOLD
     if not (held := routes.open_concerns(state)):
         return None
     numbers = ", ".join(str(c["n"]) for c in held)
@@ -1136,6 +1136,9 @@ def _publish(state, intent: publish.Intent, **update) -> dict:
     # pause.render): CI's publish job doesn't hold the AI logins. Not inside a state block, which
     # render cleaned field by field; a replacement there could break its marker or a commit.
     secrets = transcripts.secret_values()
+    if intent.held and state.get("intent_file"):
+        from .confirmation import export
+        intent = dataclasses.replace(intent, evidence=transcripts.redact_data(export(state, intent.sha), secrets))
     texts = {f: _redact_outside_blocks(getattr(intent, f), secrets)
              for f in ("title", "body", "label_text", "comment", "done") if getattr(intent, f)}
     intent = dataclasses.replace(intent, **texts, progress=transcripts.redact_data(intent.progress, secrets),
@@ -1234,7 +1237,7 @@ def open_pr(state):
     # Locally the maintainer approved at the gate, which showed the same reason.
     held = held_reason(state) if state.get("auto_gate") else None
     if held:
-        header = f"Draft for a human review: {held}. Check that, then mark it ready.\n\n" + header
+        header = publish.DRAFT_HEADER.format(held) + header
     body = _pr_body(state, header + _header_notes(state))
     if state.get("resume"):
         return _resumed_end(state, title, body, ready=not held, held=bool(held),

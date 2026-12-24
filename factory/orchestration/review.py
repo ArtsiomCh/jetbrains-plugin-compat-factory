@@ -247,6 +247,11 @@ class ReviewRound:
         return self._set_items(concerns, Dispositions.model_validate(turn.answer))
 
     def _set_items(self, concerns, dispositions):
+        self.items = self.ordered(concerns, dispositions)
+        return self.items
+
+    @staticmethod
+    def ordered(concerns, dispositions):
         numbers = [c["n"] for c in concerns]
         by_id = _cover(dispositions.items, numbers)
         for item in by_id.values():
@@ -256,17 +261,20 @@ class ReviewRound:
                     raise ValueError("invalid duplicate")
             elif item.duplicate_of is not None:
                 raise ValueError("unexpected duplicate target")
-        self.items = tuple(by_id[n] for n in numbers)
-        return self.items
+        return tuple(by_id[n] for n in numbers)
 
-    def _claims(self, state):
+    @staticmethod
+    def claims(state, items):
         answers = state.get("answers")
-        if not isinstance(answers, dict) or answers.keys() != {str(item.n) for item in self.items}:
+        if not isinstance(answers, dict) or answers.keys() != {str(item.n) for item in items}:
             raise ValueError("incomplete answers")
-        accepted = {item.n for item in self.items if item.action == "accepted"}
+        accepted = {item.n for item in items if item.action == "accepted"}
         claims = []
-        for item, finding in zip(self.items, state["review"]["concerns"], strict=True):
+        for item, finding in zip(items, state["review"]["concerns"], strict=True):
             answer = _Answer.model_validate(answers[str(item.n)])
+            # The coder's answer reader clips at this boundary without a truncation flag.
+            if len(answer.text) >= agents.MAX_ANSWER_CHARS:
+                raise ValueError("possibly truncated answer")
             if answer.status != "unanswered" and not answer.text.strip():
                 raise ValueError("missing answer detail")
             if answer.status == "fixed" and (item.n in accepted or item.duplicate_of in accepted):
@@ -281,7 +289,7 @@ class ReviewRound:
         if (not self.items or "finish" not in _eligible(at) or at.head == state["reviewed_sha"]
                 or before.diff_from != state["reviewed_sha"] or not before.diff.strip()):
             raise ValueError("ineligible recheck")
-        claims = self._claims(state)
+        claims = self.claims(state, self.items)
         if not claims:
             raise ValueError("no accepted claimed fixes")
         prompt = ("Check only the numbered claims against the revision. Never add findings or use tools. "
@@ -308,7 +316,7 @@ class ReviewRound:
         if self.items is None or "finish" not in _eligible(before.at):
             raise ValueError("ineligible assessment")
         if state.get("answers") is not None:
-            self._claims(state)
+            self.claims(state, self.items)
         held = {c["n"] for c in routes.open_concerns(state)}
         if state.get("auto_gate"):
             confirmed = set()

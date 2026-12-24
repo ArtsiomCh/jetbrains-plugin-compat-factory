@@ -4,7 +4,7 @@
 
 A Python runner that keeps a JetBrains plugin compatible with new IDE builds. For the newest
 build on a channel, it widens `pluginUntilBuild` if needed, builds, runs the tests and the Plugin Verifier, and
-when something breaks, has a coding agent fix it and reviewer agents review the fix, once. The result is a PR that a
+when something breaks, has a coding agent fix it. Reviewers run one full round and can check reported fixes once. The result is a PR that a
 human merges, or, when nothing needed changing, a tag that records the build as checked.
 
 ## See it work
@@ -25,7 +25,9 @@ The design question is not "can an agent fix this" but "what is each party allow
 | Party | Decides | Limited by |
 |---|---|---|
 | **Coder** (Claude Code by default, or Codex) | the fix, in its own git worktree, with the IntelliJ Platform sources of the target and the oldest supported build | a job with no repository token (`permissions: {}`): it can't push or call GitHub's API. It still has network access, and the code it edits runs in that job |
-| **Reviewers** (Claude Code or Codex, one required and one optional) | approve or raise concerns, in one round: each in its own fresh read-only session, blind to the other. The coder answers each concern, fixed or declined, and nobody reviews the answer | read-only tools in a clean checkout of the branch. The coder's commit messages reach them marked as data, not instructions; they can still argue, which is why a human merges |
+| **Coordinator** | suggest the next action, request advice and assess findings | Python enforces the allowed actions, budgets, verification and approval gates |
+| **Reviewers** (Claude Code or Codex, one required and one optional) | approve or raise concerns in independent, blind sessions. The coder answers each concern | read-only tools in a clean checkout of the branch |
+| **Confirm**, a separate job | ask a fresh reviewer once whether the reported fixes resolve the findings on the exact commit | AI credentials only, no plugin execution. Findings omitted by compute remain undetectable |
 | **Hard guards**, plain Python | reject the diff outright: since-build or `failureLevel` changes, CI or agent-config edits, removed or disabled tests | nothing a model says: when they fail, no model review runs, and publishing checks them again outside the agents' job. They are line checks, so they catch the obvious cases and the reviewer covers the rest |
 | **Publish**, a separate job | push the recorded commit to a `compat/` or `compat-cleanup/` branch, open or update its PR, or push a `compat-checked/` tag | runs no plugin code, and refuses any other ref before any remote write. Its token could write more: that rule is the factory's, since private repos on GitHub Free have no branch protection |
 | **The maintainer** | the merge; in a local run, also approve or send the fix back with a note | nothing: the factory never merges or pushes to the default branch |
@@ -57,8 +59,10 @@ Simplified: cleanup runs, pausing at a usage limit or the CI job's clock, and ha
 the [full graph](docs/architecture.md#the-graph).
 
 On CI, one hub repository runs the factory on a nightly schedule for every plugin repo in its `plugins.yml`,
-through a GitHub App, as three jobs per plugin: **prepare** (GitHub access, no plugin code), **compute**
-(plugin code and agents, no repository token) and **publish** (checked writes only). A hub is a private
+through a GitHub App. **Prepare** selects work, **compute** runs plugin code and agents without a
+repository token, **confirm** checks eligible claims and **publish** independently checks the receipt
+before clearing a review hold. Unresolved correctness or compatibility findings keep the PR in draft.
+A hub is a private
 repository holding only the hub workflow and its `plugins.yml`; it calls this repository's workflow pinned by
 commit, so every run uses code from this repository's main. Private, because its run artifacts hold the
 coder's transcripts of private plugin code, and Codex's ChatGPT login is allowed only in private
@@ -104,9 +108,10 @@ Either role also accepts `claude:opus:medium`. The hub offers the same choices o
 through repository variables for scheduled runs. See [Choose agents](docs/operations.md#choose-agents)
 for both mixed configurations, login requirements and the workflow pin needed to enable them.
 
-During the [orchestration rollout](docs/option-d.md), `start --orchestrator` and
-`FACTORY_ORCHESTRATOR` reserve a provider in the same format. They default to the native coder.
-The factory records the choice without starting another agent or requiring another login.
+Orchestration runs on `start` and `resume` except for verify-only runs. It defaults to the native
+coder. With a custom coder command, select a logged-in provider using `start --orchestrator` or
+`FACTORY_ORCHESTRATOR` in the same format. There is no off switch.
+The [hub cutover](docs/option-d.md) still needs review and deployment approval.
 
 To run it every night on your own plugins, set up a hub: a private repository with a copy of the hub
 workflow, your `plugins.yml` and a GitHub App. [Set up the hub](docs/operations.md#set-up-the-hub) lists what

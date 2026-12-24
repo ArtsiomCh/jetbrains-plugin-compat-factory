@@ -343,7 +343,8 @@ Path("build/reports/pluginVerifier/IU-263.1").mkdir(parents=True)
 raise SystemExit(0 if fixed else 1)
 """
     run.seed(runner, record, out, tmp_path / "compute" / "plugin",
-             {"intent_file": str(intent), "auto_gate": True, "verify_cmd": [sys.executable, "-c", script]})
+             {"intent_file": str(intent), "auto_gate": True, "limits": limits.initial(),
+              "verify_cmd": [sys.executable, "-c", script]})
     wt = Path(runner.state["worktree"])
 
     def fix(state):
@@ -427,7 +428,7 @@ def forge(tmp_path, out, record, edit=None, orphan=False, **fields):
     bundle = tmp_path / "forge" / "result.bundle"
     git(work, "bundle", "create", str(bundle), f"refs/heads/{record['branch']}")
     values = {"kind": "pr", "worktree": "/elsewhere", "done": "::error::injected", "sha": sha,
-              "op": record["state"]["run_id"],
+              "op": record["state"]["run_id"], "limits": limits.initial(),
               "branch": record["branch"], "base": "main", "title": "Compatibility", "body": "b", **fields}
     intent = tmp_path / "forge" / "intent.json"
     publish.record(publish.Intent(**values), intent)
@@ -583,7 +584,7 @@ def test_a_first_pause_block_is_rewritten_from_the_prepared_run(plugin, monkeypa
     monkeypatch.setattr(publish, "update_pr", lambda n, cwd, **f: updates.append(("update", f)))
     forged = pause.render(pause.Paused(
         build="999.1", version="2099.1", channel="eap", also_fix=[], attempts=2, role="time", cli="", reason="r",
-        resets_at=None, paused_at=pause.now() + 10 ** 6, head="a" * 40, pending_head="b" * 40,
+        resets_at=None, paused_at=pause.now() + 10 ** 6, head="a" * 40, pending_head="b" * 40, limits=limits.initial(),
         round={"sha": "a" * 40, "reviews": [], "concerns": [], "skipped": "", "guards_only": "", "trusted": True,
                "answers": None}))
     intent, bundle, sha = forge(tmp_path, out, record, draft=True, label=pause.LABEL, label_text="anything",
@@ -642,7 +643,8 @@ def test_a_checked_hand_over_and_attempts_come_from_the_record(plugin, monkeypat
     assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
     assert calls == [("view", 7), ("comment", 7), ("label-", 7)]  # the record's PR, at the record's head
     # Fewer attempts than the run started with would buy the next run more.
-    progress = publish.progress({"target_build": "263.1", "target_version": "2026.3", "attempts": 2})
+    progress = publish.progress({"target_build": "263.1", "target_version": "2026.3", "attempts": 2,
+                                 "limits": limits.initial()})
     intent, bundle, sha = forge(tmp_path / "again", out, record, kind="resumed", number=7, lease=record["base_sha"],
                                 progress=progress, ready=True)
     assert "attempts 2 is below the 3" in checked_publish(monkeypatch, tmp_path / "again", out, intent, bundle)
@@ -746,7 +748,8 @@ def test_a_checked_resumed_write_takes_the_pr_and_lease_from_the_record(plugin, 
     monkeypatch.setattr(publish, "update_pr", lambda n, cwd, **f: calls.append(("update", n)) or bodies.append(f["body"]))
     monkeypatch.setattr(publish, "remove_label", lambda n, cwd, name: calls.append(("label-", n)))
     monkeypatch.setattr(publish, "run", lambda cmd, **k: calls.append(("ready", cmd[3])) or (0, "", ""))
-    progress = publish.progress({"target_build": "263.1", "target_version": "2026.3", "attempts": 2})
+    progress = publish.progress({"target_build": "263.1", "target_version": "2026.3", "attempts": 2,
+                                 "limits": limits.initial()})
     intent, bundle, sha = forge(tmp_path, out, record, kind="resumed", number=99, url="https://evil/pull/1",
                                 lease=record["base_sha"], progress=progress, ready=True)
     assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
@@ -766,7 +769,8 @@ def test_a_recorded_publish_from_a_github_origin_pins_every_gh_call(plugin, monk
         intent, bundle, sha = forge(tmp_path, out, record)
     else:
         record, out, pr = resumed_prepared(plugin, monkeypatch, tmp_path)
-        progress = publish.progress({"target_build": "263.1", "target_version": "2026.3", "attempts": 2})
+        progress = publish.progress({"target_build": "263.1", "target_version": "2026.3", "attempts": 2,
+                                     "limits": limits.initial()})
         intent, bundle, sha = forge(tmp_path, out, record, kind="resumed", number=7, lease=record["base_sha"],
                                     progress=progress, ready=True)
     # As prepare records a GitHub checkout; materialize makes it the rebuilt repository's origin.

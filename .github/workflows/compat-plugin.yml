@@ -391,6 +391,7 @@ jobs:
       deployment: false
     outputs:
       status: ${{ steps.factory.outputs.status }}
+      attempt: ${{ github.run_attempt }}
       # By id, not by a name with the attempt in it: a re-run of a failed publish has a new attempt number
       # and keeps this job's outputs.
       out_artifact: ${{ steps.out.outputs.artifact-id }}
@@ -557,6 +558,7 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ !inputs.verify_only && fromJSON(needs.roles.outputs.agents).claude && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           FACTORY_AGENT: ${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_AGENT }}
+          FACTORY_ORCHESTRATOR: ${{ fromJSON(needs.roles.outputs.agents).orchestrator }}
           FACTORY_CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex || 'false' }}
           FACTORY_SELF_EVAL: ${{ fromJSON(needs.roles.outputs.agents).evaluation }}
           FACTORY_TRANSCRIPTS: ${{ runner.temp }}/coder-transcripts
@@ -593,13 +595,137 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  confirm:
+    needs: [roles, codex-login, prepare, compute]
+    # A failed-job rerun can reuse compute's artifact. Never spend another review on that attempt.
+    if: >-
+      ${{ !cancelled() && !inputs.verify_only && needs.prepare.result == 'success' && needs.compute.result == 'success'
+      && fromJSON(needs.roles.outputs.agents).roles.FACTORY_REVIEWER != 'none'
+      && needs.compute.outputs.attempt == github.run_attempt && needs.compute.outputs.status == 'publish_pending'
+      && needs.prepare.outputs.prep_artifact != '' && needs.compute.outputs.out_artifact != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions: {}
+    environment:
+      name: factory-ai
+      deployment: false
+    outputs:
+      receipt: ${{ steps.confirm.outputs.receipt }}
+    steps:
+      - name: Validate artifact IDs
+        env:
+          PREP_ID: ${{ needs.prepare.outputs.prep_artifact }}
+          OUT_ID: ${{ needs.compute.outputs.out_artifact }}
+        run: |
+          [[ "$PREP_ID" =~ ^[1-9][0-9]*$ && "$OUT_ID" =~ ^[1-9][0-9]*$ && "$PREP_ID" != "$OUT_ID" ]]
+
+      # As in codex-login.
+      - name: Fetch the factory
+        env:
+          REPO: ${{ job.workflow_repository }}
+          SHA: ${{ job.workflow_sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::no workflow repository and commit to fetch the factory from"; exit 1; }
+          git init -q .factory
+          for try in 1 2 3; do
+            git -C .factory fetch -q --no-tags --depth 1 "https://github.com/$REPO" "$SHA" && break
+            [ "$try" = 3 ] && { echo "::error::couldn't fetch $SHA from $REPO"; exit 1; }
+            sleep $((try * 10))
+          done
+          git -C .factory -c advice.detachedHead=false checkout -q "$SHA"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # As in compat-factory.yml's plugins job.
+      - run: |
+          pip install --require-hashes --only-binary :all: -r .factory/requirements.lock
+          pip install --no-deps --no-build-isolation ./.factory
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.prep_artifact }}
+          path: ${{ runner.temp }}/prep-dl
+
+      # Untrusted, kept apart from the factory's code. compute's id only picks which artifact of the run
+      # confirmation checks.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.compute.outputs.out_artifact }}
+          path: ${{ runner.temp }}/untrusted
+
+      - name: Select the primary reviewer
+        id: primary
+        env:
+          FACTORY_AGENT: ${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_AGENT }}
+          FACTORY_REVIEWER: ${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_REVIEWER }}
+          CODEX_AVAILABLE: ${{ needs.codex-login.outputs.codex }}
+          CLAUDE_AVAILABLE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+        run: |
+          python -I - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from factory import providers
+          roles = {key: os.environ[key] for key in (providers.AGENT, providers.REVIEWER)}
+          spec = providers.resolve(roles, codex=os.environ["CODEX_AVAILABLE"] == "true",
+                                   claude=os.environ["CLAUDE_AVAILABLE"] == "true")[providers.REVIEWER]
+          print(f"vendor={spec.partition(':')[0]}")
+          print(f"spec={spec}")
+          PY
+
+      - if: steps.primary.outputs.vendor == 'claude'
+        run: npm install -g @anthropic-ai/claude-code@2.1.337
+
+      - name: Restore Codex login
+        if: ${{ steps.primary.outputs.vendor == 'codex' }}
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          export CODEX_HOME="$RUNNER_TEMP/codex-home"
+          echo "CODEX_HOME=$CODEX_HOME" >> "$GITHUB_ENV"
+          python -I -m factory.codex_login --env factory-github restore
+
+      # Pinned: reviewer_command relies on 0.166's flags. The reviewer's read-only sandbox is bubblewrap,
+      # which needs unprivileged user namespaces; Ubuntu 24.04 blocks them through AppArmor. Same sysctls
+      # as openai/codex-action (its issue #75).
+      - name: Install Codex
+        if: ${{ steps.primary.outputs.vendor == 'codex' }}
+        run: |
+          npm install -g @openai/codex@0.166.0
+          if [ "$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || echo 1)" != 1 ]; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 0 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Confirm reported fixes
+        id: confirm
+        env:
+          PREP_SHA: ${{ needs.prepare.outputs.prep_sha }}
+          FACTORY_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          FACTORY_REVIEWER: ${{ steps.primary.outputs.spec }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.primary.outputs.vendor == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+        run: |
+          one() { mapfile -d '' -t found < <(find "$1" -type f -name "$2" -print0)
+            [ "${#found[@]}" = 1 ] || { echo "::error::expected one $2 in the artifact" >&2; exit 1; }
+            printf '%s' "${found[0]}"; }
+          record=$(one "$RUNNER_TEMP/prep-dl" prep.json)
+          echo "$PREP_SHA  $record" | sha256sum -c --quiet
+          intent=$(one "$RUNNER_TEMP/untrusted" publish-intent.json)
+          python -I -m factory.confirmation --intent "$intent" --prep "$(dirname "$record")" \
+            --bundle "$intent.bundle" --repo "$RUNNER_TEMP/confirm/plugin"
+
   publish:
-    needs: [prepare, compute]
+    needs: [prepare, compute, confirm]
     # compute's outputs are untrusted: they only decide whether to try; run.py publish checks the write.
     # An empty id would download every artifact of the run.
     if: >-
       ${{ !cancelled() && needs.prepare.result == 'success' && needs.compute.result == 'success'
-      && needs.compute.outputs.status == 'publish_pending' && needs.compute.outputs.out_artifact != '' }}
+      && needs.compute.outputs.status == 'publish_pending'
+      && needs.prepare.outputs.prep_artifact != '' && needs.compute.outputs.out_artifact != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -608,6 +734,13 @@ jobs:
       name: factory-github
       deployment: false
     steps:
+      - name: Validate artifact IDs
+        env:
+          PREP_ID: ${{ needs.prepare.outputs.prep_artifact }}
+          OUT_ID: ${{ needs.compute.outputs.out_artifact }}
+        run: |
+          [[ "$PREP_ID" =~ ^[1-9][0-9]*$ && "$OUT_ID" =~ ^[1-9][0-9]*$ && "$PREP_ID" != "$OUT_ID" ]]
+
       # A fresh token: an installation token lasts an hour, and compute takes up to six.
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app
@@ -663,6 +796,8 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           PREP_SHA: ${{ needs.prepare.outputs.prep_sha }}
+          FACTORY_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          FACTORY_CONFIRMATION: ${{ needs.confirm.result == 'success' && needs.confirm.outputs.receipt || '' }}
         run: |
           # The artifact's directory layout is download-artifact's; find the file instead of assuming it.
           one() { mapfile -t found < <(find "$1" -type f -name "$2"); [ "${#found[@]}" = 1 ] || {

@@ -308,7 +308,7 @@ def test_deadline_before_required_review_still_pauses(runner, monkeypatch):
     assert not runner.sessions.calls
 
 
-def reviewed(runner, monkeypatch, kind, result):
+def reviewed(runner, monkeypatch, kind, result, answer="changed"):
     runner.state["auto_gate"] = True
     finding = dict(n=1, kind=kind, text="issue", reviewer="claude")
     review = dict(reviews=[dict(role="required", reviewer="codex")], concerns=[finding])
@@ -317,7 +317,7 @@ def reviewed(runner, monkeypatch, kind, result):
     def fix(s):
         s["_reserve"](1, 0)
         return dict(attempts=1, charged_attempts=1, attempt_result="committed",
-                    timeline=[{"origin": {"commit": "b"}}], answers={"1": dict(status="fixed", text="changed")})
+                    timeline=[{"origin": {"commit": "b"}}], answers={"1": dict(status="fixed", text=answer)})
 
     monkeypatch.setattr(nodes, "fix", fix)
     items = dict(items=[dict(n=1, action="accepted", reason="valid", duplicate_of=None)])
@@ -339,6 +339,16 @@ def test_one_recheck_after_clean_verify(runner, monkeypatch, kind, confirmed, he
         runner.state["answers"]["1"]["text"] = "different"
         runtime.reconcile_hold(runner.state, "b")
         assert nodes.held_reason(runner.state)
+
+
+@pytest.mark.parametrize("length,held", [(agents.MAX_ANSWER_CHARS, True), (agents.MAX_ANSWER_CHARS - 1, False)])
+def test_answer_clipping_boundary_before_recheck(runner, monkeypatch, length, held):
+    result = dict(items=[dict(n=1, confirmed=True, reason="checked")])
+    reviewed(runner, monkeypatch, "correctness", "finish" if held else result, answer="x" * length)
+    runner.run()
+    assert runner.state["status"] == ("held" if held else "ready")
+    assert runner.state["limits"]["spent"] is not held
+    assert sum(schema is Checks for schema, _, _ in runner.sessions.calls) == (0 if held else 1)
 
 
 def test_interrupted_recheck_reservation_prevents_redispatch(runner, monkeypatch):
@@ -370,10 +380,11 @@ def test_recheck_timeout_at_publish_reserve_keeps_the_draft(runner, monkeypatch)
 
 
 def test_compute_cannot_attest_to_its_own_confirmation(runner, monkeypatch):
-    reviewed(runner, monkeypatch, "correctness", dict(items=[dict(n=1, confirmed=True, reason="ok")]))
+    reviewed(runner, monkeypatch, "correctness", "finish")
     runner.state["intent_file"] = "compute"
     runner.run()
-    assert runner.state["coordination"]["confirmation"]
+    assert "confirmation" not in runner.state["coordination"] and not runner.state["limits"]["spent"]
+    assert all(schema is not Checks for _, schema in runner.sessions.sessions)
     assert runner.state["status"] == "held"
 
 

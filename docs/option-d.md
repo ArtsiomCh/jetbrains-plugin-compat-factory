@@ -48,14 +48,15 @@ commit. Before retrying a write reconcile the remote branch, PR or tag with the 
 Continue controlled CI pauses through the existing paused draft and metadata. Losing
 an ephemeral runner abruptly loses unpublished work. Ordinary logs and transcripts
 support retro. There is no action journal, session table, exact replay, partial worktree
-reconstruction or database conversion. Finish old local threads with their original
-version and start new threads in a fresh database.
+reconstruction or database conversion. Finish legacy local threads before cutover
+or preserve their checkpoints and worktrees for manual inspection. Start new
+threads in a fresh database.
 
 ## Remaining batches
 
 - [x] **2. Provider sessions (complete).** Add `FACTORY_ORCHESTRATOR=vendor:model:effort`. Inherit
   the native coder by default, require an explicit selection for a custom coder and use
-  Astra medium for the hub. Implement schema-constrained resumed Claude and Codex CLI
+  the same default in the hub. Implement schema-constrained resumed Claude and Codex CLI
   sessions. Pinned two-turn Windows probes passed. Keep optional IDs local and rebuild
   from compact state on loss. Test inheritance, invalid settings and lost sessions.
   - [x] Reserve the spec separately from active roles, with local and hub overrides.
@@ -75,8 +76,8 @@ version and start new threads in a fresh database.
   - [x] Both independent offline reviews passed. Committed as `6578847`.
   - [x] Integrate with the injected `Runner` path, preserving attempt reservation,
     mandatory verification after worker commits and the existing maintainer gate.
-  - [ ] Confirm command and write isolation before activation. The Windows mock
-    results in [history](history.md) leave enforcement and Linux checks open.
+  - [ ] Confirm command and write isolation before hub deployment. See Batch 7
+    for the limits of the Windows and Linux checks.
 - [ ] **4. Consultation and implementation (underway).** Use independent blind consultants, grill
   when the coordinator requests it and dispatch fresh workers with scoped tasks. Test isolation
   and that workers receive the approved scope and relevant evidence.
@@ -87,7 +88,7 @@ version and start new threads in a fresh database.
   - [x] Pass the offline suite (1,386 tests on 2026-12-24) and two additional
     focused checks for session reuse and the existing gate revision route.
   - [x] Both independent offline reviews passed. Committed as `882384b`.
-  - [ ] Verify live isolation before activation.
+  - [ ] Verify live isolation before hub deployment.
 - [ ] **5. Review (underway).** Use fresh reviewers and track accepted, rejected, duplicate, defer
   and escalate dispositions. Allow one focused recheck. Exercise cleanup progress,
   unresolved concerns, draft guards and escalation.
@@ -108,10 +109,50 @@ version and start new threads in a fresh database.
     stale evidence and pause handoffs through a bare remote, including pending pushes.
   - [x] Repeat pinned probes on Linux against loopback mocks. See [history](history.md)
     for the synthetic model catalog and limitations.
-  - [ ] Confirm authenticated model metadata and command isolation before activation.
-  - [x] Pass the combined offline suite (1,552 tests on 2026-12-24).
-  - [ ] Complete fresh independent review.
-- [ ] **7. Validate and cut over once.** Compare outcomes with representative existing
-  runs, verify the rollback procedure and complete independent review. Move hub pins
-  last under separate approval, preserve the schedule and retain the previous working
-  pins for rollback.
+  - [ ] Confirm authenticated model metadata and command isolation before hub deployment.
+  - [x] Pass the combined offline suite (1,566 tests on 2026-12-24) and a subsequent
+    focused run of 190 tests including the late regression case.
+  - [x] Complete both independent reviews, five fixes and a focused independent
+    recheck. Committed as `0daf5db`.
+- [ ] **7. Validate and cut over once (integration complete, deployment pending).**
+  - [x] Compare 13 paired scripted scenarios (26 tests). Both paths agree on cleanup
+    pause/resume, a narrow fix, human revision and approval or rejection, a checked
+    tag and missing verification. With orchestration, unconfirmed correctness and
+    compatibility fixes stay in draft. Fresh confirmation clears the direct hold,
+    while exported compute intents retain it. These comparisons measure routing
+    only. Quality, cost and live readiness remain unverified.
+  - [x] Rehearse [forward recovery](operations.md#recover-after-a-one-way-cutover)
+    offline with a bare remote and mocked GitHub. Cover legacy handover, re-pause
+    with scripted sessions and label-only manual takeover. A separate nine-case
+    probe found the older parser drops holds and spent budgets even after a
+    pending push lands.
+  - [x] Run isolated local checks with the pinned Windows CLIs. Claude passed
+    structured fresh and resumed turns with the same session ID. Codex exited
+    zero on the first turn, but the adapter rejected the invalid response.
+    The failure did not recur. Strict Codex fresh and resumed turns passed with
+    the same ID on repeat. No command or marker was observed. Enforcement remains
+    unproven.
+  - [x] Exercise authenticated fresh and resumed turns on Linux under WSL.
+    Claude reported tools unavailable. Codex passed four strict turns across
+    two layouts, including one matching CI, with no unexpected items. A separate
+    Codex sandbox denied a write that succeeded in the writable control.
+  - [ ] Resolve the earlier Codex error despite matching native metadata and
+    close the model metadata and isolation gates above. Neither the write test
+    nor the absence of markers proves command isolation. See [history](history.md).
+  - [x] Enable orchestration permanently on start and resume, except verify-only.
+    Default to the native coder and require an explicit provider for custom coder
+    commands. Continue on the existing Python route
+    when safe. Stop for human attention if a mandatory critique or safety check
+    cannot be satisfied.
+  - [x] Add a separate trusted AI-only confirmation job between compute and publish.
+    Run no plugin code and provide no publisher credentials. Only unresolved correctness or
+    compatibility findings hold a draft for review. Require a fresh reviewer to
+    confirm eligible reported fixes once on the exact commit. Publish checks the
+    job output receipt independently before automatic readiness. Keep the draft on
+    failed, unavailable or unresolved checks and incomplete, truncated or ineligible
+    evidence. Findings omitted by compute remain undetectable.
+  - [x] Validate the combined runner, workflow and publication changes. Both
+    independent reviews and focused rechecks passed after fixes. All 1,633
+    tests passed on the same tree.
+  - [ ] Obtain separate deployment approval, verify the caller, preserve its
+    schedule, advance all three hub pins last and verify the cutover.

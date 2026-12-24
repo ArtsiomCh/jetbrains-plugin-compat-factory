@@ -19,18 +19,46 @@ REVIEW_FALLBACK = "FACTORY_REVIEWER_FALLBACK"
 ROLES = (AGENT, REVIEWER, SECOND, RETRY, FALLBACK, REVIEW_FALLBACK)
 
 
-def orchestrator(env: Mapping[str, str], roles: Mapping[str, str], *, required: bool = True) -> str:
-    """Keep the staged choice outside active roles, login selection and auto evaluation."""
+def orchestrator(env: Mapping[str, str], roles: Mapping[str, str]) -> str:
     spec = env.get(ORCHESTRATOR) or ("" if env.get("FACTORY_AGENT_CMD") else roles[AGENT])
     if not spec:
-        if required:
-            raise ValueError(f"{ORCHESTRATOR} is required with FACTORY_AGENT_CMD")
-        return ""
+        raise ValueError(f"{ORCHESTRATOR} is required with FACTORY_AGENT_CMD")
     try:
         parse_spec(spec)
     except ValueError as error:
         raise ValueError(f"{ORCHESTRATOR}: {error}") from error
     return spec
+
+
+def claude_available() -> bool:
+    if (flag := os.environ.get("FACTORY_CLAUDE_AVAILABLE")) in ("true", "false"):
+        return flag == "true"
+    rc, _, _ = run(["claude", "auth", "status"], timeout=5, env=untrusted_env(keep_ai_login="claude"))
+    return rc == 0
+
+
+def require_orchestrator_login(spec: str) -> None:
+    if spec.partition(":")[0] == "codex":
+        if not selfeval.codex_available():
+            raise ValueError(f"{ORCHESTRATOR} requires a Codex login. Run 'codex login'.")
+    elif not claude_available():
+        raise ValueError(f"{ORCHESTRATOR} requires a Claude login. Run 'claude auth login'.")
+
+
+def restore_roles(state: dict) -> None:
+    """Recover from the checkpoint without inheriting another run's coordinator or command."""
+    saved = state["agent_roles"]
+    if not isinstance(saved, dict) or not all(isinstance(saved.get(key), str) for key in ROLES):
+        raise ValueError("Incomplete saved agent roles. Start a new run.")
+    if not state.get("custom_coder"):
+        os.environ.pop("FACTORY_AGENT_CMD", None)
+    elif not os.environ.get("FACTORY_AGENT_CMD"):
+        raise ValueError("resume requires the original FACTORY_AGENT_CMD")
+    spec = orchestrator({ORCHESTRATOR: state.get("orchestrator", ""),
+                         "FACTORY_AGENT_CMD": os.environ.get("FACTORY_AGENT_CMD", "")}, saved)
+    state["orchestrator"] = spec
+    os.environ.update({key: saved[key] for key in ROLES})
+    os.environ[ORCHESTRATOR] = spec
 
 
 def overrides(env: Mapping[str, str], choices: Mapping[str, str]) -> dict[str, str]:
@@ -46,8 +74,7 @@ def overrides(env: Mapping[str, str], choices: Mapping[str, str]) -> dict[str, s
 
 def local_reviewer(env: Mapping[str, str]) -> str:
     if env.get(AGENT, "").partition(":")[0] == "codex":
-        rc, _, _ = run(["claude", "auth", "status"], timeout=5, env=untrusted_env(keep_ai_login="claude"))
-        return "claude" if rc == 0 else "codex"
+        return "claude" if claude_available() else "codex"
     return "codex" if selfeval.codex_available() else "claude"
 
 
@@ -117,8 +144,8 @@ def hub(env: Mapping[str, str]) -> dict:
     env = overrides(env, {key: env["INPUT_" + key] for key in (AGENT, REVIEWER, SECOND, ORCHESTRATOR)
                           if env.get("INPUT_" + key)})
     roles = resolve(env, True, planning=True)
-    coordinator = orchestrator(env, roles, required=False)
-    selected = role_vendors(roles)
+    coordinator = orchestrator(env, roles)
+    selected = role_vendors(roles) | {coordinator.partition(":")[0]}
     value = selfeval.for_roles(env.get(selfeval.SETTING) or "auto", roles)
     if value != "off":
         selected.update(("claude", "codex") if value == "auto" else [value.partition(":")[0]])
@@ -126,6 +153,7 @@ def hub(env: Mapping[str, str]) -> dict:
     roles = _requested(env)
     # A fallback for an undecided reviewer must never force that reviewer's login.
     required = role_vendors(roles if roles[REVIEWER] else {**roles, REVIEW_FALLBACK: ""})
+    required.add(coordinator.partition(":")[0])
     require_claude = (not roles[AGENT] or "claude" in required or value.startswith("claude:"))
     return {"roles": roles, "orchestrator": coordinator,
             "claude": "claude" in selected, "require_claude": require_claude,

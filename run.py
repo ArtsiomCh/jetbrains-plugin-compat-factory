@@ -37,6 +37,7 @@ from factory import nodes, prep, providers, publish, selfeval, snapshots, transc
 from factory.agents import SAME_VENDOR_REVIEW_NOTE, reviewer_spec, same_vendor_review
 from factory.graph import Runner, retried
 from factory.nodes import detect_target, worktree_path
+from factory.orchestration import sessions
 from factory.repo_ops import (CLEANUP_KINDS, TRANSCRIPTS_ENV, SetupError, check_remote, select_remote, has_blocking,
                               parse_also_fix, sh)
 from factory.routes import DEFAULT_MAX_FIX_ATTEMPTS
@@ -277,7 +278,7 @@ def main() -> int:
     add_target_args(s)
     s.add_argument("--platform-version")
     s.add_argument("--agent", "--coder", help="coding agent, vendor[:model[:effort]]")
-    s.add_argument("--orchestrator", help="reserve vendor[:model[:effort]] for future orchestration")
+    s.add_argument("--orchestrator", help="coordinator, vendor[:model[:effort]] (defaults to the native coder)")
     s.add_argument("--reviewer", help="required reviewer, vendor[:model[:effort]]")
     s.add_argument("--reviewer-second", "--second-reviewer", help="optional reviewer spec or none")
     s.add_argument("--max-fix-attempts", type=int, default=DEFAULT_MAX_FIX_ATTEMPTS)
@@ -383,7 +384,7 @@ def main() -> int:
             try:
                 roles = providers.resolve(env, None if codex is None else codex == "true",
                                           claude=env.get("FACTORY_CLAUDE_AVAILABLE") != "false")
-                orchestrator = providers.orchestrator(env, roles, required=False)
+                orchestrator = providers.orchestrator(env, roles)
                 automatic = value == "auto"
                 value = selfeval.for_roles(value, {} if env.get("FACTORY_AGENT_CMD") else roles)
                 if value.startswith("codex:"):
@@ -391,9 +392,12 @@ def main() -> int:
                         ap.error("The selected roles require a Codex login. Run 'codex login'.")
                     if not automatic:
                         selfeval.resolve(value)
+                if not (value.startswith("codex:") and orchestrator.partition(":")[0] == "codex"):
+                    providers.require_orchestrator_login(orchestrator)
             except ValueError as e:
                 ap.error(str(e))
             os.environ.update(roles)
+            os.environ[providers.ORCHESTRATOR] = orchestrator
             os.environ[selfeval.SETTING] = value
             if same_vendor_review(reviewer_spec()):
                 print(SAME_VENDOR_REVIEW_NOTE, flush=True)
@@ -426,7 +430,7 @@ def main() -> int:
             if args.verify_cmd:
                 options["verify_cmd"] = shlex.split(args.verify_cmd, posix=os.name != "nt")
             thread = args.thread or f"compat-{uuid.uuid4().hex[:8]}"
-            runner = Runner({}, db=db, thread=thread)
+            runner = Runner({}, db=db, thread=thread, sessions=None if verify_only else sessions.session)
             print(f"thread={thread}")
             if db.execute("SELECT 1 FROM runs WHERE thread=?", (thread,)).fetchone():
                 ap.error(f"thread {args.thread} already has a run; use `resume`, or start without --thread")
@@ -442,11 +446,11 @@ def main() -> int:
                 runner.state = {**target_input(args), **options, "history": []}
             interactive = not (args.no_wait or args.auto_gate)
         else:
-            runner = Runner.load(db, args.thread)
+            runner = Runner.load(db, args.thread, sessions=sessions.session)
             if repo := runner.state.get("repo_path"):
                 locks.enter_context(snapshots.checkout_lock(repo))
                 # Another process may have finished between discovery and acquisition.
-                runner = Runner.load(db, args.thread)
+                runner = Runner.load(db, args.thread, sessions=sessions.session)
             state = runner.state
             if runner.step == "end":
                 raise SetupError("This run has already finished.")
@@ -458,19 +462,24 @@ def main() -> int:
             rejecting = args.action == "reject" or (
                 runner.step == "done" and runner.pending is None and state.get("status") == "running"
                 and (state.get("decision") or {}).get("action") == "reject")
-            if not rejecting and (saved := state.get("agent_roles")):
-                # Never checkpoint or execute command text from a checkpoint.
-                if state.get("custom_coder") and not os.environ.get("FACTORY_AGENT_CMD"):
-                    ap.error("resume requires the original FACTORY_AGENT_CMD")
-                if not state.get("custom_coder"):
-                    os.environ.pop("FACTORY_AGENT_CMD", None)
-                os.environ.update({key: saved[key] for key in providers.ROLES})
+            needs_agents = (not state.get("verify_only") and args.action not in ("approve", "reject")
+                            and runner.step in ("detect_target", "prepare_worktree", "bump_versions", "verify",
+                                                "coordinate", "fix", "review", "human_gate"))
+            if not state.get("verify_only") and not rejecting and state.get("agent_roles"):
+                try:
+                    providers.restore_roles(state)
+                    if needs_agents:
+                        providers.require_orchestrator_login(state["orchestrator"])
+                except ValueError as e:
+                    ap.error(str(e))
             if not rejecting and (repo := state.get("repo_path")):
                 with _remote_preflight():
                     check_remote(repo, state.get("remote") or "origin", state.get("remote_identity") or "",
                                  state.get("repo_url"))
             if not rejecting and state.get("worktree") and runner.checkout_identity() != runner.identity:
                 raise SetupError("Checkout identity changed. Restore the original checkout or start a new run.")
+            if needs_agents and not state.get("agent_roles"):
+                raise SetupError("Missing saved agent roles. Start a new run.")
             interactive = True
             value = state.get("self_eval", os.environ.get(selfeval.SETTING) or "auto")
             os.environ[selfeval.SETTING] = value

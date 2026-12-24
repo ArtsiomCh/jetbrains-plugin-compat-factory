@@ -16,17 +16,17 @@ class Answer(BaseModel, extra="forbid"):
 ASTRA = "codex:gpt-6.3-astra:medium"
 
 
-def test_reserved_role_inherits_resolved_coder_without_selecting_logins():
+def test_coordinator_inherits_resolved_coder_and_requires_its_own_login():
     assert p.hub({})["orchestrator"] == "claude:opus:medium"
     env = {p.AGENT: "claude", p.REVIEWER: "claude", "INPUT_FACTORY_AGENT": "claude:opus:high"}
     plan = p.hub(env)
     assert plan["orchestrator"] == "claude:opus:high"
     override = p.hub({**env, p.ORCHESTRATOR: "claude", "INPUT_FACTORY_ORCHESTRATOR": ASTRA})
-    assert override == {**plan, "orchestrator": ASTRA}
-    assert not override["codex"] and not override["require_codex"]
+    assert override == {**plan, "orchestrator": ASTRA, "codex": True, "require_codex": True}
+    reverse = p.hub({p.AGENT: "codex", p.REVIEWER: "none", p.ORCHESTRATOR: "claude"})
+    assert reverse["claude"] and reverse["require_claude"]
     env = {"FACTORY_AGENT_CMD": "custom", p.REVIEWER: "none"}
     roles = p.resolve(env)
-    assert not p.orchestrator(env, roles, required=False)
     with pytest.raises(ValueError, match=p.ORCHESTRATOR):
         p.orchestrator(env, roles)
     assert p.orchestrator({**env, p.ORCHESTRATOR: ASTRA}, roles) == ASTRA

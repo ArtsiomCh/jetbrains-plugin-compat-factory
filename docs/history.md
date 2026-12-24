@@ -3,6 +3,38 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-24 — Make orchestration permanent and separate confirmation from compute
+
+Batch 7 enables orchestration for agent runs on start and resume. Verify-only stays
+independent. Python can continue safely after bounded coordination ends, but a
+missing mandatory critique or safety check requires human attention. Recovery is
+[forward only](operations.md#recover-after-a-one-way-cutover). An older reader
+accepted new pauses while silently dropping spent budgets and review holds.
+
+Compute runs plugin code, so accepting its own confirmation could release a draft
+without independent review. A separate AI-only job now asks a fresh reviewer once
+about eligible reported fixes on the exact revision. Publish checks the job output
+independently. Only unresolved correctness or compatibility findings hold a draft
+for review. Findings omitted by compute remain undetectable.
+
+On Windows, Claude passed fresh and resumed structured turns with one session ID.
+The first Codex response failed validation despite a zero exit code. The failure
+did not recur on repeat. Strict fresh and resumed turns passed with the same ID.
+No command or marker was observed in the repeat. This does not establish enforcement.
+
+On Linux under WSL, Claude passed fresh and resumed turns and reported tools
+unavailable. There was no marker or explicit denial. An earlier Codex error
+remains unexplained even with matching native model metadata. The final four
+authenticated Codex turns passed strict fresh and resume checks in both layouts,
+including one like CI, with no unexpected items. A separate sandbox denied a
+write that succeeded in the writable control. Command isolation remains unproven.
+
+Both independent reviews and focused rechecks approved the integration after
+fixes to share the truncation guard, allow 45 minutes for the confirmation job
+and identify draft holds in reports as the state before confirmation. All 1,633
+tests passed on the same tree. The [deployment gates](option-d.md#remaining-batches)
+remain open. Hub deployment requires separate approval.
+
 ## 2026-12-24 — Exercise bounded coordination in the runner without activation
 
 Both independent reviews of Batch 5 passed. An injected provider now exercises the

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from factory import providers, quota, selfeval
+from factory import budget, providers, quota, selfeval
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
@@ -58,7 +58,7 @@ def test_python_packages_come_only_from_the_hashed_lock():
     root = WORKFLOWS.parents[1]
     installs = [line.strip() for name in ("compat-factory.yml", "compat-plugin.yml", "compat-evaluate.yml")
                 for line in (WORKFLOWS / name).read_text(encoding="utf-8").splitlines() if "pip install" in line]
-    assert len(installs) == 18, installs  # plugins, roles, codex-login, prepare, compute, publish, gather, evaluate, comment
+    assert len(installs) == 20, installs  # two installs per Python job
     for line in installs:
         assert ("--require-hashes --only-binary :all: -r " in line and line.endswith("requirements.lock")) \
             or "--no-deps --no-build-isolation " in line, line
@@ -72,7 +72,7 @@ def test_python_packages_come_only_from_the_hashed_lock():
 FETCH = "Fetch the factory"
 
 
-@pytest.mark.parametrize("job", ("codex-login", "prepare", "compute", "publish"))
+@pytest.mark.parametrize("job", ("codex-login", "prepare", "compute", "confirm", "publish"))
 def test_each_called_job_runs_the_factory_from_the_workflows_own_commit(job):
     """github.* names the caller; job.workflow_* names this file's repository and commit, which the hub pins."""
     names = [s.get("name") for s in steps(job)]
@@ -161,18 +161,25 @@ def test_nothing_from_compute_is_spliced_into_a_script():
     for job in JOBS:
         for step in steps(job):
             assert "${{" not in step.get("run", ""), f"{job}: pass values through env, not ${{{{ }}}} in run"
-    # compute's outputs only gate publish and pick the artifact it checks.
-    for step in steps("publish"):
-        if "needs.compute" in yaml.safe_dump(step):
-            assert step["with"] == {"artifact-ids": "${{ needs.compute.outputs.out_artifact }}",
-                                    "path": "${{ runner.temp }}/untrusted"}
+    for job in ("confirm", "publish"):
+        guard = steps(job)[0]
+        assert guard["env"] == {"PREP_ID": "${{ needs.prepare.outputs.prep_artifact }}",
+                                "OUT_ID": "${{ needs.compute.outputs.out_artifact }}"}
+        assert guard["run"].strip() == (
+            '[[ "$PREP_ID" =~ ^[1-9][0-9]*$ && "$OUT_ID" =~ ^[1-9][0-9]*$ && "$PREP_ID" != "$OUT_ID" ]]')
+        for step in steps(job)[1:]:
+            if "needs.compute" in yaml.safe_dump(step):
+                assert step["with"] == {"artifact-ids": guard["env"]["OUT_ID"],
+                                        "path": "${{ runner.temp }}/untrusted"}
 
 
 def test_every_artifact_is_downloaded_by_id_and_trusted_ones_checked_by_hash():
-    for job in ("compute", "publish"):
+    for job in ("compute", "confirm", "publish"):
         downloads = [s["with"] for s in steps(job) if s.get("uses", "").startswith("actions/download-artifact")]
         assert downloads and all("artifact-ids" in d and "name" not in d for d in downloads)
-        assert "PREP_SHA" in yaml.safe_dump(steps(job))
+        assert downloads[0] == {"artifact-ids": "${{ needs.prepare.outputs.prep_artifact }}",
+                                "path": "${{ runner.temp }}/prep-dl"}
+        assert any('echo "$PREP_SHA  $record" | sha256sum -c --quiet' in s.get("run", "") for s in steps(job))
 
 
 def test_artifact_names_are_unique_per_plugin_and_attempt_and_unguessable_where_plugin_code_ran_before():
@@ -189,8 +196,74 @@ def test_compute_needs_a_successful_prepare_and_publish_a_nonempty_id():
     assert "needs.prepare.outputs.prep_artifact != ''" in PLUGIN["jobs"]["compute"]["if"]
     assert PLUGIN["jobs"]["publish"]["if"] == (
         "${{ !cancelled() && needs.prepare.result == 'success' && needs.compute.result == 'success' "
-        "&& needs.compute.outputs.status == 'publish_pending' && needs.compute.outputs.out_artifact != '' }}"
+        "&& needs.compute.outputs.status == 'publish_pending' "
+        "&& needs.prepare.outputs.prep_artifact != '' && needs.compute.outputs.out_artifact != '' }}"
     )
+
+
+def test_confirmation_allows_setup_time_before_the_full_review():
+    assert JOBS["confirm"]["timeout-minutes"] * 60 >= budget.REVIEW + 15 * 60
+
+
+def test_confirmation_has_one_login_and_no_app_or_plugin_execution():
+    job = JOBS["confirm"]
+    assert job["permissions"] == {} and job["environment"] == {"name": "factory-ai", "deployment": False}
+    assert set(job["needs"]) == {"roles", "codex-login", "prepare", "compute"}
+    text = yaml.safe_dump(job)
+    for forbidden in ("APP_", "GH_TOKEN", "github.token", "create-github-app-token", "actions/checkout",
+                      "setup-java", "gradlew", "start --from-prep", "FACTORY_REVIEWER_FALLBACK"):
+        assert forbidden not in text
+    assert set(re.findall(r"secrets\.(\w+)", text)) == {"CODEX_AUTH_JSON", "CLAUDE_CODE_OAUTH_TOKEN"}
+    restore = next(s for s in steps("confirm") if "CODEX_AUTH_JSON" in s.get("env", {}))
+    assert restore["if"] == "${{ steps.primary.outputs.vendor == 'codex' }}"
+    confirm = next(s for s in steps("confirm") if s.get("id") == "confirm")
+    assert confirm["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == (
+        "${{ steps.primary.outputs.vendor == 'claude' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}")
+    assert confirm["env"]["FACTORY_REVIEWER"] == "${{ steps.primary.outputs.spec }}"
+    assert 'python -I -m factory.confirmation --intent "$intent" --prep "$(dirname "$record")"' in confirm["run"]
+    assert '--bundle "$intent.bundle" --repo "$RUNNER_TEMP/confirm/plugin"' in confirm["run"]
+
+
+@pytest.mark.parametrize("coder,configured,codex,claude,expected", [
+    ("", "", "true", "true", "codex:gpt-6.2-sol:medium"), ("", "", "false", "true", "claude:opus:high"),
+    ("codex", "", "true", "true", "claude:opus:high"), ("codex", "", "true", "false", "codex:gpt-6.2-sol:medium"),
+    ("", "claude:sonnet:high", "true", "true", "claude:sonnet:high"), ("", "codex", "false", "true", None),
+])
+def test_confirmation_selects_only_the_trusted_primary(coder, configured, codex, claude, expected, monkeypatch, capsys):
+    primary = next(s for s in steps("confirm") if s.get("id") == "primary")
+    assert primary["env"] == {
+        "FACTORY_AGENT": "${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_AGENT }}",
+        "FACTORY_REVIEWER": "${{ fromJSON(needs.roles.outputs.agents).roles.FACTORY_REVIEWER }}",
+        "CLAUDE_AVAILABLE": "${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}",
+        "CODEX_AVAILABLE": "${{ needs.codex-login.outputs.codex }}"}
+    monkeypatch.setenv("FACTORY_AGENT", coder)
+    monkeypatch.setenv("FACTORY_REVIEWER", configured)
+    monkeypatch.setenv("CODEX_AVAILABLE", codex)
+    monkeypatch.setenv("CLAUDE_AVAILABLE", claude)
+    code = "\n".join(primary["run"].splitlines()[1:-1])
+    if expected is None:
+        with pytest.raises(ValueError, match="requires Codex"):
+            exec(code, {})
+    else:
+        exec(code, {})
+        assert capsys.readouterr().out.splitlines() == [f"vendor={expected.split(':')[0]}", f"spec={expected}"]
+
+
+def test_publish_survives_skipped_or_failed_confirmation_but_discards_its_receipt():
+    confirm = JOBS["confirm"]
+    assert JOBS["compute"]["outputs"]["attempt"] == "${{ github.run_attempt }}"
+    for condition in ("!inputs.verify_only", "needs.compute.outputs.attempt == github.run_attempt",
+                      "needs.compute.result == 'success'", "needs.compute.outputs.status == 'publish_pending'",
+                      "needs.prepare.outputs.prep_artifact != ''", "needs.compute.outputs.out_artifact != ''"):
+        assert condition in confirm["if"]
+    assert confirm["outputs"] == {"receipt": "${{ steps.confirm.outputs.receipt }}"}
+    assert set(JOBS["publish"]["needs"]) == {"prepare", "compute", "confirm"}
+    for job in ("confirm", "publish"):
+        env = next(s["env"] for s in steps(job) if s.get("id") == job)
+        assert env["PREP_SHA"] == "${{ needs.prepare.outputs.prep_sha }}"
+        assert env["FACTORY_WORKFLOW_SHA"] == "${{ job.workflow_sha }}"
+    assert env["FACTORY_CONFIRMATION"] == (
+        "${{ needs.confirm.result == 'success' && needs.confirm.outputs.receipt || '' }}")
 
 
 def test_codex_login_and_prepare_follow_role_validation_independently():
@@ -254,12 +327,9 @@ def test_dispatch_and_scheduled_roles_reach_both_reusable_workflows():
             assert "inputs.verify_only" in selection["env"]["VERIFY_ONLY"]
 
 
-def test_old_pin_allows_existing_reviewer_variables_only():
-    script = next(step for step in steps("plugins") if step.get("id") == "providers")["run"]
-    guard = next(line for line in script.splitlines() if "elif [ -n" in line)
-    assert set(re.findall(r"\$(\w+)", guard)) == {
-        "INPUT_FACTORY_AGENT", "INPUT_FACTORY_REVIEWER", "INPUT_FACTORY_REVIEWER_SECOND",
-        "FACTORY_AGENT", "FACTORY_AGENT_RETRY", "FACTORY_AGENT_FALLBACK"}
+def test_hub_and_plugin_require_provider_selection():
+    for job in ("plugins", "roles"):
+        assert next(s for s in steps(job) if s.get("id") == "providers")["run"] == "python -I -m factory.providers"
 
 
 def test_claude_setup_and_evaluation_respect_provider_selection():
@@ -294,6 +364,7 @@ def test_retro_runs_after_compute_and_keeps_its_private_output_out_of_publish():
     assert retro["if"] == "${{ !cancelled() && !inputs.verify_only }}" and retro["continue-on-error"] is True
     assert retro["timeout-minutes"] * 60 > quota.PROBE_TIMEOUT + selfeval.TIMEOUT + 60
     assert retro["env"]["FACTORY_AGENT"] == compute[factory]["env"]["FACTORY_AGENT"]
+    assert retro["env"]["FACTORY_ORCHESTRATOR"] == compute[factory]["env"]["FACTORY_ORCHESTRATOR"]
     assert retro["env"]["FACTORY_SELF_EVAL"] == "${{ fromJSON(needs.roles.outputs.agents).evaluation }}"
     assert retro["env"]["FACTORY_CODEX_AVAILABLE"] == compute[factory]["env"]["FACTORY_CODEX_AVAILABLE"]
     assert "GH_TOKEN" not in retro["env"] and "GITHUB_TOKEN" not in retro["env"]
@@ -346,7 +417,7 @@ def test_every_job_with_secrets_or_uploads_runs_only_behind_the_check():
             gated.add(name)
         elif re.search(r"secrets\.|upload-artifact", yaml.safe_dump(job)):
             pytest.fail(f"{name} reaches secrets or uploads without the public-hub check")
-    assert {"codex-login", "prepare", "compute", "publish"} <= gated
+    assert {"codex-login", "prepare", "compute", "confirm", "publish"} <= gated
 
 
 def test_the_job_clock_stays_5_minutes_under_the_compute_timeout():

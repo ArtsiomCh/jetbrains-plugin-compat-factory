@@ -22,20 +22,18 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
   A separately configured evaluator explicitly adds its vendor. Verify-only bypasses all AI setup.
   On local resume the checkpoint supplies the original roles. Standalone retro uses those roles and
   any evaluator override to select credentials for redaction. A new paused-PR run uses its own settings.
-- **Orchestration is staged.** `start --orchestrator` and the hub's `orchestrator` input override
+- **Orchestration is permanent.** `start --orchestrator` and the hub's `orchestrator` input override
   `FACTORY_ORCHESTRATOR`. An unset choice inherits the resolved native coder, independent of retries
-  and quota fallbacks. A custom command has no native spec, so it needs an explicit choice only
-  when orchestration is required. Today the choice is validated and saved separately, with no
-  effect on login requirements, evaluation or routing. Verify-only ignores it.
-- **A coordinator can only suggest an action.** Only an injected session factory enables
-  the offline runner path. Python checks eligibility
+  and quota fallbacks. A custom coder command requires an explicit provider. Both start
+  and resume use the coordinator and require its login. Verify-only bypasses it.
+- **A coordinator can only suggest an action.** Python checks eligibility
   after verification or review. A fix means revise when the coder owes a review answer,
   implement otherwise. The existing route still requires verification after a worker
   commit. Review and finish require a clean verdict on the current commit and no unavailable
   review. Finish returns control to Python with all approval, draft and publication checks
   intact. Escalate requests attention and cannot create a draft. Stops and pauses stay automatic.
 - **Design advice cannot set the task.** At an eligible fix with no guard findings,
-  the offline coordinator can consult the configured primary and second reviewers in
+  the coordinator can consult the configured primary and second reviewers in
   fresh sessions. One valid response counts as partial advice, even when only one
   reviewer is configured. Zero gives no advice. This never uses up the formal review.
   The coordinator can request a grill. There is no mandatory risk trigger. Once
@@ -49,7 +47,7 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
   use the correction. After escalation, budget exhaustion or two consecutive turns
   without progress, continue on the existing Python route when safe. New evidence
   or a phase change counts as progress. Checkout and guard checks still apply.
-- **Offline review keeps every finding.** The required reviewer must succeed. A second
+- **Review keeps every reported finding.** The required reviewer must succeed. A second
   reviewer can be skipped. The coordinator gives each original number a reason and
   one disposition (accepted, rejected, duplicate, defer or escalate). A duplicate
   points directly to a non-duplicate and retains its own kind, answer and hold.
@@ -58,11 +56,14 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
   or start another repair. CI keeps correctness and compatibility claims in draft
   without confirmation on the exact evidence, including when the check fails or
   is unavailable. Declined and unanswered holds remain. Escalation stays visible
-  for all kinds and by itself never holds tests or other findings. These extra CI
-  checks are staged offline. A local checkpoint can retain confirmation for the same
-  reviewed and verified commits, verdict, dispositions and answers. Checked publishing
-  cannot authenticate confirmation from compute. A holding finding there therefore
-  stays in draft. Pauses retain the hold and the spent check even when the round is cut.
+  for all kinds and by itself never holds tests or other findings. A local checkpoint
+  can retain confirmation for the same reviewed and verified commits, verdict,
+  dispositions and answers. CI uses a separate trusted job. The publisher independently
+  checks its receipt against the proposed commit and reported claims. Compute cannot
+  attest to its own fixes. Incomplete, truncated or ineligible evidence cannot clear
+  a hold. Findings omitted entirely by compute remain undetectable because the
+  focused reviewer sees only reported claims. Pauses retain the hold and the spent
+  check even when the round is cut.
   The local maintainer gate and publication guards stand.
 - **The generator doesn't grade itself.** The reviewer is a separate session, by default of another vendor
   (on CI, Codex when configured), plus hard guards the coder can't argue with ([Review](#review)).
@@ -250,7 +251,7 @@ History: [commit messages][h-1122-messages], [unfinished attempts][h-1127-scope]
 ## Review
 
 A run has one review round, after the coder and the verify loop are clean, then one attempt that answers it.
-Nobody reviews that answer again: a human reads both in the PR.
+A fresh reviewer can check eligible fixes once. A human reads the round and answers in the PR.
 
 - **Guards** run on the whole diff and can't be argued with: no since-build change, no `failureLevel`
   change, no `.github/` or agent-configuration edits (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
@@ -293,7 +294,7 @@ Nobody reviews that answer again: a human reads both in the PR.
   `unanswered` and treated like a decline. An answer attempt that is discarded (turn limit, timeout) leaves
   the answer owed for the next attempt.
 - **After the answer** the verify runs again; if it fails, the coder repairs only that, within the attempts
-  left. No second model review. A cleanup run starts no new removal round after the review: usages left
+  left. The focused check cannot reopen the round. A cleanup run starts no new removal round after the review: usages left
   below the baseline ship, none removed (the answer reverted them all) ends `cleanup_done` without a PR.
 - **Bump-only:** when no agent ran and the branch's whole change is exactly the factory's version bump, the
   guards decide alone. `FACTORY_REVIEWER=none` does the same for every run.
@@ -312,13 +313,11 @@ Nobody reviews that answer again: a human reads both in the PR.
   invalid spec or a Codex reviewer without the login at startup. Locally the second reviewer is off unless
   set. The PR body marks each completed review that shares the coder's vendor.
 - **The PR body** lists each reviewer with its verdict and summary, a skipped one and why, every concern with
-  its reviewer, kind and answer, and the commits made after the review as not seen by a reviewer.
+  its reviewer, kind and answer, and the commits made after the full review.
 - **Held drafts:** on CI the finished PR opens ready, unless a `correctness` or `compatibility` concern was
-  declined or left unanswered. Then it is a draft whose first lines say why (outcome `held_as_draft`, not
+  declined, left unanswered or lacks fresh confirmation of a claimed fix. Then it is a draft whose first lines say why (outcome `held_as_draft`, not
   an escalation). A run that isn't clean within its attempts still escalates.
-- **Diff cap:** the reviewers see the first 60,000 characters of the diff (`MAX_DIFF_CHARS`); a larger PR
-  has no full-diff model review before the maintainer's.
-  The staged offline round requires the entire branch diff for model review. Above
+- **Diff cap:** model review requires the entire branch diff within 60,000 characters (`MAX_DIFF_CHARS`). Above
   the cap it escalates on CI or stops at the local human gate without a quota pause.
   Guards-only rounds are exempt. The focused recheck uses the full revision diff.
 
@@ -650,13 +649,15 @@ a public repository's artifacts and the Codex login policy (below) rule it out. 
   the `concurrency` group queues a run instead; a newer queued run replaces the waiting one.
 - **Detect first:** `prepare` decides whether there is a build to check, a cleanup to do or a paused PR to
   continue; compute and publish run only when it found work, so a day with nothing new ends there.
-- **Three jobs per plugin**, split by what they hold. `prepare` and `publish` hold the App key (environment
+- **Jobs per plugin** are split by what they hold. `prepare` and `publish` hold the App key (environment
   `factory-github`) and run no plugin code; each mints a token for that one plugin repo, narrowed to
   contents, pull requests and issues. `compute` runs the build and the agents with `permissions: {}` and only
   the AI logins (environment `factory-ai`); it gets prepare's record as an artifact, by id and checked
   against the hash prepare outputs.
-  Everything compute leaves is untrusted, and publish rebuilds the write from prepare's record (above). A
-  verify-only run gives compute no AI login either.
+  Between compute and publish, `confirm` runs in `factory-ai` with `permissions: {}`,
+  no publisher credentials and no plugin execution. It returns a receipt by job output.
+  Everything compute leaves is untrusted. Publish rebuilds the write from prepare's
+  record and checks the receipt separately. Verify-only skips confirm and gives compute no AI login.
 - **Secrets** live in the two environments, each limited to the default branch by a custom branch policy, so
   a workflow run from any other branch can't read them; the jobs use `deployment: false`, which keeps the
   branch rule without listing runs under Deployments. Environment secrets are read when each job starts, not

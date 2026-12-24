@@ -24,6 +24,8 @@ PENDING = "publish_pending"
 REFUSED = "publish_refused"
 KINDS = ("pr", "resumed", "hand_over", "tag")
 LABEL_TEXT = "The factory continues this PR on a nightly run"
+CONFIRMATION_HOLD = "a correctness or compatibility concern lacks fresh confirmation"
+DRAFT_HEADER = "Draft for a human review: {}. Check that, then mark it ready.\n\n"
 # selfeval's public run stats, written next to the recorded intent.
 STATS_FILE = "retro-stats.json"
 MAX_STATS_BYTES = 16_384
@@ -72,6 +74,7 @@ class Intent:
     stop: str = ""
     pinned_base: str = ""
     limits: dict = field(default_factory=dict)
+    evidence: dict = field(default_factory=dict)
 
 
 # Paused fields that come from the PR's own block at publish time, not from the run.
@@ -132,7 +135,7 @@ _BRANCH = re.compile(r"compat(-cleanup)?/[0-9]+(\.[0-9]+)+")
 
 
 _TYPES = {"draft": bool, "cleanup": bool, "ready": bool, "held": bool, "number": int, "progress": dict,
-          "attempts": int, "review_rounds": int, "limits": dict}
+          "attempts": int, "review_rounds": int, "limits": dict, "evidence": dict}
 
 
 def _invalid(i: Intent) -> str:
@@ -522,15 +525,14 @@ def _check_limits(i: Intent, state: dict, allowed: str) -> None:
     """Compute can add a hold. It cannot attest to a fresh review or erase prepare's hold."""
     try:
         floor = limits.validate(state.get("limits", limits.initial()))
-        current = limits.validate(i.limits) if i.limits or "limits" in state else None
+        current = limits.validate(i.limits)
         block = pause_mod.parse(allowed or i.block) if allowed or i.block else None
         if block and block.limits != current:
             raise ValueError
-        if i.kind == "resumed" and (i.progress.get("limits") != current
-                                    or ("limits" in i.progress and current is None)):
+        if i.kind == "resumed" and limits.validate(i.progress.get("limits")) != current:
             raise ValueError
-        if current is None:
-            return
+        if i.evidence and (not current["hold"] or not i.held):
+            raise ValueError
         if any(current[k] < floor[k] for k in ("decisions", "consults", "grills", "corrected", "spent", "hold")):
             raise ValueError
         for review in (state.get("review"), i.progress.get("round"), block and block.round):
@@ -543,6 +545,14 @@ def _check_limits(i: Intent, state: dict, allowed: str) -> None:
 
 
 def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[Intent, str | None]:
+    out, lease = candidate(i, record, repo, bundle)
+    if out.held and i.evidence:
+        from .confirmation import apply_receipt
+        out = apply_receipt(i, out, record, repo, os.environ.get("FACTORY_CONFIRMATION", ""))
+    return out, lease
+
+
+def candidate(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[Intent, str | None]:
     """The write to carry out, rebuilt from `record` (prep.json, trusted) and git, with only what `i`
     (written next to agent-edited code, untrusted) may decide: which kind of end the run reached, the
     commit (from `bundle`, checked to build on the prepared one), and the PR's text. `repo`: rebuilt
@@ -636,7 +646,8 @@ def is_ready(i: Intent) -> bool:
 def ready_issues(repo: str | Path, base: str, sha: str) -> list[str]:
     """The review's guards on the commit a ready PR publishes, from the merge base as review diffs: a
     commit made after the review (the maintainer's, at the gate) would otherwise go out unchecked."""
-    return guard_checks(sh_stdout(["git", "diff", f"{base}...{sha}"], cwd=repo), added_paths(repo, f"{base}...{sha}"))
+    return guard_checks(sh_stdout(["git", "diff", "--no-ext-diff", "--no-textconv", f"{base}...{sha}"], cwd=repo),
+                        added_paths(repo, f"{base}...{sha}"))
 
 
 def _import(repo: Path, bundle: Path, branch: str) -> str:

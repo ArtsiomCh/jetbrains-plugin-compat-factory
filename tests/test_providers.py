@@ -37,8 +37,64 @@ def test_claude_only_does_not_read_codex_login(monkeypatch):
     agents.transcripts.secret_values()
 
 
+def test_codex_coordinator_login_is_redacted_live_and_in_retro(monkeypatch, tmp_path):
+    roles = p.resolve({p.AGENT: "claude", p.REVIEWER: "none"})
+    for key, spec in roles.items():
+        monkeypatch.setenv(key, spec)
+    monkeypatch.setenv(p.ORCHESTRATOR, "codex:model")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    secret = "secret-coordinator-only-login"
+    (tmp_path / "auth.json").write_text(json.dumps({"token": secret}))
+    assert agents.transcripts.redact(secret) == "[REDACTED]"
+    monkeypatch.delenv(p.ORCHESTRATOR)
+    monkeypatch.setattr(selfeval.publish, "factory_sha", lambda tree: "a" * 40)
+    seen = []
+    monkeypatch.setattr(selfeval, "_assess", lambda *args: (seen.extend(args[-1]) or "ok", None))
+    selfeval.deliver(lambda: {"agent_roles": roles, "orchestrator": "codex:model"}, tmp_path,
+                     tree=tmp_path, outcome="failed", setting_override="claude:opus:high")
+    assert secret in seen
+
+
+@pytest.mark.parametrize("vendor,other", [("codex", "claude"), ("claude", "codex")])
+@pytest.mark.parametrize("prepared", [True, False])
+def test_coordinator_only_login_required_before_checkout(monkeypatch, capsys, vendor, other, prepared):
+    monkeypatch.setenv(f"FACTORY_{vendor.upper()}_AVAILABLE", "false")
+    monkeypatch.setenv(f"FACTORY_{other.upper()}_AVAILABLE", "true")
+    argv = ["run.py", "start", "--repo", ".", "--agent", other, "--reviewer", "none",
+            "--orchestrator", vendor, "--self-eval", "off"]
+    if prepared:
+        monkeypatch.setattr(run.prep, "read", lambda path: {"verify_only": False})
+        argv.extend(["--auto-gate", "--from-prep", "prep", "--intent", "intent.json"])
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit):
+        run.main()
+    assert p.ORCHESTRATOR in capsys.readouterr().err
+
+
+def test_custom_start_requires_explicit_coordinator(monkeypatch, capsys):
+    monkeypatch.setenv("FACTORY_AGENT_CMD", "custom")
+    monkeypatch.setattr(sys, "argv", ["run.py", "start", "--repo", ".", "--reviewer", "none"])
+    with pytest.raises(SystemExit):
+        run.main()
+    assert "FACTORY_ORCHESTRATOR is required" in capsys.readouterr().err
+
+
+def test_resume_inherits_only_saved_native_coder(monkeypatch):
+    roles = p.resolve({p.AGENT: "codex:model", p.REVIEWER: "none"})
+    monkeypatch.setenv(p.ORCHESTRATOR, "claude")
+    monkeypatch.setenv("FACTORY_AGENT_CMD", "custom")
+    state = {"agent_roles": roles, "custom_coder": True}
+    with pytest.raises(ValueError, match=p.ORCHESTRATOR):
+        p.restore_roles(state)
+    state["custom_coder"] = False
+    p.restore_roles(state)
+    assert state["orchestrator"] == os.environ[p.ORCHESTRATOR] == "codex:model"
+    assert "FACTORY_AGENT_CMD" not in os.environ
+
+
 @pytest.mark.parametrize("available", [True, False])
 def test_implicit_reviewer_uses_other_login_if_available(monkeypatch, available):
+    monkeypatch.delenv("FACTORY_CLAUDE_AVAILABLE", raising=False)
     monkeypatch.setattr(p, "run", lambda cmd, **kw: (int(not available), "", ""))
     monkeypatch.setattr(selfeval, "codex_available", lambda: available)
     for coder, other in (("codex", "claude"), ("claude", "codex")):
@@ -264,6 +320,7 @@ def test_codex_final_message_is_output_only(monkeypatch, rc):
 
 @pytest.mark.usefixtures("plugin_cwd")
 def test_local_overrides_survive_resume(monkeypatch, tmp_path):
+    monkeypatch.setenv("FACTORY_CODEX_AVAILABLE", "true")
     for key in (*p.ROLES, selfeval.SETTING):
         monkeypatch.setenv(key, "")
     monkeypatch.setenv(p.AGENT, "codex")
@@ -275,7 +332,14 @@ def test_local_overrides_survive_resume(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", [*args, "start", "--repo", ".", "--agent", "claude:opus:medium",
                                       "--reviewer", "claude", "--reviewer-second", "none",
                                       "--orchestrator", "codex:gpt-6.3-astra:medium"])
-    monkeypatch.setattr(run, "drive_local", lambda runner, *a: state.update(runner.state) or "done")
+
+    def drive(runner, *args):
+        assert runner.sessions is run.sessions.session
+        assert os.environ[p.ORCHESTRATOR] == runner.state["orchestrator"] == "codex:gpt-6.3-astra:medium"
+        state.update(runner.state)
+        return "done"
+
+    monkeypatch.setattr(run, "drive_local", drive)
     assert run.main() == 0
     assert state["self_eval"] == "claude:opus:high"
     assert state["orchestrator"] == "codex:gpt-6.3-astra:medium"
@@ -285,8 +349,13 @@ def test_local_overrides_survive_resume(monkeypatch, tmp_path):
     monkeypatch.setenv(p.RETRY, "codex")
     with run.snapshots.database(args[2]) as db:
         run.Runner(state, "human_gate", db, "t").save()
-    monkeypatch.setattr(run, "drive_local", lambda *a: "done")
+    monkeypatch.setenv(p.ORCHESTRATOR, "claude")
     monkeypatch.setattr(sys, "argv", [*args, "resume", "--thread", "t", "--action", "revise"])
+    with monkeypatch.context() as unavailable:
+        unavailable.setenv("FACTORY_CODEX_AVAILABLE", "false")
+        with pytest.raises(SystemExit) as error:
+            run.main()
+        assert error.value.code == 2
     assert run.main() == 0
     assert (agents.agent_spec(), agents.reviewer_spec(), agents.second_reviewer_spec()) == (
         "claude:opus:medium", "claude", "none")

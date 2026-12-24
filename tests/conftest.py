@@ -51,9 +51,10 @@ def no_real_agents(monkeypatch, tmp_path_factory):
     from factory import providers, selfeval
     # run.main installs resolved settings in the process for the graph. Undo them
     # even when a variable was absent before the test.
-    for key in (*providers.ROLES, selfeval.SETTING):
+    for key in (*providers.ROLES, providers.ORCHESTRATOR, selfeval.SETTING):
         monkeypatch.setenv(key, "")
         monkeypatch.delenv(key)
+    monkeypatch.setenv("FACTORY_CLAUDE_AVAILABLE", "true")
     stubs = tmp_path_factory.getbasetemp() / "agent-stubs"
     if not stubs.exists():
         stubs.mkdir()

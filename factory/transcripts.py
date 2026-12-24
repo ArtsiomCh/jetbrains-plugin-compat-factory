@@ -73,6 +73,7 @@ def _claude_only() -> bool:
     # or with custom commands, keep collecting all known credentials.
     return (not os.environ.get("FACTORY_AGENT_CMD")
             and os.environ.get("FACTORY_AGENT", "").partition(":")[0] == "claude"
+            and os.environ.get("FACTORY_ORCHESTRATOR", "").partition(":")[0] in ("", "claude")
             and os.environ.get("FACTORY_REVIEWER", "").partition(":")[0] in ("claude", "none")
             and os.environ.get("FACTORY_REVIEWER_SECOND", "").partition(":")[0] in ("", "claude", "none")
             and not os.environ.get("FACTORY_SELF_EVAL", "").startswith("codex:"))
