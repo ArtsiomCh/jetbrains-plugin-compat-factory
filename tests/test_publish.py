@@ -7,7 +7,7 @@ import sys
 import pytest
 
 import run
-from factory import nodes, publish
+from factory import limits, nodes, publish
 from factory import pause as pause_mod
 
 SHA = "c" * 40
@@ -76,6 +76,28 @@ def test_each_write_round_trips_and_names_its_status(head, tmp_path, node, extra
     assert publish.status(intent) == status and intent.op == "a" * 32  # every kind names its run
     publish.record(intent, path)
     assert publish.load(path) == intent  # recorded again (a NET_RETRY): replaced, not appended
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_a_held_orchestration_write_cannot_claim_readiness(head, monkeypatch, tmp_path, resumed):
+    from dataclasses import replace
+
+    path = tmp_path / "intent.json"
+    counts = dict(limits.initial(), decisions=4, spent=True, hold=True)
+    s = state(intent_file=str(path), run_id="a" * 32, limits=counts,
+              review={"reviews": [], "skipped": "", "concerns": [
+                  {"n": 1, "reviewer": "claude", "kind": "compatibility", "text": "problem"}]},
+              answers={"1": {"status": "fixed", "text": "claimed"}})
+    if resumed:
+        s["resume"] = {"number": 9, "url": "u", "head": SHA}
+    nodes.open_pr(s)
+    intent = publish.load(path)
+    assert intent.held and not publish.is_ready(intent)
+    forged = replace(intent, held=False, draft=False, ready=resumed)
+    with pytest.raises(publish.Refused, match="hold"):
+        publish.checked(forged, {"state": s, "verify_only": False}, tmp_path, None)
+    with pytest.raises(publish.Refused, match="held"):
+        nodes.publish_intent(s, forged, {}, retry=True)
 
 
 def test_a_recorded_write_carries_no_credential(head, monkeypatch, tmp_path):

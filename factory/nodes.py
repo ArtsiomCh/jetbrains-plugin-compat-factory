@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import pause as pause_mod  # the `pause` node below would shadow the module
-from . import budget, publish, quota, routes, transcripts
+from . import agents, budget, publish, quota, routes, transcripts
 from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_NOTES_BYTES, MESSAGE_TIMEOUT, SAME_VENDOR_REVIEW_NOTE,
                      USAGE_LIMIT, agent_message, agent_spec, asks_for_cleanup, build_fix_prompt, build_wrap_up_prompt,
                      concern_line, file_list, goal_usages, is_usage_limit, new_answers_file, new_commit_msg_file,
@@ -589,7 +589,8 @@ def fix(state):
     answers_file = new_answers_file() if answering else ""
     if reserve := state.get("_reserve"):
         reserve(attempt, charged)
-    agent = run_coding_agent(wt, build_fix_prompt(state, msg_file, notes_file, answers_file),
+    options = {"advice": state["_advice"]} if state.get("_advice") else {}
+    agent = run_coding_agent(wt, build_fix_prompt(state, msg_file, notes_file, answers_file, **options),
                              read_dirs=list((state.get("platform_sources") or {}).values()),
                              target_ide=target_ide(state), attempt=attempt,
                              wrap_up=build_wrap_up_prompt(state, msg_file, notes_file, answers_file),
@@ -813,14 +814,29 @@ def review(state):
 
     if not budget.enough(budget.REVIEW + budget.PUBLISH):
         return no_time("before the review")
-    _, diff = sh(["git", "diff", f"{base}...HEAD"], cwd=wt)
+    if check := state.get("_check_review"):
+        check()
+        try:
+            diff = sh_stdout(["git", "diff", "--no-ext-diff", "--no-textconv", "--binary", f"{base}...HEAD"], cwd=wt)
+        except (RuntimeError, OSError):
+            return _review_unavailable(attempt, notes, sources, "branch diff unavailable, human review required")
+        if not diff.strip() or len(diff) > agents.MAX_DIFF_CHARS:
+            return _review_unavailable(attempt, notes, sources, "incomplete or oversized diff, human review required")
+    else:
+        _, diff = sh(["git", "diff", f"{base}...HEAD"], cwd=wt)
     # Newest first: a cut keeps the reasoning of the latest attempt.
     _, commits = sh(["git", "log", "--format=commit %h%n%B", f"{base}..HEAD"], cwd=wt)
     # The file list too: the diff may be cut, and a stray file is easy to miss in it.
     files = _branch_files(wt, base)
 
     def call(who: str, role: str) -> dict:
-        return run_reviewer(who, role, diff, state, commits.strip(), files)
+        if check:
+            check()
+        try:
+            return run_reviewer(who, role, diff, state, commits.strip(), files)
+        finally:
+            if check:
+                check()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(_required_review, call, spec)
@@ -1006,6 +1022,9 @@ def human_gate(state, decision):
               "history": [f"Maintainer: {decision.get('action')}"]}
     if decision.get("action") in ("revise", "retry_review"):
         update["revised"] = decision["action"] == "revise"
+        if state.get("coordination", {}).get("grilling"):
+            update["coordination"] = {**state["coordination"], "grilling": False}
+            update["review_unavailable"] = ""
     return update
 
 
@@ -1041,20 +1060,26 @@ def _review_lines(state) -> list[str]:
         lines.append(f"- Second reviewer skipped: {review['skipped']}")
     if concerns := review.get("concerns"):
         lines += ["", "**Concerns and answers:**"]
+        dispositions = {item["n"]: item["action"] for item in state.get("coordination", {}).get("items", [])}
         for c in concerns:
             a = routes.answer_of(state, c["n"])
             if a["status"] == "unanswered" and state.get("answers") is None:
                 a = {"status": "unanswered", "text": "no attempt answered it"}
             indent = " " * (len(str(c["n"])) + 2)  # under the item's text, or Markdown doesn't nest it
             lines += [concern_line(c), f"{indent}- **{a['status']}**" + (f": {a['text']}" if a["text"] else "")]
+            if action := dispositions.get(c["n"]):
+                lines.append(f"{indent}- Coordinator disposition: {action}")
     rc, out = sh(["git", "log", "--format=%h %s", f"{sha}..HEAD"], cwd=state["worktree"]) if sha else (1, "")
     if rc == 0 and out.strip():
-        lines += ["", "**Commits after the review** (no reviewer saw them):", *(f"- {ln}" for ln in out.splitlines())]
+        suffix = "" if state.get("limits", {}).get("spent") else " (no reviewer saw them)"
+        lines += ["", f"**Commits after the review**{suffix}:", *(f"- {ln}" for ln in out.splitlines())]
     return lines
 
 
 def held_reason(state) -> str | None:
     """Why a finished PR waits as a draft for a human instead of going ready (docs/design.md, "Review")."""
+    if state.get("limits", {}).get("hold"):
+        return "a correctness or compatibility concern lacks fresh confirmation"
     if not (held := routes.open_concerns(state)):
         return None
     numbers = ", ".join(str(c["n"]) for c in held)
@@ -1121,6 +1146,8 @@ def _publish(state, intent: publish.Intent, **update) -> dict:
 
 
 def publish_intent(state, intent, update, lease=None, *, retry=False):
+    if state.get("auto_gate") and publish.is_ready(intent) and held_reason(state):
+        raise publish.Refused("a held review cannot be published ready")
     if path := state.get("intent_file"):
         # Every kind carries the run's id, so the publisher can tell this run's write from another's.
         publish.record(dataclasses.replace(intent, op=intent.op or _op(state)), path)
@@ -1157,7 +1184,7 @@ def _new_pr(state, title: str, body: str, draft: bool, done: str, label: str = "
     wt = state["worktree"]
     return publish.Intent(kind="pr", worktree=wt, done=done, sha=head_sha(wt), branch=state["branch"],
                           base=_base(state), title=title, body=body, draft=draft, held=held, label=label,
-                          label_text=label_text,
+                          label_text=label_text, limits=state.get("limits", {}),
                           cleanup=bool(state.get("also_fix")), op=_op(state), attempts=state.get("attempts", 0))
 
 
@@ -1167,7 +1194,7 @@ def _resumed(state, title: str, body: str, block: str | None, ready: bool, done:
     return publish.Intent(kind="resumed", worktree=wt, done=done, sha=head_sha(wt), branch=state["branch"],
                           base=_base(state), title=title, body=body, number=resume["number"], url=resume["url"],
                           lease=resume["head"], prior_body=resume.get("body", ""), block=block,
-                          progress=publish.progress(state), ready=ready,
+                          progress=publish.progress(state), ready=ready, limits=state.get("limits", {}),
                           held=held, op=_op(state), attempts=state.get("attempts", 0))
 
 

@@ -26,6 +26,7 @@ class Turn(Generic[T]):
     usage: dict[str, int]
     seconds: float
     recovered: bool
+    malformed: bool = False
 
 
 def _environment(vendor: str) -> dict[str, str]:
@@ -124,7 +125,12 @@ def _codex(model, effort, schema, session, cwd, prompt, timeout):
             raise ValueError
         if output.is_symlink() or not output.is_file():
             raise ValueError
-        return thread, json.loads(output.read_text(encoding="utf-8")), _usage(done.get("usage")), ""
+        try:
+            answer = json.loads(output.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            # Let Session validate the thread before classifying a malformed answer.
+            answer = None
+        return thread, answer, _usage(done.get("usage")), ""
 
 
 class Session(Generic[T]):
@@ -133,6 +139,7 @@ class Session(Generic[T]):
         self._response = response
         self._cwd = cwd
         self._id = ""
+        self.before_recovery = None
 
     def turn(self, prompt: str, *, compact_state: str, timeout: int) -> Turn[T]:
         """Fresh starts always include the caller's current state. Retry only confirmed loss."""
@@ -141,7 +148,10 @@ class Session(Generic[T]):
         usage = {}
         recovered = False
         answer = None
+        malformed = False
         for attempt in range(2):
+            if attempt and self.before_recovery:
+                self.before_recovery()
             remaining = timeout - (time.monotonic() - start)
             if remaining <= 0:
                 error = "timeout"
@@ -163,16 +173,18 @@ class Session(Generic[T]):
                 if self._id and sid != self._id:
                     error = "session changed"
                     break
+                malformed = True
                 if not isinstance(raw, dict):
                     raise ValueError
                 answer = self._response.model_validate(raw, strict=True)
+                malformed = False
                 self._id = sid or ""
             except (ValueError, OSError, RecursionError):
                 error = "invalid response"
             break
         if error:
             self._id = ""
-        return Turn(answer, error, usage, time.monotonic() - start, recovered)
+        return Turn(answer, error, usage, time.monotonic() - start, recovered, malformed)
 
 
 @contextmanager

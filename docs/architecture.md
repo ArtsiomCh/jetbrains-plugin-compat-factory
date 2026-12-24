@@ -135,7 +135,8 @@ loads those roles and applies evaluator overrides before collecting secrets for 
 For custom commands or missing role data it collects all known credentials.
 
 **Staged provider sessions.** The hub passes a separate `orchestrator` spec to compute. The runner
-saves that spec only. No graph node calls [sessions.py](../factory/orchestration/sessions.py) yet.
+saves that spec only on CLI runs. Tests can inject a session factory into `Runner`.
+[sessions.py](../factory/orchestration/sessions.py) provides the session interface.
 Its context manager binds one provider, model, effort and response schema to an isolated temporary
 directory. The CLI gets a prompt on stdin and a small environment with its own login. Claude uses
 safe mode with an empty tool list. Codex gets a new schema and answer path each turn, ignores user
@@ -164,8 +165,8 @@ other proposals or coordinator rationale. Python checks the entire boundary afte
 turn and again before dispatch. Proposal IDs expire when the call returns. A grill narrows
 the available IDs to the one critiqued. The worker prompt carries that design, consultation
 coverage and all objections and checks. No record enters the review round or snapshot.
-Neither prototype runs in `Runner`. Live integration must retain `nodes.fix` for quota,
-reservation, output files and launch, and leave verification and gate routing in Python.
+The injected path passes advice transiently to `nodes.fix`, which owns quota, reservation,
+output files and launch. Verification and gate routing stay in Python.
 
 **Offline formal review.** [review.py](../factory/orchestration/review.py) models one round
 with injected read-only sessions and a trusted checkout reader. The reader checks identity,
@@ -179,9 +180,20 @@ The caller must reserve the single recheck atomically before dispatch, even if i
 Only an exact set of answers to the focused questions can supply confirmation. The assessment
 lists holds and escalations and grants no permission to publish.
 
-`Runner` still calls `nodes.review`, which owns live quota, retries, parallel calls and audit
-events. Integration must preserve those responsibilities, store the reservation and evidence
-across pause and recovery, and enforce holds again at publication.
+`Runner` still calls `nodes.review`, which owns quota, retries, parallel calls and audit
+events. With injection it requires a complete branch diff within the prompt cap.
+[runtime.py](../factory/orchestration/runtime.py) checkpoints an eligible boundary after
+verification or review. It opens a fresh coordinator session for that boundary, feeds
+inspection results into the next choice and reserves decisions and panels in SQLite
+before calling. Each turn checks the checkout and evidence and leaves time for the
+remaining worker, verification, review and publication phases.
+
+The local checkpoint binds dispositions to the original round. A clean revision can
+spend one focused check with the required reviewer, even if the call fails. Only the
+matching local evidence can clear a hold. Versioned limits travel independently of
+optional review prose in both pending and final pause blocks. Checked publishing
+compares them to preparation and refuses inconsistent progress or readiness. Session IDs,
+advice and confirmation never travel with the pause. Retro reports bounded counts only.
 
 **Pause and resume.** When a usage limit or the job's clock stops work that is worth keeping, `pause` opens
 (or updates) a draft labelled `compat-factory-paused` whose body ends in a hidden state block

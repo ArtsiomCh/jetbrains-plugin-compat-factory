@@ -1,7 +1,8 @@
-"""Offline formal review. The runner still uses nodes.review exclusively."""
+"""Formal review contracts. Runner uses nodes.review for the initial verdict."""
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from copy import deepcopy
@@ -17,6 +18,10 @@ from .sessions import Session
 
 _ROUND_KEYS = ("run_id", "worktree", "branch", "pinned_base", "target_build", "auto_gate", "agent_roles",
                "also_fix", "goal_baseline")
+
+
+class StaleReview(ValueError):
+    """A changed checkout or round cannot be corrected by another model answer."""
 
 
 class _Strict(BaseModel, extra="forbid", strict=True, frozen=True, revalidate_instances="always"):
@@ -102,11 +107,25 @@ def _snapshot(value):
     return json.dumps(value, sort_keys=True, allow_nan=False)
 
 
+def fingerprint(value):
+    return sha256(_snapshot(value).encode()).hexdigest()
+
+
+def round_id(state):
+    return fingerprint({k: state.get(k) for k in (*_ROUND_KEYS, "review", "reviewed_sha", "review_trusted")})
+
+
+def confirmation_id(state, head):
+    return fingerprint([round_id(state), head, state.get("verified_sha"), state.get("answers"),
+                        state.get("build_ok"), state.get("problems"), state.get("revised"),
+                        state.get("review_unavailable"), state.get("coordination", {}).get("items")])
+
+
 class ReviewRound:
     """One in-memory round. The adapter must provide isolated, read-only, fresh reviewers."""
 
     def __init__(self, read: Callable[[], Evidence], fresh: Callable[[str, type], AbstractContextManager[Session]],
-                 coordinator: Session[Dispositions], *, timeout: int):
+                 coordinator: Session[Dispositions] | None, *, timeout: int):
         self.read, self.fresh, self.timeout = read, fresh, timeout
         self.coordinator = coordinator
         self.used = [coordinator]
@@ -116,9 +135,21 @@ class ReviewRound:
         self._spent = False
         self._confirmation: tuple[str, set[int]] | None = None
 
+    def restore(self, identity, items=None):
+        """Only local checkpoints carry the binding from the authoritative nodes.review."""
+        before = deepcopy(self.read())
+        state = before.at.state
+        if identity != round_id(state) or not state.get("reviewed_sha"):
+            raise StaleReview("stale round")
+        self.original = Evidence(Boundary("review", state["reviewed_sha"], state), [],
+                                 before.diff_from, before.diff)
+        self.review = _snapshot(state["review"])
+        if items is not None:
+            self._set_items(state["review"]["concerns"], Dispositions.model_validate({"items": items}))
+
     def _unchanged(self, before):
         if _snapshot(asdict(before)) != _snapshot(asdict(self.read())):
-            raise ValueError("stale review evidence")
+            raise StaleReview("stale review evidence")
 
     def _ask(self, before, spec, response, prompt):
         try:
@@ -189,16 +220,16 @@ class ReviewRound:
                 or _snapshot(state.get("review")) != self.review or state.get("review_unavailable")
                 or any(state.get(k) != original.at.state.get(k) for k in _ROUND_KEYS)
                 or state.get("revised") or action in ("reject", "revise", "retry_review")):
-            raise ValueError("untrusted or stale review")
+            raise StaleReview("untrusted or stale review")
         if at.completed == "review" and (at.head != original.at.head or state.get("answers") is not None
                                          or before.diff != original.diff or before.diff_from != original.diff_from):
-            raise ValueError("stale review boundary")
+            raise StaleReview("stale review boundary")
         return before
 
     def classify(self) -> tuple[Disposition, ...]:
         before = self._checked("review")
         at = before.at
-        if self.items is not None or not {"revise", "finish"}.intersection(_eligible(at)):
+        if self.coordinator is None or self.items is not None or not {"revise", "finish"}.intersection(_eligible(at)):
             raise ValueError("ineligible disposition")
         concerns = at.state["review"]["concerns"]
         if not concerns:
@@ -213,8 +244,11 @@ class ReviewRound:
             self._unchanged(before)
         if turn.error or turn.answer is None:
             raise ValueError("failed disposition")
+        return self._set_items(concerns, Dispositions.model_validate(turn.answer))
+
+    def _set_items(self, concerns, dispositions):
         numbers = [c["n"] for c in concerns]
-        by_id = _cover(Dispositions.model_validate(turn.answer).items, numbers)
+        by_id = _cover(dispositions.items, numbers)
         for item in by_id.values():
             target = by_id.get(item.duplicate_of)
             if item.action == "duplicate":
@@ -257,7 +291,9 @@ class ReviewRound:
             raise ValueError("recheck already reserved")
         self._spent = True
         self._unchanged(before)
-        result, _ = self._ask(before, state["agent_roles"][providers.REVIEWER], Checks, prompt)
+        required = next((r["reviewer"] for r in state["review"]["reviews"] if r["role"] == "required"),
+                        state["agent_roles"][providers.REVIEWER])
+        result, _ = self._ask(before, required, Checks, prompt)
         if result is None:
             raise ValueError("failed recheck")
         numbers = [c["finding"]["n"] for c in claims]

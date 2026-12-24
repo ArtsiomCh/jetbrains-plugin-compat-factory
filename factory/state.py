@@ -37,6 +37,8 @@ class FactoryState(TypedDict):
     self_eval: NotRequired[str]
     agent_roles: NotRequired[dict[str, str]]
     orchestrator: NotRequired[str]
+    limits: NotRequired[dict]
+    coordination: NotRequired[dict]
     custom_coder: NotRequired[bool]
     verify_only: NotRequired[bool]
     initial_attempts: NotRequired[int]

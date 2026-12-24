@@ -10,9 +10,9 @@ import re
 import time
 from dataclasses import asdict, dataclass, field, fields, replace
 
-from . import transcripts
+from . import limits, transcripts
 from .repo_ops import BLOCKING_KINDS, CLEANUP_KINDS, START_TEXT_CHARS
-from .routes import ANSWER_STATUSES, CONCERN_KINDS
+from .routes import ANSWER_STATUSES, CONCERN_KINDS, HOLDING_KINDS
 
 LABEL = "compat-factory-paused"
 # Longer, the run hands the PR over: a weekly limit, or a pause nobody resumes.
@@ -52,6 +52,7 @@ class Paused:
     # reviewing again: {sha, reviews, concerns, skipped, trusted, answers}. None (an older block's review
     # fields are ignored): the round runs again.
     round: dict | None = None
+    limits: dict | None = None
 
 
 # The block's share of the body; the rest is the readable text, cut first.
@@ -98,6 +99,10 @@ def render(p: Paused) -> str:
     p = replace(p, **{f: transcripts.redact_data(getattr(p, f), secrets)
                       for f in ("reason", "round", "leftover_reasons", "start_problems")})
     data = asdict(p)
+    if p.limits is None:
+        del data["limits"]
+    else:
+        data["limits"] = limits.validate(p.limits)
     data["reason"] = str(p.reason)[:MAX_TEXT]
     if p.round:
         data["round"] = _round_data(p.round)
@@ -163,6 +168,8 @@ def parse(body: str) -> Paused:
         raise ValueError(f"unreadable state block: {e}") from e
     if not isinstance(data, dict):
         raise ValueError("the state block isn't an object")
+    if "limits" in data:
+        data["limits"] = limits.validate(data["limits"])
     known = {f.name for f in fields(Paused)}
     try:
         p = Paused(**{k: v for k, v in data.items() if k in known})
@@ -196,6 +203,9 @@ def parse(body: str) -> Paused:
     ]
     if bad := [name for ok, name in checks if not ok]:
         raise ValueError(f"bad state block field(s): {', '.join(bad)}")
+    if p.limits and p.round and not p.limits["hold"] and any(
+            c["kind"] in HOLDING_KINDS for c in p.round["concerns"]):
+        raise ValueError("missing review hold")
     return p
 
 
@@ -227,14 +237,14 @@ def restore(p: Paused) -> dict:
     update = {"attempts": p.attempts, "charged_attempts": p.attempts if p.charged is None else p.charged,
               "also_fix": p.also_fix, "channel": p.channel, "paused_at": p.paused_at,
               "leftover_reasons": p.leftover_reasons, "goal_sha": p.goal_sha}
-    for key in ("goal_baseline", "goal_count", "goal_prev"):
+    for key in ("goal_baseline", "goal_count", "goal_prev", "limits"):
         if getattr(p, key) is not None:
             update[key] = getattr(p, key)
     if p.start_problems:
         update["start_problems"] = p.start_problems
     if r := p.round:
         update.update(review={k: r[k] for k in ("reviews", "concerns", "skipped", "guards_only") if r[k] or k != "guards_only"},
-                      reviewed_sha=r["sha"], answers=r["answers"], review_trusted=r["trusted"])
+                      reviewed_sha=r["sha"], answers=r["answers"], review_trusted=False if p.limits else r["trusted"])
     return update
 
 
@@ -244,6 +254,9 @@ def from_state(state: dict, *, role: str, cli: str, reason: str, resets_at: floa
     review, sha = state.get("review") or None, state.get("reviewed_sha", "")
     round_ = {**review, "sha": sha, "trusted": state.get("review_trusted", True),
               "answers": state.get("answers")} if review and sha else None
+    counts = limits.validate(state["limits"]) if "limits" in state else None
+    if counts and review and any(c["kind"] in HOLDING_KINDS for c in review.get("concerns", [])):
+        counts["hold"] = True
     kinds = set(state.get("also_fix") or [])
     seen, answered = set(), []
     for q in state.get("start_problems") or []:  # what the reviewer is shown (agents._notices)
@@ -256,7 +269,8 @@ def from_state(state: dict, *, role: str, cli: str, reason: str, resets_at: floa
                   goal_baseline=state.get("goal_baseline"), goal_count=state.get("goal_count"),
                   goal_prev=state.get("goal_prev"), goal_sha=state.get("goal_sha", ""),
                   leftover_reasons=state.get("leftover_reasons") or {}, start_problems=answered,
-                  charged=state.get("charged_attempts", state.get("attempts", 0)), round=round_)
+                  charged=state.get("charged_attempts", state.get("attempts", 0)), round=round_,
+                  limits=counts)
 
 
 def now() -> float:

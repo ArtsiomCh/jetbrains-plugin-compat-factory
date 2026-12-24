@@ -21,7 +21,7 @@ from urllib.parse import urlencode
 from . import snapshots
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from . import agents, budget, publish, quota, routes, transcripts
+from . import agents, budget, limits, publish, quota, routes, transcripts
 from .agents import (EFFORTS, _codex_failure, _prompt, agent_spec, claude_reviewer_command, is_usage_limit,
                      raise_if_login_failed, reviewer_command)
 from .hub import REPO, REPORT_FORM
@@ -883,10 +883,13 @@ class RetroError(Exception):
     pass
 
 
-def _markdown(note: str, outcome: str, result: Evaluation | None, url: str, fields: dict, secrets: list[str]) -> str:
+def _markdown(note: str, outcome: str, result: Evaluation | None, url: str, fields: dict, secrets: list[str],
+              counts: dict[str, int] | None = None) -> str:
     text = ["## Factory retrospective", "", note, ""]
     if outcome in ("paused", "still_paused", "in_progress", "aborted"):
         text += ["Partial run.", ""]
+    if counts:
+        text += ["Orchestration limits: " + ", ".join(f"{key}={n}" for key, n in counts.items()), ""]
     for finding in result.findings if result else ():
         text += [f"- **{finding.stage} / {finding.kind}** ({finding.confidence})",
                  f"  `{finding.rule_pointer}` · `{finding.evidence_pointer}`", "",
@@ -1056,6 +1059,7 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
              publish_dir: Path | None, evidence: Path | None) -> None:
     stats_path = publish_dir / STATS_FILE if publish_dir is not None else None
     note, result, stats = "No run checkpoint was available.", None, None
+    counts = None
     checks = Guard()
     secrets = None
     started = time.monotonic()
@@ -1068,6 +1072,13 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
             state = {}
         if state.get("verify_only"):
             return
+        if "limits" in state:
+            try:
+                validated = limits.validate(state["limits"])
+            except ValueError:
+                pass
+            else:
+                counts = {key: validated[key] for key in limits.CAPS}
         if state or outcome == "failed":
             if not outcome or (outcome == "failed" and state.get("status") in _FRICTION_OUTCOMES - {"in_progress"}):
                 outcome = state.get("status") or "in_progress"
@@ -1105,7 +1116,7 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
         _, stats.findings = clean_findings(stats.findings, checks)
     public = stats.model_dump() if stats else {}
     url, fields = report_link(public, tree, stats.factory_sha, checks) if stats else (REPORT_FORM, {})
-    markdown = _markdown(note, outcome, result, url, fields, secrets)
+    markdown = _markdown(note, outcome, result, url, fields, secrets, counts)
     out.mkdir(parents=True, exist_ok=True)
     evaluation = result.model_dump() if result else None
     if evaluation:
@@ -1114,6 +1125,8 @@ def _deliver(load_state, out: Path, tree: Path, outcome: str, setting_override: 
                 finding[key] = transcripts.redact(finding[key], secrets)
     data = {"outcome": stats.outcome if stats else "unknown", "note": note, "evaluation": evaluation,
             "elapsed_seconds": round(time.monotonic() - started)}
+    if counts:
+        data["limits"] = counts
     (out / "retro.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     (out / "retro.md").write_text(markdown, encoding="utf-8")
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):

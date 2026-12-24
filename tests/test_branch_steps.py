@@ -54,6 +54,42 @@ def _reviewer(seen=None, verdicts=None, fail=None):
     return run_reviewer
 
 
+@pytest.mark.parametrize("oversized", [False, True])
+def test_injected_runner_uses_real_worker_and_formal_review(branch_worktree, monkeypatch, oversized):
+    from test_runtime import DESIGN, Script
+    from factory import providers
+
+    state, wt = branch_worktree
+    state.update(orchestrator="codex", auto_gate=False, agent_roles={providers.REVIEWER: "claude"})
+    monkeypatch.setenv("FACTORY_REVIEWER", "claude")
+    monkeypatch.setenv("FACTORY_SECOND_REVIEWER", "none")
+    monkeypatch.setattr(nodes, "platform_sources", lambda s: {})
+    monkeypatch.setattr(quota, "read", lambda *a: quota.Quota())
+    prompts, seen, verified = [], [], []
+
+    def verify(s):
+        verified.append(nodes.head_sha(wt))
+        return dict(build_ok=len(verified) > 1, problems=[], verified_sha=verified[-1])
+
+    monkeypatch.setattr(nodes, "verify", verify)
+    monkeypatch.setattr(nodes, "run_coding_agent", _agent("Guard the read\n\nwhy", prompts=prompts))
+    monkeypatch.setattr(nodes, "run_reviewer", _reviewer(seen))
+    if oversized:
+        monkeypatch.setattr(agents, "MAX_DIFF_CHARS", 20)
+    script = Script("consult", DESIGN, "implement", "review", "finish")
+    runner = Runner(state, "verify", sessions=script)
+    runner.prepared()
+    runner.run()
+    assert runner.step == "human_gate" and runner.state["charged_attempts"] == 1
+    assert len(verified) == 2 and verified[0] != verified[1] == runner.head
+    assert len(prompts) == 1 and "private design" in prompts[0] and "private design" not in str(state)
+    if oversized:
+        assert not seen and "oversized" in state["review_unavailable"]
+    else:
+        assert len(seen) == 1 and "src/New.kt" in seen[0]["diff"]
+        assert state["reviewed_sha"] == runner.head
+
+
 def test_review_is_given_the_branch_commit_messages(branch_worktree, monkeypatch):
     state, wt = branch_worktree
     monkeypatch.setenv("FACTORY_REVIEWER", "codex:sol:medium")

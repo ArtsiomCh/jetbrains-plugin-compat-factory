@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Literal, get_args
 
+from . import limits, routes
 from . import pause as pause_mod
 from .repo_ops import (add_label, added_paths, comment_pr, comments_text, current_remote, gh_env, guard_checks, has_label, head_prs,
                        parse_pr_url, pr_view, protected_paths, remove_label, rev, run, sh, sh_stdout, tail, update_pr)
@@ -70,6 +71,7 @@ class Intent:
     review_rounds: int | None = None
     stop: str = ""
     pinned_base: str = ""
+    limits: dict = field(default_factory=dict)
 
 
 # Paused fields that come from the PR's own block at publish time, not from the run.
@@ -79,7 +81,8 @@ _PRIOR = ("role", "cli", "reason", "resets_at", "paused_at")
 def progress(state) -> dict:
     """The run's part of a resumed PR's progress block; _progress_block adds the pause it came from."""
     p = asdict(pause_mod.from_state(state, role="", cli="", reason="", resets_at=None, paused_at=0, head=""))
-    return {k: v for k, v in p.items() if k not in (*_PRIOR, "head", "pending_head")}
+    return {k: v for k, v in p.items() if k not in (*_PRIOR, "head", "pending_head")
+            and (k != "limits" or v is not None)}
 
 
 def record(intent: Intent, path: str | Path) -> None:
@@ -129,7 +132,7 @@ _BRANCH = re.compile(r"compat(-cleanup)?/[0-9]+(\.[0-9]+)+")
 
 
 _TYPES = {"draft": bool, "cleanup": bool, "ready": bool, "held": bool, "number": int, "progress": dict,
-          "attempts": int, "review_rounds": int}
+          "attempts": int, "review_rounds": int, "limits": dict}
 
 
 def _invalid(i: Intent) -> str:
@@ -512,7 +515,31 @@ MAX_TITLE, MAX_TEXT = 256, 65_536  # GitHub's limits
 MAX_BUNDLE = 1 << 30
 # In the rebuilt repository: the prepared base and the pushed commit, for the report's names (selfeval.py).
 BASE_REF, RESULT_REF = "refs/factory/base", "refs/factory/result"
-_PROGRESS_KEYS = {f.name for f in fields(pause_mod.Paused)} - {*_PRIOR, "head", "pending_head"}
+_PROGRESS_KEYS = {f.name for f in fields(pause_mod.Paused)} - {*_PRIOR, "head", "pending_head", "limits"}
+
+
+def _check_limits(i: Intent, state: dict, allowed: str) -> None:
+    """Compute can add a hold. It cannot attest to a fresh review or erase prepare's hold."""
+    try:
+        floor = limits.validate(state.get("limits", limits.initial()))
+        current = limits.validate(i.limits) if i.limits or "limits" in state else None
+        block = pause_mod.parse(allowed or i.block) if allowed or i.block else None
+        if block and block.limits != current:
+            raise ValueError
+        if i.kind == "resumed" and (i.progress.get("limits") != current
+                                    or ("limits" in i.progress and current is None)):
+            raise ValueError
+        if current is None:
+            return
+        if any(current[k] < floor[k] for k in ("decisions", "consults", "grills", "corrected", "spent", "hold")):
+            raise ValueError
+        for review in (state.get("review"), i.progress.get("round"), block and block.round):
+            if review and any(c["kind"] in routes.HOLDING_KINDS for c in review["concerns"]) and not current["hold"]:
+                raise ValueError
+        if current["hold"] and is_ready(i):
+            raise ValueError
+    except (KeyError, ValueError, TypeError, AttributeError) as e:
+        raise Refused("missing or inconsistent orchestration limits or review hold") from e
 
 
 def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[Intent, str | None]:
@@ -544,6 +571,8 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
     allowed = _block_of(i.body) if i.kind == "pr" and i.label else ""
     if any(m in text for m in _MARKERS for text in (i.title, i.body.replace(allowed, "", 1), i.comment)):
         raise Refused("the PR text holds a factory marker")
+    if i.kind in ("pr", "resumed"):
+        _check_limits(i, state, allowed)
     base_sha, branch, build = record["base_sha"], record["branch"], state["target_build"]
     if i.kind == "tag":
         if state.get("also_fix") or i.sha != base_sha:
@@ -572,7 +601,7 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
     if issues:
         raise Refused("the commits break the guards: " + "; ".join(sorted(set(issues))))
     common = dict(worktree=str(repo), sha=sha, branch=branch, base=record["base"], title=i.title,
-                  review_rounds=i.review_rounds, stop=i.stop)
+                  review_rounds=i.review_rounds, stop=i.stop, limits=i.limits)
     if i.kind == "pr":
         if i.label and (i.label != pause_mod.LABEL or not i.draft):
             raise Refused(f"label {i.label!r} on a {'draft' if i.draft else 'ready'} PR")
@@ -583,7 +612,7 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
                      attempts=attempts, label_text=LABEL_TEXT if i.label else "", cleanup=bool(state.get("also_fix")),
                      done="")
         return replace(out, done=f"{status(out)}: {{url}}"), record["branch_sha"]
-    if set(i.progress) != _PROGRESS_KEYS:
+    if set(i.progress) - {"limits"} != _PROGRESS_KEYS:
         raise Refused("the progress has other fields than a pause block's")
     progress = {**i.progress, **_target(record), "round": _untrusted(i.progress.get("round"))}
     try:  # renders and parses as the PR's block will, with any prior pause

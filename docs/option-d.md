@@ -73,16 +73,16 @@ version and start new threads in a fresh database.
   - [x] Exercise the route matrix, stale evidence and hostile responses offline.
   - [x] Pass the full offline suite (1,346 tests on 2026-12-24).
   - [x] Both independent offline reviews passed. Committed as `6578847`.
-  - [ ] Integrate with `Runner` before cutover, preserving attempt reservation,
+  - [x] Integrate with the injected `Runner` path, preserving attempt reservation,
     mandatory verification after worker commits and the existing maintainer gate.
   - [ ] Confirm command and write isolation before activation. The Windows mock
     results in [history](history.md) leave enforcement and Linux checks open.
 - [ ] **4. Consultation and implementation (underway).** Use independent blind consultants, grill
-  consequential designs and dispatch fresh workers with scoped tasks. Test isolation
+  when the coordinator requests it and dispatch fresh workers with scoped tasks. Test isolation
   and that workers receive the approved scope and relevant evidence.
   - [x] Reuse resolved reviewer roles in the offline contract. Label one valid
     proposal partial and refuse a selection when neither consultant responds validly.
-  - [x] Exercise fresh blind critique, stale evidence, required grill and scoped
+  - [x] Exercise fresh blind critique, stale evidence, unanimous grill acceptance and scoped
     worker handoff with fake adapters. Keep formal review separate.
   - [x] Pass the offline suite (1,386 tests on 2026-12-24) and two additional
     focused checks for session reuse and the existing gate revision route.
@@ -97,13 +97,20 @@ version and start new threads in a fresh database.
     Escalation alone leaves tests and other findings visible without a hold.
   - [x] Test both reviewers at the diff cap and route larger diffs to a human
     before dispatch. Keep the full revision in the focused recheck.
-  - [ ] Complete independent offline review.
-  - [ ] Integrate with the runner, persist the reservation and evidence through pause
-    and recovery, and enforce the additional CI holds at publication before activation.
-- [ ] **6. Operational limits.** Enforce 15 decisions, two consults, one grill, existing
-  attempt caps, one correction and two no-progress turns. Test quota and time exits,
-  CI isolation, retro metrics and security boundaries. Repeat pinned probes on Linux
-  and test handoffs across runners.
+  - [x] Both independent offline reviews passed with 1,497 tests. Committed as `5e0c3d6`.
+  - [x] Integrate with the injected runner. Preserve reservations and holds across
+    runners. Keep proof local to the exact reviewed evidence.
+- [ ] **6. Operational limits (underway).**
+  - [x] Reserve 15 decisions, two consult panels and one optional grill. Count one
+    correction per run inside the decision cap. Fall back to Python after two turns
+    without progress, escalation or a limit when safe. Keep worker attempt caps.
+  - [x] Exercise quota and time exits, bounded retrospective counts, interruption,
+    stale evidence and pause handoffs through a bare remote, including pending pushes.
+  - [x] Repeat pinned probes on Linux against loopback mocks. See [history](history.md)
+    for the synthetic model catalog and limitations.
+  - [ ] Confirm authenticated model metadata and command isolation before activation.
+  - [x] Pass the combined offline suite (1,552 tests on 2026-12-24).
+  - [ ] Complete fresh independent review.
 - [ ] **7. Validate and cut over once.** Compare outcomes with representative existing
   runs, verify the rollback procedure and complete independent review. Move hub pins
   last under separate approval, preserve the schedule and retain the previous working

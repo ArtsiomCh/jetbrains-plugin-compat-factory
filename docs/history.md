@@ -3,6 +3,27 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-24 — Exercise bounded coordination in the runner without activation
+
+Both independent reviews of Batch 5 passed. An injected provider now exercises the
+actual worker, verification, review, gate and publication routes offline. The maintainer
+chose an optional grill and one correction per run within 15 decisions. Escalation and
+limits return control to Python when safe. Unconfirmed correctness and compatibility
+findings survive failed checks and truncated handoffs. The publisher cannot establish
+a fresh review from the compute job's own claim.
+
+Linux x86-64 loopback probes under WSL2 used the pinned npm binaries with SHA-512
+verification. Codex 0.166.0 with gpt-6.3-astra at medium returned structured answers
+with the same session ID but emitted a fallback metadata error. The strict parser
+rejected that stream. A matching synthetic model catalog let fresh and resumed turns
+pass the factory parser without recovery. Usage appeared cumulative across those turns.
+No production catalog override was added. Neither turn advertised shell or patch tools.
+With gpt-5.5 at medium the shell was absent and patch attempts were denied on both
+turns. Claude Code 2.1.337 resolved opus at medium to claude-opus-5-5 and returned
+structured answers under one session ID with only DeferredToolPlaceholder and
+StructuredOutput advertised. These mocks establish neither authenticated model metadata
+nor command isolation. Activation and deployment remain separate.
+
 ## 2026-12-24 — Require fresh confirmation of holding claims in the offline review prototype
 
 Both independent reviews of the offline fix handoff passed. Batch 5 keeps formal review

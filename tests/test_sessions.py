@@ -92,7 +92,7 @@ def cli(request, monkeypatch):
             if vendor == "claude":
                 return 1, json.dumps({"type": "result", "is_error": True, "result": message}), ""
             return 1, json.dumps({"type": "turn.failed", "error": {"message": message}}), ""
-        sid = ids[1] if mode == "changed" else ids[0]
+        sid = ids[1] if mode in ("changed", "changed malformed") else ids[0]
         if mode == "bad id":
             sid = "--last"
         if mode == "no id":
@@ -109,7 +109,9 @@ def cli(request, monkeypatch):
             return 0, json.dumps(result), ""
         events = [{"type": "thread.started", "thread_id": sid}, {"type": "turn.completed", "usage": usage}]
         if mode != "missing":
-            output.write_text(json.dumps(answer))
+            output.write_text("{" if "malformed" in mode else json.dumps(answer))
+        if mode == "bad transport":
+            return 0, "{", ""
         if mode == "failed":
             events.append({"type": "turn.failed", "message": "private"})
         return 0, "\n".join(map(json.dumps, events)), ""
@@ -167,6 +169,19 @@ def test_optional_session(cli):
     fake.mode = "no id"
     assert turn(session).answer and turn(session).answer
     assert all(prompt.startswith("state") and not sid for _, prompt, sid in calls)
+
+
+@pytest.mark.parametrize("cli", [ASTRA], indirect=True)
+@pytest.mark.parametrize("mode,error,malformed", [
+    ("malformed", "invalid response", True), ("bad transport", "invalid response", False),
+    ("changed malformed", "session changed", False)])
+def test_codex_only_malformed_answer_is_correctable(cli, mode, error, malformed):
+    session, fake, calls, _ = cli
+    assert turn(session).answer
+    fake.mode = mode
+    result = turn(session)
+    assert result.error == error and result.malformed is malformed
+    assert len(calls) == 2 and not result.recovered
 
 
 @pytest.mark.parametrize("mode,error", [

@@ -4,9 +4,11 @@ from __future__ import annotations
 import dataclasses
 import sqlite3
 import time
+from collections.abc import Callable
 from pathlib import Path
 
-from . import nodes, publish, routes, snapshots, transcripts
+from . import limits, nodes, publish, routes, snapshots, transcripts
+from .orchestration import runtime
 from .repo_ops import (SetupError, check_nested_repositories, discard_changes, head_sha, rev, sh,
                        sh_stdout, worktree_edits)
 from .state import FactoryState
@@ -46,16 +48,19 @@ class Runner:
     pending: dict | None = None
     identity: list | None = None
     fixtures_checked: bool = False
+    sessions: Callable | None = None
+    advice: str = dataclasses.field(default="", init=False, repr=False)
+    used_sessions: list = dataclasses.field(default_factory=list, init=False, repr=False)
 
     @classmethod
-    def load(cls, db, thread):
+    def load(cls, db, thread, *, sessions=None):
         try:
             saved = snapshots.read(db, thread)
         except ValueError as e:
             raise SetupError(str(e)) from e
         if saved is None:
             raise SetupError(f"No run with thread {thread}")
-        return cls(db=db, thread=thread, **saved)
+        return cls(db=db, thread=thread, sessions=sessions, **saved)
 
     def save(self, **overrides):
         if self.db is not None:
@@ -169,22 +174,45 @@ class Runner:
         self.save()
 
     def call(self):
+        if self.step in NETWORK - {"detect_target", "prepare_worktree"}:
+            runtime.reconcile_hold(self.state, self.head)
         if self.pending:
             self.check()
             return nodes.publish_intent(self.state, publish.Intent(**self.pending["intent"]),
                                         self.pending["update"], self.lease, retry=True)
         if self.step == "fix":
             worker = {**self.state, "_reserve": self.reserve}
+            if self.advice:
+                worker["_advice"], self.advice = self.advice, ""
             if self.disposable() and self.fixtures_checked:
                 worker["_discard"] = self.discard_worker_edits
             return nodes.fix(worker)
+        if self.step == "review" and self.sessions is not None and not self.state.get("verify_only"):
+            return nodes.review({**self.state, "_check_review": self.check})
         if self.step in NETWORK - {"detect_target", "prepare_worktree"}:
             return getattr(nodes, self.step)({**self.state, "_intend": self.intend, "_lease": self.lease})
         return getattr(nodes, "finish" if self.step == "done" else self.step)(self.state)
 
     def run(self, decision=None, *, prepare=False, log=lambda name, lines: None):
+        active = self.sessions is not None and not self.state.get("verify_only")
+        if active:
+            self.state.setdefault("limits", limits.initial())
+        if "limits" in self.state:
+            try:
+                limits.validate(self.state["limits"])
+            except ValueError as e:
+                raise SetupError(str(e)) from e
         while self.step != "end":
             name = self.step
+            if active and "coordination" not in self.state and name != "detect_target":
+                self.state["coordination"] = {"inherited_hold": self.state["limits"]["hold"]}
+                runtime.reconcile_hold(self.state, self.head)
+            if name == "coordinate":
+                if not active:
+                    raise SetupError("Resume this checkpoint with its injected orchestration adapter.")
+                self.step, self.advice = runtime.Runtime(self).run()
+                self.save()
+                continue
             stop_for_edits = False
             if prepare and name == "bump_versions":
                 return
@@ -221,6 +249,8 @@ class Runner:
                     self.state[key] = value
             self.pending = None
             self.step = ROUTES[name](self.state) if name in ROUTES else "end"
+            if active and name in ("verify", "review"):
+                runtime.schedule(self, name)
             if name == "verify" and self.state.get("verify_only"):
                 self.state["status"] = "verify_only"
                 self.step = "end"

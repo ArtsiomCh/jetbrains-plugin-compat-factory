@@ -27,7 +27,8 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
   and quota fallbacks. A custom command has no native spec, so it needs an explicit choice only
   when orchestration is required. Today the choice is validated and saved separately, with no
   effect on login requirements, evaluation or routing. Verify-only ignores it.
-- **A coordinator can only suggest an action.** The offline prototype checks eligibility
+- **A coordinator can only suggest an action.** Only an injected session factory enables
+  the offline runner path. Python checks eligibility
   after verification or review. A fix means revise when the coder owes a review answer,
   implement otherwise. The existing route still requires verification after a worker
   commit. Review and finish require a clean verdict on the current commit and no unavailable
@@ -37,9 +38,17 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
   the offline coordinator can consult the configured primary and second reviewers in
   fresh sessions. One valid response counts as partial advice, even when only one
   reviewer is configured. Zero gives no advice. This never uses up the formal review.
-  Python marks consequential work as requiring a grill. Each configured critic must
-  accept the selected design in a fresh session before that work can proceed.
+  The coordinator can request a grill. There is no mandatory risk trigger. Once
+  requested, every configured critic must accept the design in a fresh session.
+  An incomplete or rejected critique stops the handoff for human attention.
   The worker gets the existing fix instructions with advice marked as untrusted data.
+- **Limits follow the work.** Reserve at most 15 coordinator decisions, two consultation
+  panels and one grill before their calls. Proposal selections, dispositions and one
+  correction for malformed or unauthorized output count toward the 15. A confirmed
+  session loss can recover within a turn. Quota, timeout and provider failures never
+  use the correction. After escalation, budget exhaustion or two consecutive turns
+  without progress, continue on the existing Python route when safe. New evidence
+  or a phase change counts as progress. Checkout and guard checks still apply.
 - **Offline review keeps every finding.** The required reviewer must succeed. A second
   reviewer can be skipped. The coordinator gives each original number a reason and
   one disposition (accepted, rejected, duplicate, defer or escalate). A duplicate
@@ -50,7 +59,11 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
   without confirmation on the exact evidence, including when the check fails or
   is unavailable. Declined and unanswered holds remain. Escalation stays visible
   for all kinds and by itself never holds tests or other findings. These extra CI
-  checks are staged offline. The local maintainer gate and publication guards stand.
+  checks are staged offline. A local checkpoint can retain confirmation for the same
+  reviewed and verified commits, verdict, dispositions and answers. Checked publishing
+  cannot authenticate confirmation from compute. A holding finding there therefore
+  stays in draft. Pauses retain the hold and the spent check even when the round is cut.
+  The local maintainer gate and publication guards stand.
 - **The generator doesn't grade itself.** The reviewer is a separate session, by default of another vendor
   (on CI, Codex when configured), plus hard guards the coder can't argue with ([Review](#review)).
 - **Merging is the gate.** Nothing reaches the default branch without a human merge.

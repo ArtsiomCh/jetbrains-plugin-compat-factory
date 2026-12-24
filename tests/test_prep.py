@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 import run
-from factory import agents, nodes, pause, prep, publish, repo_ops, snapshots
+from factory import agents, limits, nodes, pause, prep, publish, repo_ops, snapshots
 from factory.repo_ops import sh
 
 
@@ -609,7 +609,7 @@ def test_a_first_pause_block_is_rewritten_from_the_prepared_run(plugin, monkeypa
     assert "no longer matches" in checked_publish(monkeypatch, tmp_path / "future", out, intent, bundle)
 
 
-def resumed_prepared(plugin, monkeypatch, tmp_path, attempts=1):
+def resumed_prepared(plugin, monkeypatch, tmp_path, attempts=1, counts=None):
     """A paused draft (number 7) picked up by prepare. Returns the record, its dir and the PR's view."""
     checkout, remote = plugin
     git(checkout, "checkout", "-qb", "compat/263.1")
@@ -621,7 +621,7 @@ def resumed_prepared(plugin, monkeypatch, tmp_path, attempts=1):
     git(checkout, "checkout", "-q", "main")
     block = pause.render(pause.Paused(build="263.1", version="2026.3", channel="release", also_fix=[],
                                       attempts=attempts, role="time", cli="", reason="r", resets_at=None,
-                                      paused_at=pause.now() - 60, head=head))
+                                      paused_at=pause.now() - 60, head=head, limits=counts))
     pr = {"number": 7, "url": "https://github.com/o/r/pull/7", "state": "OPEN", "isDraft": True,
           "labels": [{"name": pause.LABEL}], "headRefName": "compat/263.1", "headRefOid": head, "baseRefName": "main",
           "body": f"x\n\n{block}"}
@@ -679,6 +679,63 @@ def test_a_pause_time_that_isnt_a_number_is_unreadable():
 def test_a_refusal_prints_as_one_bounded_line():
     line = run.refusal_line(publish.Refused("unknown field(s) a\n::error::x\r\n" + "y" * 5000))
     assert "\n" not in line and "\r" not in line and len(line) <= 1000
+
+
+@pytest.mark.parametrize("step", ["pause", "escalate"])
+def test_passive_resume_records_new_review_hold_for_checked_publish(plugin, monkeypatch, tmp_path, step):
+    record, out, _ = resumed_prepared(plugin, monkeypatch, tmp_path, counts=limits.initial())
+    runner = run.Runner({})
+    work, intent = tmp_path / "compute" / "plugin", tmp_path / "intent.json"
+    run.seed(runner, record, out, work, {"auto_gate": True, "intent_file": str(intent)})
+    concern = dict(n=1, reviewer="codex", kind="correctness", text="issue")
+    runner.state.update(nodes._round(runner.head, dict(concerns=[concern]), [], []))
+    runner.step = step
+    runner.run()
+    run.bundle_result(intent, work)
+    repo = tmp_path / "publish" / "plugin"
+    prep.materialize(record, out, repo, None)
+    checked, _ = publish.checked(publish.load(intent), record, repo, run.result_bundle(intent))
+    assert checked.limits == checked.progress["limits"] == dict(limits.initial(), hold=True)
+    assert checked.progress["round"]["concerns"] == [concern]
+    assert not checked.ready
+    if step == "pause":
+        assert pause.parse(checked.block).limits == checked.limits
+
+
+def test_checked_resume_keeps_limits_before_and_after_push(plugin, monkeypatch, tmp_path, gh):
+    floor = dict(limits.initial(), decisions=7, consults=1, spent=True, hold=True, corrected=True)
+    record, out, pr = resumed_prepared(plugin, monkeypatch, tmp_path, counts=floor)
+    assert record["state"]["limits"] == floor
+    counts = floor | dict(decisions=9)
+    progress = publish.progress(record["state"] | dict(limits=counts))
+    intent, bundle, sha = forge(tmp_path, out, record, kind="resumed", number=7, lease=pr["headRefOid"],
+                                limits=counts, progress=progress, held=True)
+    bodies = []
+    monkeypatch.setattr(publish, "pr_view", lambda n, cwd: pr)
+    monkeypatch.setattr(publish, "update_pr", lambda n, cwd, **f: bodies.append(f["body"]))
+    monkeypatch.setattr(publish, "remove_label", lambda *a: None)
+    assert checked_publish(monkeypatch, tmp_path, out, intent, bundle) == 0
+    assert git(plugin[1], "rev-parse", record["branch"]) == sha
+    pending, finished = map(pause.parse, bodies)
+    assert (pending.head, pending.pending_head) == (pr["headRefOid"], sha)
+    assert (finished.head, finished.pending_head) == (sha, "")
+    assert pending.limits == finished.limits == counts
+
+
+def test_checked_resume_rejects_tampered_metadata_before_push(plugin, monkeypatch, tmp_path, gh):
+    floor = dict(limits.initial(), decisions=7, consults=1, spent=True, hold=True, corrected=True)
+    record, out, pr = resumed_prepared(plugin, monkeypatch, tmp_path, counts=floor)
+    intent, bundle, _ = forge(tmp_path, out, record, kind="resumed", number=7, lease=pr["headRefOid"],
+                              limits=floor, progress=publish.progress(record["state"]), held=True)
+    original = json.loads(intent.read_text())
+    for n, change in enumerate([dict(decisions=6), dict(consults=0), dict(spent=False), dict(hold=False),
+                                dict(corrected=False), dict(decisions=True), dict(decisions=16), {}]):
+        counts = floor | change if change else {}
+        intent.write_text(json.dumps(original | dict(limits=counts, progress=original["progress"] | dict(limits=counts))))
+        assert "limits" in checked_publish(monkeypatch, tmp_path / str(n), out, intent, bundle)
+    intent.write_text(json.dumps(original | dict(held=False, ready=True)))
+    assert "hold" in checked_publish(monkeypatch, tmp_path / "ready", out, intent, bundle)
+    assert git(plugin[1], "rev-parse", record["branch"]) == pr["headRefOid"]
 
 
 def test_a_checked_resumed_write_takes_the_pr_and_lease_from_the_record(plugin, monkeypatch, tmp_path, gh):
