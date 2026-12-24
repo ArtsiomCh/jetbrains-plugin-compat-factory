@@ -94,10 +94,8 @@ def authorize(at: Boundary, decision: Decision) -> Intent:
     return Intent(decision.action)
 
 
-def decide(session: Session[Decision], checked_boundary: Callable[[], Boundary], *, timeout: int) -> Intent:
-    """The trusted reader checks checkout identity, branch, base, HEAD and cleanliness or raises."""
-    before = deepcopy(checked_boundary())
-    choices = _eligible(before)
+def _choose(session, checked_boundary: Callable[[], Boundary], before: Boundary,
+            choices: tuple[Action, ...], timeout: int, context: str = "") -> Decision:
     if not choices:
         raise ValueError("no decision at this boundary")
     summary = json.dumps({"after": before.completed, "allowed": choices,
@@ -106,11 +104,17 @@ def decide(session: Session[Decision], checked_boundary: Callable[[], Boundary],
     # Session.turn prepends compact_state only on a fresh start. Resumes need current facts too.
     turn = session.turn("Choose one allowed action. Give a short reason (1-500 characters). "
                         "Use a verification or review view for inspect, otherwise an empty string. "
-                        "Current facts: " + summary,
+                        "Current facts: " + summary + context,
                         compact_state="You advise the compatibility runner. Never use tools.", timeout=timeout)
     after = checked_boundary()
     if before != after:
         raise ValueError("stale decision")
     if turn.error or turn.answer is None:
         raise ValueError("failed decision turn")
-    return authorize(after, turn.answer)
+    return turn.answer
+
+
+def decide(session: Session[Decision], checked_boundary: Callable[[], Boundary], *, timeout: int) -> Intent:
+    """The trusted reader checks checkout identity, branch, base, HEAD and cleanliness or raises."""
+    before = deepcopy(checked_boundary())
+    return authorize(before, _choose(session, checked_boundary, before, _eligible(before), timeout))

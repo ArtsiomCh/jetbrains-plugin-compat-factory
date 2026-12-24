@@ -3,6 +3,14 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-24 — Reuse reviewer roles for offline design advice
+
+Both independent reviews of the offline decision boundary passed. Batch 4 stages
+consultation with the existing reviewer choices so a run with one reviewer can
+still get advice without another login. One valid response is explicitly partial.
+Consultation and critique leave formal review untouched. Fake adapters exercise
+the handoff while command isolation and runner integration remain open.
+
 ## 2026-12-24 — Keep bounded decisions offline
 
 Both independent rechecks passed for provider recovery. Batch 3 stages one decision at a time

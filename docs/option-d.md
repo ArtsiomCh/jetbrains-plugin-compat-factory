@@ -69,15 +69,24 @@ version and start new threads in a fresh database.
   the coordinator from shell and publication authority. Test invalid actions and attempts
   to bypass verification, guards or publication checks.
   - [x] Stage a single offline turn with fixed inspect views and Python authorization.
-    Consult and grill remain unavailable until Batch 4. No runner integration yet.
+    The standalone turn has no consultation or worker adapter.
   - [x] Exercise the route matrix, stale evidence and hostile responses offline.
   - [x] Pass the full offline suite (1,346 tests on 2026-12-24).
-  - [ ] Complete independent review of the combined changes.
+  - [x] Both independent offline reviews passed. Committed as `6578847`.
+  - [ ] Integrate with `Runner` before cutover, preserving attempt reservation,
+    mandatory verification after worker commits and the existing maintainer gate.
   - [ ] Confirm command and write isolation before activation. The Windows mock
     results in [history](history.md) leave enforcement and Linux checks open.
-- [ ] **4. Consultation and implementation.** Use independent blind consultants, grill
+- [ ] **4. Consultation and implementation (underway).** Use independent blind consultants, grill
   consequential designs and dispatch fresh workers with scoped tasks. Test isolation
   and that workers receive the approved scope and relevant evidence.
+  - [x] Reuse resolved reviewer roles in the offline contract. Label one valid
+    proposal partial and refuse a selection when neither consultant responds validly.
+  - [x] Exercise fresh blind critique, stale evidence, required grill and scoped
+    worker handoff with fake adapters. Keep formal review separate.
+  - [x] Pass the offline suite (1,386 tests on 2026-12-24) and two additional
+    focused checks for session reuse and the existing gate revision route.
+  - [ ] Complete independent review and verify live isolation before activation.
 - [ ] **5. Review.** Use fresh reviewers and track accepted, rejected, duplicate, defer
   and escalate dispositions. Allow one focused recheck. Exercise cleanup progress,
   unresolved concerns, draft guards and escalation.

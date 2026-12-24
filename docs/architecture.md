@@ -153,8 +153,19 @@ session and a trusted reader that checks the checkout and returns the completed 
 It snapshots that boundary, recomputes the existing verify or review route and sends only the phase,
 eligible actions and build and blocking flags on every turn. It checks the checkout again, rejects
 changed evidence and authorizes against fresh state. Inspect returns fixed verification or review
-counts and flags. The required reason stays out of the intent. Consult and grill parse but remain
-unavailable. No runner calls this module, and it never executes an intent or updates a snapshot.
+counts and flags. The required reason stays out of the intent. The standalone turn cannot
+consult, grill or execute an intent.
+
+**Offline fix handoff.** [consultation.py](../factory/orchestration/consultation.py) adds an
+injected session factory and worker callback at a fix boundary. The resolved reviewer roles
+supply the lineup without another login or setting. Consultants get identical counts, flags
+and recognized categories. Critics also get the selected proposal, without attribution,
+other proposals or coordinator rationale. Python checks the entire boundary after each
+turn and again before dispatch. Proposal IDs expire when the call returns. A grill narrows
+the available IDs to the one critiqued. The worker prompt carries that design, consultation
+coverage and all objections and checks. No record enters the review round or snapshot.
+Neither prototype runs in `Runner`. Live integration must retain `nodes.fix` for quota,
+reservation, output files and launch, and leave verification and gate routing in Python.
 
 **Pause and resume.** When a usage limit or the job's clock stops work that is worth keeping, `pause` opens
 (or updates) a draft labelled `compat-factory-paused` whose body ends in a hidden state block

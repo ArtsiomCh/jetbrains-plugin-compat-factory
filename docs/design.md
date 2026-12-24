@@ -33,6 +33,13 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
   commit. Review and finish require a clean verdict on the current commit and no unavailable
   review. Finish returns control to Python with all approval, draft and publication checks
   intact. Escalate requests attention and cannot create a draft. Stops and pauses stay automatic.
+- **Design advice cannot set the task.** At an eligible fix with no guard findings,
+  the offline coordinator can consult the configured primary and second reviewers in
+  fresh sessions. One valid response counts as partial advice, even when only one
+  reviewer is configured. Zero gives no advice. This never uses up the formal review.
+  Python marks consequential work as requiring a grill. Each configured critic must
+  accept the selected design in a fresh session before that work can proceed.
+  The worker gets the existing fix instructions with advice marked as untrusted data.
 - **The generator doesn't grade itself.** The reviewer is a separate session, by default of another vendor
   (on CI, Codex when configured), plus hard guards the coder can't argue with ([Review](#review)).
 - **Merging is the gate.** Nothing reaches the default branch without a human merge.
