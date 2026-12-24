@@ -5,3 +5,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Both reusable workflow pins must move together with FACTORY_SHA.
+    ignore:
+      - dependency-name: ArtsiomCh/jetbrains-plugin-compat-factory/.github/workflows/compat-evaluate.yml
+      - dependency-name: ArtsiomCh/jetbrains-plugin-compat-factory/.github/workflows/compat-plugin.yml
