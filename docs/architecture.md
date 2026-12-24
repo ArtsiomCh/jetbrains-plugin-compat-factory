@@ -167,6 +167,22 @@ coverage and all objections and checks. No record enters the review round or sna
 Neither prototype runs in `Runner`. Live integration must retain `nodes.fix` for quota,
 reservation, output files and launch, and leave verification and gate routing in Python.
 
+**Offline formal review.** [review.py](../factory/orchestration/review.py) models one round
+with injected read-only sessions and a trusted checkout reader. The reader checks identity,
+cleanliness and branch guards, supplies the verified boundary and computes the diff to HEAD
+from the base for review and from the reviewed commit for recheck. When model review
+is required, `ReviewRound.start` returns review unavailable before building a prompt
+if the branch diff exceeds `MAX_DIFF_CHARS`. Every turn ends with a
+fresh comparison of the evidence. The prototype uses the existing round and failure state
+formats and routes. It keeps dispositions and confirmation in memory, separate from answers.
+The caller must reserve the single recheck atomically before dispatch, even if it fails.
+Only an exact set of answers to the focused questions can supply confirmation. The assessment
+lists holds and escalations and grants no permission to publish.
+
+`Runner` still calls `nodes.review`, which owns live quota, retries, parallel calls and audit
+events. Integration must preserve those responsibilities, store the reservation and evidence
+across pause and recovery, and enforce holds again at publication.
+
 **Pause and resume.** When a usage limit or the job's clock stops work that is worth keeping, `pause` opens
 (or updates) a draft labelled `compat-factory-paused` whose body ends in a hidden state block
 ([pause.py](../factory/pause.py)). A later run's `detect_target` restores the run state from that block,

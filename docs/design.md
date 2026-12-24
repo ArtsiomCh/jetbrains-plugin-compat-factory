@@ -40,6 +40,17 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
   Python marks consequential work as requiring a grill. Each configured critic must
   accept the selected design in a fresh session before that work can proceed.
   The worker gets the existing fix instructions with advice marked as untrusted data.
+- **Offline review keeps every finding.** The required reviewer must succeed. A second
+  reviewer can be skipped. The coordinator gives each original number a reason and
+  one disposition (accepted, rejected, duplicate, defer or escalate). A duplicate
+  points directly to a non-duplicate and retains its own kind, answer and hold.
+  A fresh required reviewer can check claimed fixes for accepted findings and their
+  duplicates once, after a clean verified revision. The reviewer cannot add findings
+  or start another repair. CI keeps correctness and compatibility claims in draft
+  without confirmation on the exact evidence, including when the check fails or
+  is unavailable. Declined and unanswered holds remain. Escalation stays visible
+  for all kinds and by itself never holds tests or other findings. These extra CI
+  checks are staged offline. The local maintainer gate and publication guards stand.
 - **The generator doesn't grade itself.** The reviewer is a separate session, by default of another vendor
   (on CI, Codex when configured), plus hard guards the coder can't argue with ([Review](#review)).
 - **Merging is the gate.** Nothing reaches the default branch without a human merge.
@@ -294,6 +305,9 @@ Nobody reviews that answer again: a human reads both in the PR.
   an escalation). A run that isn't clean within its attempts still escalates.
 - **Diff cap:** the reviewers see the first 60,000 characters of the diff (`MAX_DIFF_CHARS`); a larger PR
   has no full-diff model review before the maintainer's.
+  The staged offline round requires the entire branch diff for model review. Above
+  the cap it escalates on CI or stops at the local human gate without a quota pause.
+  Guards-only rounds are exempt. The focused recheck uses the full revision diff.
 
 Not done: Codex's automatic GitHub PR review as the second vendor (it lacked the sources and verifier
 evidence and missed a real problem; removed). An automatic second look after the answer: it is the loop the

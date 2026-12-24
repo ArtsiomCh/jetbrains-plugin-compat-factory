@@ -3,6 +3,18 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-24 — Require fresh confirmation of holding claims in the offline review prototype
+
+Both independent reviews of the offline fix handoff passed. Batch 5 keeps formal review
+separate from partial design advice. A coder's claim alone cannot clear a correctness or
+compatibility concern on CI. One focused check lets a fresh reviewer inspect the revision
+without reopening the repair loop. Escalated tests and other findings remain visible to
+the maintainer without blocking readiness on their own. The live runner is unchanged.
+
+An offline reproduction put a final file beyond the 60,000-character prompt limit.
+Both reviewers could approve the visible prefix and send the branch to `open_pr`.
+The prototype now sends oversized diffs to a human before either reviewer runs.
+
 ## 2026-12-24 — Reuse reviewer roles for offline design advice
 
 Both independent reviews of the offline decision boundary passed. Batch 4 stages

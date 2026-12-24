@@ -86,10 +86,20 @@ version and start new threads in a fresh database.
     worker handoff with fake adapters. Keep formal review separate.
   - [x] Pass the offline suite (1,386 tests on 2026-12-24) and two additional
     focused checks for session reuse and the existing gate revision route.
-  - [ ] Complete independent review and verify live isolation before activation.
-- [ ] **5. Review.** Use fresh reviewers and track accepted, rejected, duplicate, defer
+  - [x] Both independent offline reviews passed. Committed as `882384b`.
+  - [ ] Verify live isolation before activation.
+- [ ] **5. Review (underway).** Use fresh reviewers and track accepted, rejected, duplicate, defer
   and escalate dispositions. Allow one focused recheck. Exercise cleanup progress,
   unresolved concerns, draft guards and escalation.
+  - [x] Exercise the offline round with blind reviewers, exact numbered dispositions,
+    one reserved recheck and the existing cleanup routes.
+  - [x] Test CI draft holds for unconfirmed correctness and compatibility claims.
+    Escalation alone leaves tests and other findings visible without a hold.
+  - [x] Test both reviewers at the diff cap and route larger diffs to a human
+    before dispatch. Keep the full revision in the focused recheck.
+  - [ ] Complete independent offline review.
+  - [ ] Integrate with the runner, persist the reservation and evidence through pause
+    and recovery, and enforce the additional CI holds at publication before activation.
 - [ ] **6. Operational limits.** Enforce 15 decisions, two consults, one grill, existing
   attempt caps, one correction and two no-progress turns. Test quota and time exits,
   CI isolation, retro metrics and security boundaries. Repeat pinned probes on Linux
