@@ -3,6 +3,19 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-24 — Keep bounded decisions offline
+
+Both independent rechecks passed for provider recovery. Batch 3 stages one decision at a time
+behind the existing Python routes. A suggestion cannot select a node, change an approval or
+trigger publication. Even escalation is only a request for attention because the runner's
+escalation node can publish a draft.
+
+With the staged flags, the Codex 0.166.0 Windows mock advertised neither shell nor patch tools
+on fresh and resumed `gpt-6.3-astra:medium` turns. On `gpt-5.5:medium` it advertised `apply_patch`
+and explicitly rejected marker creation on both turns. No marker appeared. The writable control
+also ran read-only, so this does not establish that the flag alone prevents writes. Command
+enforcement and Linux isolation still need verification before activation.
+
 ## 2026-12-23 — Stage the orchestration provider
 
 Batch 1 passed 1,241 offline tests and focused Claude and Codex rechecks. Batch 2 separates the

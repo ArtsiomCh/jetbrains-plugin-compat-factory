@@ -53,7 +53,7 @@ version and start new threads in a fresh database.
 
 ## Remaining batches
 
-- [ ] **2. Provider sessions (underway).** Add `FACTORY_ORCHESTRATOR=vendor:model:effort`. Inherit
+- [x] **2. Provider sessions (complete).** Add `FACTORY_ORCHESTRATOR=vendor:model:effort`. Inherit
   the native coder by default, require an explicit selection for a custom coder and use
   Astra medium for the hub. Implement schema-constrained resumed Claude and Codex CLI
   sessions. Pinned two-turn Windows probes passed. Keep optional IDs local and rebuild
@@ -63,14 +63,18 @@ version and start new threads in a fresh database.
   - [x] Exercise both CLI adapters offline and verify the wheel contains the session module.
   - [x] Pass the full offline suite (1,277 tests on 2026-12-23).
   - [x] Cover the pinned Codex 0.166.0 missing-rollout stderr diagnostic in offline tests.
-  - [ ] Complete independent review of the recovery fix. Resume here after compaction.
-    Batch 3 still needs proof of Codex command isolation before activation.
-- [ ] **3. Bounded decisions.** Validate JSON for inspect, consult, grill, implement,
+  - [x] Both independent recovery rechecks passed. Committed as `0779dd5`.
+- [ ] **3. Bounded decisions (underway).** Validate JSON for inspect, consult, grill, implement,
   review, revise, finish and escalate in Python. Automatically verify changes. Isolate
   the coordinator from shell and publication authority. Test invalid actions and attempts
-  to bypass verification, guards or publication checks. Confirm Codex command isolation
-  before activation. Pinned Windows feature listing still shows `unified_exec` enabled
-  when explicitly disabled, even though `shell_tool` switches off.
+  to bypass verification, guards or publication checks.
+  - [x] Stage a single offline turn with fixed inspect views and Python authorization.
+    Consult and grill remain unavailable until Batch 4. No runner integration yet.
+  - [x] Exercise the route matrix, stale evidence and hostile responses offline.
+  - [x] Pass the full offline suite (1,346 tests on 2026-12-24).
+  - [ ] Complete independent review of the combined changes.
+  - [ ] Confirm command and write isolation before activation. The Windows mock
+    results in [history](history.md) leave enforcement and Linux checks open.
 - [ ] **4. Consultation and implementation.** Use independent blind consultants, grill
   consequential designs and dispatch fresh workers with scoped tasks. Test isolation
   and that workers receive the approved scope and relevant evidence.

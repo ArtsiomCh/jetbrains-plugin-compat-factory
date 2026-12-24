@@ -148,6 +148,14 @@ The caller gets a validated response or a bounded error category, token counts a
 A confirmed missing ID allows one fresh start with the caller's compact state within the same
 timeout. A changed ID, invalid output or other failure ends the turn without replay.
 
+**Offline decision turn.** [decisions.py](../factory/orchestration/decisions.py) takes an injected
+session and a trusted reader that checks the checkout and returns the completed node, HEAD and state.
+It snapshots that boundary, recomputes the existing verify or review route and sends only the phase,
+eligible actions and build and blocking flags on every turn. It checks the checkout again, rejects
+changed evidence and authorizes against fresh state. Inspect returns fixed verification or review
+counts and flags. The required reason stays out of the intent. Consult and grill parse but remain
+unavailable. No runner calls this module, and it never executes an intent or updates a snapshot.
+
 **Pause and resume.** When a usage limit or the job's clock stops work that is worth keeping, `pause` opens
 (or updates) a draft labelled `compat-factory-paused` whose body ends in a hidden state block
 ([pause.py](../factory/pause.py)). A later run's `detect_target` restores the run state from that block,

@@ -27,6 +27,12 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
   and quota fallbacks. A custom command has no native spec, so it needs an explicit choice only
   when orchestration is required. Today the choice is validated and saved separately, with no
   effect on login requirements, evaluation or routing. Verify-only ignores it.
+- **A coordinator can only suggest an action.** The offline prototype checks eligibility
+  after verification or review. A fix means revise when the coder owes a review answer,
+  implement otherwise. The existing route still requires verification after a worker
+  commit. Review and finish require a clean verdict on the current commit and no unavailable
+  review. Finish returns control to Python with all approval, draft and publication checks
+  intact. Escalate requests attention and cannot create a draft. Stops and pauses stay automatic.
 - **The generator doesn't grade itself.** The reviewer is a separate session, by default of another vendor
   (on CI, Codex when configured), plus hard guards the coder can't argue with ([Review](#review)).
 - **Merging is the gate.** Nothing reaches the default branch without a human merge.
