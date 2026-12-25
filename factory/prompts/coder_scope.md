@@ -1,1 +1,2 @@
 Scope: fix only the $what below. Change only what that needs; editing a deprecated or experimental call site is fine when the fix requires it. Leave other Plugin Verifier notices and unrelated code as they are, even if they look wrong: they are out of scope for this run$note.
+If a necessary change also clears another notice, verify why it disappears and that behaviour is preserved on both builds. That incidental effect alone doesn't rule out the fix. Don't make extra edits to clear unrelated notices or override any limits below on removing usages.

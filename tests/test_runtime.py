@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from factory import agents, budget, limits, nodes, providers
+from factory import agents, budget, limits, nodes, providers, publish, quota, selfeval
 from factory.graph import Runner
 from factory.orchestration import runtime
 from factory.orchestration.consultation import Choice, Critique, Proposal
@@ -260,8 +260,47 @@ def test_invalid_escalation_is_corrected_before_recording(runner):
     runner.sessions = Script(dict(action="escalate", view="", reason="private reason"), "review", "finish")
     runner.run()
     assert runner.state["limits"]["corrected"]
+    assert not selfeval.has_friction(runner.state, "pr_opened", 1)
     assert runner.state["history"] == ["Coordinator after verify (review) review",
                                        "Coordinator after review (human_gate) finish"]
+
+
+def test_escalation_on_success_reaches_evaluator_and_prefilled_report(runner, monkeypatch, tmp_path):
+    runner.state["auto_gate"] = True
+    runner.sessions = Script("consult", DESIGN, "grill", YES, "escalate")
+    monkeypatch.setattr(nodes, "verify", lambda s: dict(build_ok=bool(s.get("attempts")), problems=[],
+                                                        verified_sha=runner.head))
+
+    def fix(state):
+        state["_reserve"](1, 0)
+        return dict(attempts=1, charged_attempts=1, attempt_result="committed",
+                    timeline=[{"event": "attempt", "attempt": 1, "coder": "claude", "result": "committed",
+                               "lines": [], "branch_lines": [], "quota": {}, "stopped": "",
+                               "origin": {"commit": "b", "triggers": ["build"], "message": "private message"}}])
+
+    monkeypatch.setattr(nodes, "fix", fix)
+    monkeypatch.setattr(nodes, "open_pr", lambda s: dict(status="pr_opened"))
+    runner.run()
+    state = Runner.load(runner.db, "t").state
+    assert state["status"] == "pr_opened" and state["attempts"] == 1
+    prompts = []
+
+    def evaluate(spec, prompt, timeout):
+        prompts.append(prompt)
+        return selfeval.Evaluation(no_actionable_finding=True, findings=[])
+
+    monkeypatch.setattr(publish, "factory_sha", lambda tree: "a" * 40)
+    monkeypatch.setattr(quota, "read", lambda *args: quota.Quota())
+    monkeypatch.setattr(selfeval, "_evaluate", evaluate)
+    tree = Path(__file__).resolve().parents[1]
+    assert selfeval.deliver(lambda: state, tmp_path / "retro", tree=tree, publish_dir=tmp_path,
+                            setting_override="claude:opus:high") == 0
+    stats = json.loads((tmp_path / selfeval.STATS_FILE).read_text(encoding="utf-8"))
+    _, fields = selfeval.report_link(stats, tree, "a" * 40, selfeval.Guard())
+    assert "private" not in str(stats) and len(prompts) == 1
+    for fact in ("after verify (fix)", "consult received 1/1", "grill accepted 1", "escalate unsafe_change",
+                 "Python fallback", "Advice supplied to fix: no"):
+        assert fact in fields["observed"] and fact in prompts[0]
 
 
 @pytest.mark.parametrize("used", [1, 2])

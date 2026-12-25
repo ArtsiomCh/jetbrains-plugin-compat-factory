@@ -110,6 +110,53 @@ def test_friction_gate(outcome, attempts, history, expected):
     assert selfeval.has_friction({"history": history}, outcome, attempts) == expected
 
 
+ESCALATION = dict(event="coordinator", phase="verify", route="fix", action="escalate", detail="unsafe_change")
+FALLBACK = dict(ESCALATION, action="fallback", detail="escalation requested")
+
+
+def test_only_explicit_escalation_is_friction_on_clean_run():
+    legacy = "Coordinator escalation requested. Continuing on the Python route"
+    assert selfeval.has_friction({"history": [legacy]}, "pr_opened", 1)
+    assert selfeval.has_friction({"timeline": [ESCALATION]}, "pr_opened", 1)
+    for state in ({}, {"history": [legacy + "\nprivate"]}, {"timeline": [dict(FALLBACK, detail="limit")]},
+                  {"timeline": [dict(ESCALATION, action="consult", detail="received 0/2 valid proposals")]}):
+        assert not selfeval.has_friction(state, "pr_opened", 1)
+
+
+@pytest.mark.parametrize("bad", [
+    {"phase": "private"}, {"route": "private"}, {"action": "private"}, {"detail": "private"},
+    {"origin": {"message": "private"}}, {"detail": None}, {"extra": "private"},
+    {"action": "consult", "detail": "received 3/2 valid proposals"},
+    {"action": "grill", "detail": "accepted 1, rejected 1, missing 1"},
+    {"action": "fallback", "detail": "private"}, {"action": "advice", "detail": "yes"},
+])
+def test_untrusted_coordinator_data_never_reaches_report(bad):
+    timeline = [ESCALATION | bad]
+    assert selfeval._timeline({"timeline": [*timeline, {}, None, {"event": "coordinator"}]}) == []
+    assert not selfeval.has_friction({"timeline": timeline}, "pr_opened", 1)
+    assert link({**STATS, "timeline": timeline}) == hub.REPORT_FORM
+
+
+def test_cutoff_retains_check_without_inventing_attempt_chronology():
+    timeline = [ESCALATION, FALLBACK, event(), event("verify", blocking=1), event(attempt=2),
+                event("verify", attempt=2)] + [event("verify", attempt=2)] * (selfeval.MAX_EVENTS - 5)
+    events = selfeval._timeline({"timeline": timeline})
+    assert [e.event for e in events[:4]] == ["coordinator", "coordinator", "verify", "attempt"]
+    sentences = selfeval._sentences(events, "")
+    assert sentences[1] == "The check found 1 blocking problem."
+    assert sentences[3] == "The check after attempt 2 found no blocking problems."
+
+
+def test_escalation_survives_event_and_link_limits():
+    timeline = [ESCALATION, FALLBACK] + [event()] * selfeval.MAX_EVENTS
+    events = selfeval._timeline({"timeline": timeline})
+    assert len(events) == selfeval.MAX_EVENTS
+    url = link({**STATS, "timeline": [e.model_dump() for e in events]})
+    assert len(url) <= selfeval.MAX_URL
+    assert "escalate unsafe_change" in details(url) and "Python fallback" in details(url)
+    assert selfeval.LEFT_OUT_LINK in details(url)
+
+
 @pytest.mark.parametrize("state", [
     {"review": {"reviews": [], "concerns": []},
      "history": ["Review round at attempt 1: 0 concerns from 2 reviewer(s)",

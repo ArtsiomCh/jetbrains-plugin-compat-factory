@@ -185,6 +185,12 @@ class Runtime:
 
     def record(self, event):
         self.state.setdefault("history", []).append(f"Coordinator after {self.completed} ({self.route}) {event}")
+        action, _, detail = event.partition(" ")
+        self.trace(action, detail)
+
+    def trace(self, action, detail):
+        self.state.setdefault("timeline", []).append(dict(event="coordinator", phase=self.completed,
+                                                          route=self.route, action=action, detail=detail))
 
     def decide(self):
         allowed = _eligible(self.at)
@@ -259,6 +265,7 @@ class Runtime:
                 return self.attention()
             reason = str(error) if isinstance(error, Stop) else "unavailable"
             self.local["disabled"] = True
+            self.trace("fallback", reason)
             self.state.setdefault("history", []).append(f"Coordinator {reason}. Continuing on the Python route")
             return self.route, ""
 

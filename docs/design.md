@@ -162,6 +162,14 @@ A manual run can also remove non-blocking verifier kinds (`also_fix=deprecated`,
 
 History: [also-fix][h-1121], [contracts][h-1201].
 
+## Choosing among viable fixes
+
+Compare a verified root-cause fix with a workaround on the oldest supported IDE and the target.
+Weigh scope, behaviour, risk and maintenance. Check what else compiler settings change in the
+compiled plugin. Prefer the simplest equally safe fix and explain why in working notes when
+requested. Verify incidental fixes. Skip unrelated cleanup. Reviewers may suggest a materially
+simpler, equally safe option verified on both IDEs only in the summary. It cannot block approval.
+
 ## Fixes follow the platform's intent
 
 Plugin Verifier finds the problems; a clean run is required but doesn't make a fix right. Both agents get
@@ -760,12 +768,18 @@ order and editable trailers alone cannot establish origin. The public finding ex
 any uncertainty in its existing prose. The evidence, citations and private reasoning stay out of the form.
 
 A retrospective looks for factory behaviour that caused avoidable friction. It runs after two or more
-fix attempts in this run, an escalation, fallback, a failed second reviewer, budget stop, pause, failure,
-review concerns, a held draft, or a maintainer
-revision. Only this run's review rounds count: a resume's restored round belongs to the paused run. A clean run records that it was skipped without calling an
+fix attempts in this run, escalation to the maintainer, explicit coordinator escalation, coder or
+reviewer fallback, a failed second reviewer, budget stop, pause, failure, review concerns, a held
+draft, or a maintainer revision. Only this run's review rounds count: a resume's restored round
+belongs to the paused run. A clean run records that it was skipped without calling an
 evaluator. Verify-only and a cancelled factory step skip the retrospective, and a missing checkpoint
 leaves a note without a model call. A paused result is partial, and a CI resume evaluates its own
 history and new attempts.
+
+An explicit coordinator escalation counts even when Python continues and opens a ready PR in
+one attempt. Routine coordination and exhausting the coordinator's decision budget alone do
+not trigger evaluation. Older checkpoints can supply the exact escalation fallback line in
+history. The report never infers a reason code from prose.
 
 The nodes record the run's facts as they go, in the state's `timeline`: each attempt's coder spec, result,
 changed lines (its own and the whole branch's) and the quota read before it; each verify's blocking problem
@@ -773,7 +787,10 @@ count; each reviewer's role, verdict, concerns and quota (a skipped second revie
 attempt's fixed, declined and unanswered counts. A round has one or two reviews; a `retry_review` adds
 another round. The retrospective adds why the run stopped, one of a fixed set of reasons taken from the
 state fields that routed it there (`held_concerns` for a held draft). A checkpoint
-from before the timeline evaluates without it.
+from before the timeline evaluates without it. Coordinator events record the phase, Python
+route, authorized actions, panel counts, escalation code, fallback and whether the fix received
+advice. Only fixed choices and bounded counts reach the public timeline. The latest escalation
+and fallback stay visible when the event limit or prefilled link budget cuts other facts.
 
 The evaluator gets the timeline and every review's concerns with the answers they got, each up to 1000
 characters and evenly shortened when together they pass 24,000, then bounded excerpts from the checkpoint history and available transcripts,

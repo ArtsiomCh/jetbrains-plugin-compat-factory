@@ -25,6 +25,7 @@ from . import agents, budget, limits, publish, quota, routes, transcripts
 from .agents import (EFFORTS, _codex_failure, _prompt, agent_spec, claude_reviewer_command, is_usage_limit,
                      raise_if_login_failed, reviewer_command)
 from .hub import REPO, REPORT_FORM
+from .orchestration.decisions import ESCALATION_REASONS, Action
 from .repo_ops import LAUNCH_FAILED_RC, TIMEOUT_RC, TRANSCRIPTS_ENV, SetupError, run, untrusted_env
 
 SETTING = "FACTORY_SELF_EVAL"
@@ -205,7 +206,35 @@ class AnswerEvent(_Model):
     unanswered: Count
 
 
-Event = Annotated[AttemptEvent | VerifyEvent | ReviewEvent | AnswerEvent, Field(discriminator="event")]
+_DETAILS = {
+    "inspect": {"verification", "review"},
+    "escalate": ESCALATION_REASONS,
+    "consult": {""} | {f"received {n}/{size} valid proposals" for size in (1, 2) for n in range(size + 1)},
+    "grill": {""} | {f"accepted {a}, rejected {r}, missing {size - a - r}"
+                     for size in (1, 2) for a in range(size + 1) for r in range(size - a + 1)},
+    "fallback": {"escalation requested", "limit", "session reused", "invalid decision", "provider failure",
+                 "usage limit", "timeout", "unavailable"},
+    "advice": {"yes", "no"},
+}
+
+
+class CoordinatorEvent(_Model):
+    event: Literal["coordinator"]
+    phase: Literal["verify", "review", "fix"]
+    route: Literal["review", "fix", "human_gate", "open_pr"]
+    action: Action | Literal["fallback", "advice"]
+    detail: Annotated[str, Field(max_length=48)]
+
+    @model_validator(mode="after")
+    def checked_detail(self):
+        if self.detail not in _DETAILS.get(self.action, ("",)):
+            raise ValueError("unknown coordinator detail")
+        if (self.phase == "fix") != (self.action == "advice") or (self.phase == "fix" and self.route != "fix"):
+            raise ValueError("invalid advice handoff")
+        return self
+
+
+Event = Annotated[AttemptEvent | VerifyEvent | ReviewEvent | AnswerEvent | CoordinatorEvent, Field(discriminator="event")]
 Stop = publish.Stop
 _BUILD = r"[0-9]{1,9}(?:\.[0-9]{1,9}){1,4}"
 
@@ -269,17 +298,36 @@ def _stop(state: dict, outcome: str) -> str:
 _EVENT = TypeAdapter(Event)
 
 
+def _raw_timeline(state: dict) -> list[dict]:
+    entries = state.get("timeline")
+    return [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+
+
+def _priority_indices(events: list) -> list[int]:
+    # A late series of retries must not hide the reason Python took over.
+    return sorted({e.action: i for i, e in enumerate(events)
+                   if e.event == "coordinator" and e.action in ("escalate", "fallback")}.values())
+
+
 def _timeline(state: dict) -> list:
     """The run's events without their texts or malformed entries."""
     events = []
-    for raw in state.get("timeline") or []:
+    for raw in _raw_timeline(state):
         try:
             event = {**raw, "concerns": len(raw["concerns"])} if raw["event"] == "review" else dict(raw)
-            event.pop("origin", None)  # private attempt evidence
+            if event["event"] == "attempt":
+                event.pop("origin", None)  # private attempt evidence
             events.append(_EVENT.validate_python(event))
         except (ValueError, TypeError, KeyError, AttributeError):
             continue
-    return events[-MAX_EVENTS:]
+    if len(events) <= MAX_EVENTS:
+        return events
+    keep = set(_priority_indices(events))
+    for i in reversed(range(len(events))):
+        if len(keep) == MAX_EVENTS:
+            break
+        keep.add(i)
+    return [events[i] for i in sorted(keep)]
 
 
 def _count(n: int, what: str) -> str:
@@ -315,10 +363,27 @@ def _sentences(events: list, stop: str) -> list[str]:
         used = ", ".join(f"{name} {n}%" for name, n in windows.items())
         return f"({spec}{f'; quota used before it: {used}' if used else ''})"
 
+    previous = None
     for e in events:
-        if e.event == "verify":
-            when = f"after attempt {e.attempt}" if e.attempt in attempted else "before any new attempt"
-            out.append(f"The check {when} found {_count(e.blocking, 'blocking problem')}.")
+        boundary = (e.phase, e.route) if e.event == "coordinator" else None
+        if e.event == "coordinator":
+            if e.action == "advice":
+                out.append(f"Advice supplied to fix: {e.detail}.")
+            else:
+                fact = (f"Python fallback ({e.detail})" if e.action == "fallback"
+                        else f"{e.action} {e.detail}".rstrip())
+                if previous == boundary:
+                    out[-1] = out[-1][:-1] + f", {fact}."
+                else:
+                    out.append(f"Coordinator after {e.phase} ({e.route}): {fact}.")
+        elif e.event == "verify":
+            # A resume or the timeline cutoff can leave a check without its attempt.
+            when = ""
+            if e.attempt == 0:
+                when = " before any new attempt"
+            elif e.attempt in attempted:
+                when = f" after attempt {e.attempt}"
+            out.append(f"The check{when} found {_count(e.blocking, 'blocking problem')}.")
         elif e.event == "review":
             who = on(e.reviewer, e.quota)
             if e.verdict == "skipped":
@@ -341,6 +406,7 @@ def _sentences(events: list, stop: str) -> list[str]:
                 out.append(f"{who} changed nothing.")
             else:
                 out.append(f"{who} {_STOPPED_TEXT[e.stopped]}, and its edits were discarded.")
+        previous = boundary
     return out + ([_STOP_TEXT[stop]] if stop in _STOP_TEXT else [])
 
 
@@ -616,7 +682,9 @@ def report_link(data: dict, tree: Path, expected_sha: str, guard: Guard) -> tupl
     fields = stats.model_dump(include={"factory_sha", "mode", "outcome", "attempts", "review_rounds"})
     if stats.target_build:
         fields["builds"] = f"target {stats.target_build}"
-    return fit_link(fields, stats.findings, "\n".join(_sentences(stats.timeline, stats.stop)))
+    priority = [stats.timeline[i] for i in _priority_indices(stats.timeline)]
+    return fit_link(fields, stats.findings, "\n".join(_sentences(stats.timeline, stats.stop)),
+                    priority="\n".join(_sentences(priority, "")))
 
 
 _STAGE_TEXT = {"detect": "target detection", "prepare": "preparation", "bump": "the version bump",
@@ -665,7 +733,8 @@ def _title(fields: dict, findings: list[PublicFinding]) -> str:
     return f"{prefix}{what}"[:MAX_TITLE]
 
 
-def fit_link(fields: dict, findings: list[PublicFinding], facts: str, lead: str = "") -> tuple[str, dict]:
+def fit_link(fields: dict, findings: list[PublicFinding], facts: str, lead: str = "", *,
+             priority: str = "") -> tuple[str, dict]:
     """The form's URL for cleaned findings and code-written facts. lead: a cleaned text for Observed, for
     when there are no findings. Finding N is one unit across the three boxes and is cut whole; what is cut
     leaves a fixed marker in its place."""
@@ -681,7 +750,7 @@ def fit_link(fields: dict, findings: list[PublicFinding], facts: str, lead: str 
     plans = ([(n, k, True) for k in range(max(n, 1), 0, -1)] + [(n, 1, False), (n, 0, False)]
              + [(r, 0, False) for r in range(n - 1, -1, -1)])
     for n_rows, n_units, with_facts in plans:
-        boxes = {"observed": [facts if with_facts else facts and LEFT_OUT_LINK,
+        boxes = {"observed": [facts if with_facts else facts and LEFT_OUT_LINK, "" if with_facts else priority,
                               lead if n_units else lead and LEFT_OUT_LINK], "cause": [], "proposal": []}
         # A finding without any text has only its row. The cut ones share one marker line per box, which
         # takes less of the link than a line each.
@@ -772,6 +841,8 @@ def has_friction(state: dict, outcome: str, attempts: int) -> bool:
     # checkpoint per CI run) holds this run's reviews.
     history = state.get("history", [])
     return (attempts >= 2 or outcome in _FRICTION_OUTCOMES or outcome == "held_as_draft"
+            or any(e.event == "coordinator" and e.action == "escalate" for e in _timeline(state))
+            or "Coordinator escalation requested. Continuing on the Python route" in history
             or any(state.get(key) for key in ("out_of_time", "review_unavailable", "agent_unavailable"))
             or any(m[1] != "0" or "request_changes (" in m[0] for m in _reviews_run(history))
             or any(_FRICTION_LINE.match(line) for line in history))
@@ -910,7 +981,7 @@ def evidence_text(text: str, secrets: list[str]) -> str:
 def _attempts(state: dict, secrets: list[str]) -> dict:
     entries = {}
     remaining = MAX_CONCERNS
-    for event in reversed(state.get("timeline") or []):
+    for event in reversed(_raw_timeline(state)):
         if event.get("event") != "attempt" or not (origin := event.get("origin")):
             continue
         record = {"attempt": event["attempt"], "result": event["result"], "triggers": origin["triggers"]}
@@ -963,14 +1034,15 @@ def supported(pointer: str, entries: dict) -> bool:
 
 def _reviews(state: dict, secrets: list[str], attempts: dict | None = None) -> list[dict]:
     """Every reviewer's concerns, with the answers they got. Many share the total evenly, so none is missing."""
-    reviews = [e for e in state.get("timeline") or [] if e.get("event") == "review" and e.get("concerns")]
+    timeline = _raw_timeline(state)
+    reviews = [e for e in timeline if e.get("event") == "review" and e.get("concerns")]
     if not reviews and (restored := (state.get("review") or {}).get("concerns")):
         reviews.append({"attempt": "unknown", "role": "restored",
                         "concerns": [agents.concern_line(c) for c in restored if isinstance(c, dict)]})
     # An omitted attempt can still have answered an earlier round. Keep its numbering local.
     groups = []
     answers = state.get("answers") or {}
-    for event in state.get("timeline") or []:
+    for event in timeline:
         origin = event.get("origin") or {}
         if event.get("event") != "attempt" or not origin.get("answers"):
             continue

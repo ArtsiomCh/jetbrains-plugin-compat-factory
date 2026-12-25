@@ -29,6 +29,9 @@ Concerns are what must change before merging; put lesser observations (style, sm
 cases no caller reaches) in the summary instead. A purely cosmetic difference that shows only with
 changed settings (a colour in a non-default scheme) is an observation, not a concern. Lost function or
 highlighting, unreadable text, errors and crashes stay concerns, whatever the fix costs.
+If you verify on the oldest supported build and the target that an in-scope alternative is
+materially simpler and equally safe, you may mention it in the summary only. Never raise a
+concern or request changes solely because such an alternative exists.
 Give each concern a kind: correctness (behaviour a user can hit goes wrong), compatibility (it breaks
 on a supported build or the target), tests (a test weakened, or a fix left untested), or other.
 This is the only review: the coder answers each concern once, by fixing or declining it, and a human

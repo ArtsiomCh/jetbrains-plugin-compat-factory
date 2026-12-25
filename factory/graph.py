@@ -236,7 +236,10 @@ class Runner:
                     self.save()
                 if active and name == "fix" and not self.pending:
                     # Advice is transient and may be gone on resume even after a successful panel.
-                    handoff = "Advice supplied to fix: " + ("yes" if self.advice else "no")
+                    supplied = "yes" if self.advice else "no"
+                    handoff = "Advice supplied to fix: " + supplied
+                    self.state.setdefault("timeline", []).append(dict(event="coordinator", phase="fix",
+                                                                     route="fix", action="advice", detail=supplied))
                     self.state.setdefault("history", []).append(handoff)
                     log(name, [handoff])
                 update = retried(name, self.call, 3 if name in NETWORK else 2 if name == "review" else 1)

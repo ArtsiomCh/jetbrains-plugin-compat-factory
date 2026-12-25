@@ -3,6 +3,18 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-25 — Keep coordinator escalation visible after a successful fix
+
+CI run 51781905507 opened a PR in one attempt after the coordinator escalated and Python
+continued. The retrospective reported no friction. Explicit escalation now qualifies for
+evaluation even on success. The evaluator and public report get bounded coordinator facts,
+including the fallback and advice handoff, without proposal text or private explanations.
+
+The coder now compares verified fixes at the source, including compiler settings where
+relevant, with local workarounds on both IDEs and records the trade-off in working notes.
+Reviewers may suggest a materially simpler equally safe alternative in the summary without
+blocking a working fix.
+
 ## 2026-12-25 — Trace coordinator escalation and narrow the since-build guard
 
 The [supervised CI replay](option-d.md) spent four decisions, one consultation

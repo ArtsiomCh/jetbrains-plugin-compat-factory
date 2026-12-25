@@ -94,5 +94,5 @@ class FactoryState(TypedDict):
     # Append-only audit log; every node adds lines, the PR body includes it.
     history: list[str]
     # The same run as facts, for the retrospective and its public report (selfeval.py): attempt, verify, review
-    # (one per reviewer of a round) and answer events in order. Empty in older checkpoints.
+    # (one per reviewer of a round), coordinator and answer events in order. Empty in older checkpoints.
     timeline: list[dict]
