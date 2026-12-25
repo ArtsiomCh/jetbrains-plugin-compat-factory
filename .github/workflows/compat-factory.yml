@@ -72,7 +72,7 @@ jobs:
     # FACTORY_REPO's default branch (docs/operations.md, "Bump pinned versions").
     env:
       FACTORY_REPO: ArtsiomCh/jetbrains-plugin-compat-factory
-      FACTORY_SHA: a8e732d45e46bbde64ae62d240a8158ebabd6e2e
+      FACTORY_SHA: 73b8bc8e8838253177bde904198924cba5bf855e
     steps:
       # Why: compat-plugin.yml's codex-login.
       - name: Refuse a public hub
@@ -156,7 +156,7 @@ jobs:
     permissions:
       contents: read
     # The plugins job's FACTORY_REPO at its FACTORY_SHA (an expression can't go here).
-    uses: ArtsiomCh/jetbrains-plugin-compat-factory/.github/workflows/compat-plugin.yml@a8e732d45e46bbde64ae62d240a8158ebabd6e2e
+    uses: ArtsiomCh/jetbrains-plugin-compat-factory/.github/workflows/compat-plugin.yml@73b8bc8e8838253177bde904198924cba5bf855e
     with:
       repo: ${{ matrix.repo }}
       owner: ${{ matrix.owner }}
@@ -190,7 +190,7 @@ jobs:
       contents: read
       actions: read
     # The plugins job's FACTORY_REPO at its FACTORY_SHA (an expression can't go here).
-    uses: ArtsiomCh/jetbrains-plugin-compat-factory/.github/workflows/compat-evaluate.yml@a8e732d45e46bbde64ae62d240a8158ebabd6e2e
+    uses: ArtsiomCh/jetbrains-plugin-compat-factory/.github/workflows/compat-evaluate.yml@73b8bc8e8838253177bde904198924cba5bf855e
     with:
       repo: ${{ matrix.repo }}
       owner: ${{ matrix.owner }}
