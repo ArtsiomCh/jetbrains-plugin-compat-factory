@@ -3,6 +3,18 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-25 — Enable the maintainer's hub
+
+The owner approved activation after checks of the pins, schedule and recovery state.
+We verified `FACTORY_HUB_ENABLED=true` without dispatching a run. Production selection,
+revision and compute execution remained unverified at activation.
+
+Synthetic fresh and resumed WSL sessions denied shell commands and direct writes
+with successful enabled controls. The direct patch control used bundled `gpt-6-astra`
+instead of production `gpt-6.3-astra`. A synthetic image outside the working directory
+remained readable. The earlier authenticated Codex error was still unexplained.
+The owner accepted these risks without treating the tests as proof of live isolation.
+
 ## 2026-12-25 — Distinguish full review from focused confirmation
 
 The coder and reviewer prompts ruled out any later check. They now explain the single focused

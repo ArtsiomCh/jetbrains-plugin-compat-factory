@@ -114,8 +114,9 @@ for both mixed configurations, login requirements and the required workflow pins
 Orchestration runs on `start` and `resume` except for verify-only runs. It defaults to the native
 coder. With a custom coder command, select a logged-in provider using `start --orchestrator` or
 `FACTORY_ORCHESTRATOR` in the same format. There is no off switch.
-The maintainer's [hub cutover](docs/option-d.md) is paused pending isolation checks and
-deployment approval. The workflow pins have advanced to `27f87bd`.
+The maintainer [enabled the private hub](docs/option-d.md#remaining-batches) on 2026-12-25.
+For the public caller's revision, see `FACTORY_SHA` and the `run` and `evaluate` jobs'
+`uses:` references in the [hub workflow](.github/workflows/compat-factory.yml).
 
 To run it every night on your own plugins, set up a hub: a private repository with a copy of the hub
 workflow, your `plugins.yml` and a GitHub App. [Set up the hub](docs/operations.md#set-up-the-hub) lists what

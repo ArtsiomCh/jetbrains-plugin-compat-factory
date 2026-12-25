@@ -76,7 +76,7 @@ threads in a fresh database.
   - [x] Both independent offline reviews passed. Committed as `6578847`.
   - [x] Integrate with the injected `Runner` path, preserving attempt reservation,
     mandatory verification after worker commits and the existing maintainer gate.
-  - See Batch 7 for the pending command and write isolation checks.
+  - See Batch 7 for command and write isolation checks and their limits.
 - [x] **4. Consultation and implementation (complete).** Use independent blind consultants, grill
   when the coordinator requests it and dispatch fresh workers with scoped tasks. Test isolation
   and that workers receive the approved scope and relevant evidence.
@@ -88,7 +88,7 @@ threads in a fresh database.
   - [x] Pass the offline suite (1,386 tests on 2026-12-24) and two additional
     focused checks for session reuse and the existing gate revision route.
   - [x] Both independent offline reviews passed. Committed as `0d0b0a6`.
-  - See Batch 7 for the pending live isolation checks.
+  - See Batch 7 for the limits of live isolation testing.
 - [x] **5. Review (complete).** Use fresh reviewers and track accepted, rejected, duplicate, defer
   and escalate dispositions. Allow one focused recheck. Exercise cleanup progress,
   unresolved concerns, draft guards and escalation.
@@ -113,7 +113,7 @@ threads in a fresh database.
     focused run of 190 tests including the late regression case.
   - [x] Complete both independent reviews, five fixes and a focused independent
     recheck. Committed as `8f69d2a`.
-- [ ] **7. Validate and cut over once (integration complete, deployment pending).**
+- [ ] **7. Validate and cut over once (hub enabled, production verification pending).**
   - [x] Compare 13 paired scripted scenarios (26 tests). Both paths agree on cleanup
     pause/resume, a narrow fix, human revision and approval or rejection, a checked
     tag and missing verification. With orchestration, unconfirmed correctness and
@@ -157,18 +157,19 @@ threads in a fresh database.
     with a disposable workaround. Coordination stalled and Python took over.
     The run ended in `goal_not_met` with no changes, formal review or confirmation.
     Local configuration influenced the worker. Local runs are for smoke testing only.
-  - [ ] Before hub deployment, resolve the earlier Codex error despite matching
-    native metadata, validate authenticated model metadata and verify live
-    command and write isolation. Neither the write test nor the absence of
-    markers proves command isolation. See [history](history.md).
-  - [x] Advance the public caller and maintainer's hub to `27f87bd` on 2026-12-25.
-    Both copies match on `FACTORY_SHA` and the `run` and `evaluate` workflow references.
-  - [ ] Keep the hub paused pending the isolation checks above and separate deployment
-    approval. Verify the caller, schedule and recovery state before enabling runs.
-    Check the revision and plugin selection on the first authorized run.
+  - [x] Test shell and direct-write denials in synthetic fresh and resumed WSL sessions
+    with enabled controls. The owner accepted the [remaining risks](history.md#2026-12-25--enable-the-maintainers-hub).
+    The checks leave live isolation and the earlier authenticated Codex error unresolved.
+  - [x] Verify the schedule, recovery state and matching pins in the maintainer's hub
+    and [public caller](../.github/workflows/compat-factory.yml) (`FACTORY_SHA` and
+    the `run` and `evaluate` jobs' `uses:` references).
+  - [x] Enable the hub with owner approval on 2026-12-25. Verified
+    `FACTORY_HUB_ENABLED=true` without dispatching a run.
+  - [ ] Verify the revision and plugin selection on the first production run.
+    Confirm actual compute execution separately if no work is selected.
   - [x] Validate the historical compatibility case in a supervised private CI replay
     on 2026-12-25. Plugin base `9ad4118`, target `263.8311.190`, factory `73b8bc8`.
     Codex Astra medium coordinated and coded. Python continued after explicit
     escalation. All 73 tests passed. Claude Opus and Codex approved with no
     concerns, so no confirmation was needed. The PR was ready at `a88f455`.
-    This replay did not exercise the answer or confirmation paths or validate `27f87bd`.
+    This replay did not exercise the answer or confirmation paths or validate later revisions.
