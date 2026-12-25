@@ -40,31 +40,34 @@ flowchart LR
     S([new IDE build]) --> D[detect_target]
     D -->|build checked, PR exists or pending| X([done])
     D --> W[prepare_worktree] --> B[bump_versions] --> V[verify<br/>build · test · verifyPlugin]
-    V -->|clean, changes, not reviewed yet| R[review, one round<br/>guards + one or two reviewers]
-    V -->|clean, nothing committed| N[no_changes<br/>CI: push compat-checked tag]
-    V -->|problems or an unanswered round, attempts left| F[fix<br/>coding agent]
-    V -->|out of attempts, or target not verified| E[escalate<br/>draft PR]
-    F --> V
-    R -->|concerns to answer, attempts left| F
-    R -->|CI: nothing to answer| P[open_pr<br/>ready, or a held draft]
-    V -->|CI: clean after the round| P
-    R -->|CI: the reviewer failed| E
-    R -->|local| H{{human_gate<br/>local only}}
-    V -->|local: clean after the round| H
-    H -->|approve| P
-    H -->|revise + note| F
+    V -->|verify-only| X
+    V -->|clean, no change| N[no_changes]
+    V -->|eligible| C[checkpoint and coordinate]
+    C <-->|optional advice and critique| A[blind sessions]
+    C --> T[Python checks or safe fallback]
+    T -->|fix or answer| F[coder] --> V
+    T -->|clean changes| R[guards and one full review] -->|eligible| C
+    T -->|local| H{{human_gate}}
+    H -->|revise| F
+    H -->|approve| P[open_pr]
+    T -->|CI| P
+    V & R -->|cannot finish on CI| E[escalate]
+    C -->|critique incomplete or rejected on CI| E
+    C -->|critique incomplete or rejected locally| H
+    P & E & N -->|split CI intent| K[confirm eligible fixes once]
+    K --> J[publish checks intent and receipt]
 ```
 
 Simplified: cleanup runs, pausing at a usage limit or the CI job's clock, and handing a paused PR over are in
 the [full graph](docs/architecture.md#the-graph).
 
-On CI, one hub repository runs the factory on a nightly schedule for every plugin repo in its `plugins.yml`,
+When enabled, a private hub runs the factory on a nightly schedule for every plugin repo in its `plugins.yml`,
 through a GitHub App. **Prepare** selects work, **compute** runs plugin code and agents without a
 repository token, **confirm** checks eligible claims and **publish** independently checks the receipt
 before clearing a review hold. Unresolved correctness or compatibility findings keep the PR in draft.
 A hub is a private
-repository holding only the hub workflow and its `plugins.yml`; it calls this repository's workflow pinned by
-commit, so every run uses code from this repository's main. Private, because its run artifacts hold the
+repository holding only the hub workflow and its `plugins.yml`; it pins the plugin and closed PR evaluation workflows
+to the same commit as `FACTORY_SHA` on this repository's main. Private, because its run artifacts hold the
 coder's transcripts of private plugin code, and Codex's ChatGPT login is allowed only in private
 repositories. In this repository the hub workflow is disabled, and it runs nowhere unless the
 `FACTORY_HUB_ENABLED` variable is `true`.
@@ -106,12 +109,13 @@ python run.py start --repo ../my-plugin --agent codex:gpt-6.2-sol:high --reviewe
 
 Either role also accepts `claude:opus:medium`. The hub offers the same choices on manual runs and
 through repository variables for scheduled runs. See [Choose agents](docs/operations.md#choose-agents)
-for both mixed configurations, login requirements and the workflow pin needed to enable them.
+for both mixed configurations, login requirements and the required workflow pins.
 
 Orchestration runs on `start` and `resume` except for verify-only runs. It defaults to the native
 coder. With a custom coder command, select a logged-in provider using `start --orchestrator` or
 `FACTORY_ORCHESTRATOR` in the same format. There is no off switch.
-The [hub cutover](docs/option-d.md) still needs review and deployment approval.
+The maintainer's [hub cutover](docs/option-d.md) is paused pending isolation checks and
+deployment approval. The workflow pins have advanced to `27f87bd`.
 
 To run it every night on your own plugins, set up a hub: a private repository with a copy of the hub
 workflow, your `plugins.yml` and a GitHub App. [Set up the hub](docs/operations.md#set-up-the-hub) lists what

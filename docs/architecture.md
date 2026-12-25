@@ -6,7 +6,8 @@ The graph's fields and edges are defined once, in [state.py](../factory/state.py
 
 ## The graph
 
-Every edge of [graph.py](../factory/graph.py); the routing functions are in [routes.py](../factory/routes.py).
+[routes.py](../factory/routes.py) chooses the next node. The diagram groups equivalent
+routes. Only eligible verify and review results pass through coordination.
 
 `Runner.run` applies one node update at a time. History and timeline append in order.
 Other fields replace their prior values. Preparation stops before the bump and compute
@@ -22,18 +23,21 @@ flowchart TD
     D --> W[prepare_worktree]
     W -->|resumed PR pushed to, or base conflicts| HO
     W --> B[bump_versions] --> V[verify]
-    V -->|clean, changes, no round yet| R[review]
+    V -->|verify-only| DONE
     V -->|clean, nothing committed| NC([no_changes])
     V -->|cleanup: no progress| CD([cleanup_done])
-    V -->|problems or guards, attempts left; or the round's answer owed| F[fix]
-    V -->|clean after the round: local| G{{human_gate}}
-    V -->|clean after the round: CI| P([open_pr])
     V -->|unverified target, or out of attempts| E([escalate])
-    F --> V
+    V & R -->|eligible| C[coordinate at saved HEAD]
+    C <-->|inspect or request blind advice and critique| A[bounded evidence and proposals]
+    C -->|authorized or safe fallback| T[Python route]
+    C -->|incomplete or rejected critique: CI| E
+    C -->|incomplete or rejected critique: local| G{{human_gate}}
+    V & R -->|other continuing routes| T
+    T -->|clean changes, no round yet| R[review]
+    T -->|fix or answer| F[fix] --> V
     F -->|coder at its limit, nothing to ship| AU([agent_unavailable])
-    R -->|concerns to answer, or guards, attempts left| F
-    R -->|local| G
-    R -->|CI: ready, or held as a draft| P
+    T -->|finish locally| G
+    T -->|finish on CI| P([open_pr])
     R -->|CI: reviewer failed, or guards and out of attempts| E
     G -->|approve| P
     G -->|revise + note: fix, verify, back here| F
@@ -44,6 +48,8 @@ flowchart TD
     F -.->|CI: job time, or usage limit without a new commit| PA
     V & F & R -.->|job time, nothing worth a PR| OT([out_of_time])
     V & F & R -.->|resumed run ending without a PR| HO
+    P & E & NC & PA & HO -.->|split compute intent| K[confirm eligible claims once]
+    K --> J[publish validates intent and any receipt]
 ```
 
 Terminal nodes set `status` and, where something is published, `pr_url`; with `--intent`, the publishing ones
@@ -102,7 +108,7 @@ too.
 required reviewer (`_pick_reviewer`: `FACTORY_REVIEWER`, or its fallback near a quota limit) and, when
 `_pick_second` finds room in its quota, `FACTORY_REVIEWER_SECOND`, in parallel threads
 (`agents.run_reviewer`), each in its own clean checkout. It numbers the concerns across both reviews and
-keeps the round in `review` and `reviewed_sha`. The routes then send one attempt to answer it
+keeps the round in `review` and `reviewed_sha`. When concerns remain and budget permits, the routes send one attempt to answer them
 (`routes.owes_answer`; `fix` stores `answers`), verify again, repair within the attempts left, and finish:
 `open_pr` on CI, `human_gate` locally. `routes.removal_round` ends a cleanup's removal attempts at the round.
 
@@ -177,7 +183,9 @@ and recognized categories. Critics also get the selected proposal, without attri
 other proposals or coordinator rationale. Python checks the entire boundary after each
 turn and again before dispatch. Proposal IDs expire when the call returns. A grill narrows
 the available IDs to the one critiqued. The worker prompt carries that design, consultation
-coverage and all objections and checks. No record enters the review round or snapshot.
+coverage and all objections and checks. Only counts and outcomes survive in the trace. A requested critique needs acceptance
+from every critic. Rejection or missing responses stop the handoff at the local gate
+or escalate on CI.
 The runner passes advice transiently to `nodes.fix`, which owns quota, reservation,
 output files and launch. Verification and gate routing stay in Python.
 
@@ -215,7 +223,7 @@ spend one focused check with the required reviewer, even if the call fails. Only
 matching local evidence can clear a hold. Versioned limits travel independently of
 optional review prose in both pending and final pause blocks. Checked publishing
 compares them to preparation and refuses inconsistent progress or readiness. Session IDs,
-advice and confirmation never travel with the pause. Retro reports bounded counts only.
+advice and confirmation never travel with the pause. Retro reports bounded counts and the validated action trace.
 
 **Pause and resume.** When a usage limit or the job's clock stops work that is worth keeping, `pause` opens
 (or updates) a draft labelled `compat-factory-paused` whose body ends in a hidden state block
@@ -260,6 +268,14 @@ bundle or extra permission is needed. Both evaluators check citations against th
 | File | Responsibility | Side effects |
 |---|---|---|
 | [graph.py](../factory/graph.py) | Sequential runner, retries, checkout checks and attempt reservations | git reads, prepared worktree cleanup and snapshots |
+| [providers.py](../factory/providers.py) | Resolve role settings, coordinator and login requirements | CLI login probes, environment |
+| [limits.py](../factory/limits.py) | Versioned coordination budgets and holds | none |
+| [orchestration/runtime.py](../factory/orchestration/runtime.py) | Schedule checkpoints, reserve calls, record fallback and reconcile holds | snapshots, git checks, provider calls |
+| [sessions.py](../factory/orchestration/sessions.py) | Structured provider turns and recovery | temporary files, CLI sessions |
+| [decisions.py](../factory/orchestration/decisions.py) | Restrict inspection and authorize choices | injected evidence and session |
+| [consultation.py](../factory/orchestration/consultation.py) | Blind proposals, critique and scoped advice | injected sessions and worker callback |
+| [review.py](../factory/orchestration/review.py) | Dispositions, evidence identity and focused recheck | injected sessions and checkout reader |
+| [confirmation.py](../factory/confirmation.py) | Export eligible claims, confirm them and validate the receipt | git, reviewer CLI, job output |
 | [snapshots.py](../factory/snapshots.py) | Checkout lock and versioned JSON snapshot per thread with a revision check | disk, SQLite |
 | [routes.py](../factory/routes.py) | Edge routing as pure functions of state; attempt budget, the round's answer and held concerns | none |
 | [state.py](../factory/state.py) | `FactoryState`: inputs, working state, `history` (append-only) | none |
@@ -306,7 +322,12 @@ faked.
 | test_branch_steps.py | verify, fix and the review round on a real branch: both reviewers, the answer, held drafts |
 | test_cleanup.py | `--also-fix` runs end to end, their prompts |
 | test_agents_codex.py | agent commands, reviewer prompts and verdicts |
-| test_prompt_golden.py | every prompt, byte for byte against tests/golden/ |
+| test_prompt_golden.py, test_solution_selection.py | fixed coder and reviewer examples, scope and comparison of viable fixes |
+| test_runner.py, test_cutover.py, test_cutover_recovery.py | checkpoints, interrupted work, routing comparisons and forward recovery |
+| test_providers.py, test_sessions.py | role selection, CLI adapters, continuity and session loss |
+| test_decisions.py, test_consultation.py, test_runtime.py | action authorization, blind advice, critique, budgets, trace and fallback |
+| test_orchestration_review.py, test_confirmation.py | dispositions, recheck and trusted receipt validation |
+| test_pause_limits.py, test_retro_limits.py | persistent budgets and holds, retrospective reporting |
 | test_pause.py | state block, routes, pick-up, resumed worktree, publishing |
 | test_publish.py | publish intents: record, load, status, `run.py publish` |
 | test_gh_repo.py | Remote selection, pinned gh calls and refusal of changed destinations |

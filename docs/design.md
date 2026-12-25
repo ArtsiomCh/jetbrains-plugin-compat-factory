@@ -22,6 +22,20 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
   A separately configured evaluator explicitly adds its vendor. Verify-only bypasses all AI setup.
   On local resume the checkpoint supplies the original roles. Standalone retro uses those roles and
   any evaluator override to select credentials for redaction. A new paused-PR run uses its own settings.
+- **The generator doesn't grade itself.** The reviewer is a separate session, by default of another vendor
+  (on CI, Codex when configured), plus hard guards the coder can't argue with ([Review](#review)).
+- **Merging is the gate.** Nothing reaches the default branch without a human merge.
+- **Auditable.** Every node appends to `history`, which is printed as the run goes, kept in the run log, and
+  summarised (first lines only) in the PR body.
+
+## Orchestration
+
+The coordinator suggests actions. Python checks eligibility and can continue on a safe route after
+escalation or fallback. Escalation requests attention even if the run succeeds. Advice supplied to
+the coder does not prove use. A requested critique needs every critic's acceptance before handoff.
+After one full review round, a fresh reviewer may check eligible claimed fixes once. This focused
+confirmation cannot start another repair loop.
+
 - **Orchestration is permanent.** `start --orchestrator` and the hub's `orchestrator` input override
   `FACTORY_ORCHESTRATOR`. An unset choice inherits the resolved native coder, independent of retries
   and quota fallbacks. A custom coder command requires an explicit provider. Both start
@@ -59,29 +73,27 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
   use the correction. After escalation, budget exhaustion or two consecutive turns
   without progress, continue on the existing Python route when safe. New evidence
   or a phase change counts as progress. Checkout and guard checks still apply.
+  When fallback disables the coordinator, it stays disabled for the rest of the run.
+  If this happens before classification, the findings have no dispositions. No focused
+  check is possible, so a coder's claim cannot clear a correctness or compatibility hold.
 - **Review keeps every reported finding.** The required reviewer must succeed. A second
   reviewer can be skipped. The coordinator gives each original number a reason and
   one disposition (accepted, rejected, duplicate, defer or escalate). A duplicate
   points directly to a non-duplicate and retains its own kind, answer and hold.
-  A fresh required reviewer can check claimed fixes for accepted findings and their
+  A fresh required reviewer can check claimed fixes for accepted findings of any kind and their
   duplicates once, after a clean verified revision. The reviewer cannot add findings
   or start another repair. CI keeps correctness and compatibility claims in draft
   without confirmation on the exact evidence, including when the check fails or
   is unavailable. Declined and unanswered holds remain. Escalation stays visible
   for all kinds and by itself never holds tests or other findings. A local checkpoint
   can retain confirmation for the same reviewed and verified commits, verdict,
-  dispositions and answers. CI uses a separate trusted job. The publisher independently
+  dispositions and answers. CI uses a separate trusted job only for eligible held drafts. The publisher independently
   checks its receipt against the proposed commit and reported claims. Compute cannot
   attest to its own fixes. Incomplete, truncated or ineligible evidence cannot clear
   a hold. Findings omitted entirely by compute remain undetectable because the
   focused reviewer sees only reported claims. Pauses retain the hold and the spent
   check even when the round is cut.
   The local maintainer gate and publication guards stand.
-- **The generator doesn't grade itself.** The reviewer is a separate session, by default of another vendor
-  (on CI, Codex when configured), plus hard guards the coder can't argue with ([Review](#review)).
-- **Merging is the gate.** Nothing reaches the default branch without a human merge.
-- **Auditable.** Every node appends to `history`, which is printed as the run goes, kept in the run log, and
-  summarised (first lines only) in the PR body.
 
 ## Targets: every new build, recorded per build
 
@@ -352,7 +364,7 @@ A fresh reviewer can check eligible fixes once. A human reads the round and answ
   Guards-only rounds are exempt. The focused recheck uses the full revision diff.
 
 Not done: Codex's automatic GitHub PR review as the second vendor (it lacked the sources and verifier
-evidence and missed a real problem; removed). An automatic second look after the answer: it is the loop the
+evidence and missed a real problem; removed). An automatic second full round after the answer: it is the loop the
 one round replaced ([one round][h-1217-round]).
 
 History: [platform intent][h-1122-intent], [no Codex PR review][h-1126], [bump-only][h-1127-usage],
@@ -796,7 +808,10 @@ The evaluator gets the timeline and every review's concerns with the answers the
 characters and evenly shortened when together they pass 24,000, then bounded excerpts from the checkpoint history and available transcripts,
 plus factory rule excerpts. The prompt asks first whether an earlier attempt was good enough to ship, whether
 the concerns behind later attempts affected users with default settings, and whether the change kept
-growing. It treats run evidence as untrusted data and runs with stripped GitHub
+growing. It also checks escalation against Python's next action and distinguishes panel responses,
+advice supplied and evidence of use. CI runs the retrospective in compute, before the confirm job,
+so it cannot establish the final confirmation or publication outcome from a hold or a coder's answer.
+It treats run evidence as untrusted data and runs with stripped GitHub
 credentials in an empty directory. Claude gets no tools. Codex runs in its read-only sandbox without
 user config, execpolicy rules, shell tools, apps, plugins, hooks or browser and computer use; what
 remains (web search, file reads the sandbox allows) is the residual risk of a prompt-injected run.

@@ -3,6 +3,14 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-25 — Distinguish full review from focused confirmation
+
+The coder and reviewer prompts ruled out any later check. They now explain the single focused
+check of eligible claims and its limits. The evaluator gets a separate orchestration excerpt
+because the first 500 characters of Principles omitted those rules. It now asks what happened
+after escalation and distinguishes advice supplied from advice used and a claimed fix from
+confirmation on the verified revision.
+
 ## 2026-12-25 — Keep coordinator escalation visible after a successful fix
 
 CI run 51781905507 opened a PR in one attempt after the coordinator escalated and Python

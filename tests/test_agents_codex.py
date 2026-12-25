@@ -243,7 +243,11 @@ def test_fix_prompt_keeps_to_the_blocking_problems():
     concern = {"n": 1, "reviewer": "codex:x", "kind": "correctness", "text": "A.kt:3 lost the guard"}
     retry = agents.build_fix_prompt({"problems": NOTICES[1:], "review": {"concerns": [concern]}}, answers_file="a.json")
     assert "fix only the review concerns below" in retry and "1. [correctness] (codex:x) A.kt:3 lost the guard" in retry
-    assert "a.json" in retry and "nobody reviews your answer again" in retry
+    assert "a.json" in retry and "one full review round" in retry
+    wording = " ".join(retry.split())
+    assert "a fresh reviewer may check eligible claimed fixes of any kind once" in wording
+    assert "Only unresolved correctness or compatibility concerns hold a PR in draft on CI" in wording
+    assert "cannot add findings or start another repair loop" in wording
     answered = agents.build_fix_prompt({"problems": NOTICES[1:], "review": {"concerns": [concern]},
                                         "answers": {"1": {"status": "fixed", "text": "t"}}})
     assert "A.kt:3" not in answered  # answered once: a repair after the answer doesn't see the concerns again

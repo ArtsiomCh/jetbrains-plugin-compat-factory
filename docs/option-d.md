@@ -3,7 +3,7 @@
 Keep this checklist current during implementation. At each batch boundary compare the
 diff to the acceptance checks, report progress and any deviation, update design and
 architecture documentation and record the decision in history. Check off a batch only
-after its tests and independent review. Keep the deployed workflow pinned until cutover.
+after its tests and independent review. Track workflow pins separately from permission to run the hub.
 
 ## 1. Replace the execution engine (complete)
 
@@ -161,10 +161,14 @@ threads in a fresh database.
     native metadata, validate authenticated model metadata and verify live
     command and write isolation. Neither the write test nor the absence of
     markers proves command isolation. See [history](history.md).
-  - [ ] Obtain separate deployment approval, verify the caller, preserve its
-    schedule, advance all three hub pins last and verify the cutover.
+  - [x] Advance the public caller and maintainer's hub to `27f87bd` on 2026-12-25.
+    Both copies match on `FACTORY_SHA` and the `run` and `evaluate` workflow references.
+  - [ ] Keep the hub paused pending the isolation checks above and separate deployment
+    approval. Verify the caller, schedule and recovery state before enabling runs.
+    Check the revision and plugin selection on the first authorized run.
   - [x] Validate the historical compatibility case in a supervised private CI replay
     on 2026-12-25. Plugin base `9ad4118`, target `263.8311.190`, factory `73b8bc8`.
     Codex Astra medium coordinated and coded. Python continued after explicit
     escalation. All 73 tests passed. Claude Opus and Codex approved with no
     concerns, so no confirmation was needed. The PR was ready at `a88f455`.
+    This replay did not exercise the answer or confirmation paths or validate `27f87bd`.

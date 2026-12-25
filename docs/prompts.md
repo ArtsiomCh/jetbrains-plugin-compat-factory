@@ -1,17 +1,40 @@
 # Prompts
 
-What the coder and the reviewer are told, where it lives, and how to change it safely. The rules behind
+What the agents are told, where the prompts live and how to change them safely. The rules behind
 the prompts are in [design.md](design.md).
 
 ## Where they live
 
-The long, stable sections are plain-text files in [factory/prompts/](../factory/prompts/). The code that
+The long, stable coder, reviewer and evaluator sections are plain-text files in [factory/prompts/](../factory/prompts/). The code that
 assembles them, picking sections by state and filling in lists, stays in
 [agents.py](../factory/agents.py): `build_fix_prompt`, `build_wrap_up_prompt` and `_review_prompt`. Short
 fragments that are computed or shared also stay there: the commit-message format (`MESSAGE_FORMAT`, also
 used by `recover_commit_message`), `commit_rule`, `sources_note`, the notes from an earlier attempt, the
 `(old)` / `(replaced)` notes, the revert sentence for concerns, and the reviewer's verified-IDE and
 leftover-reason notes.
+
+## Inline prompts and handoffs
+
+- [decisions.py](../factory/orchestration/decisions.py) gives the coordinator the
+  phase, eligible actions and bounded state. Inspection returns counts and flags.
+  [runtime.py](../factory/orchestration/runtime.py) feeds results back and meters decisions.
+- [consultation.py](../factory/orchestration/consultation.py) asks blind consultants
+  for proposals and optionally asks fresh critics about one anonymous design.
+  `build_fix_prompt` appends the selected design, coverage, objections and checks as
+  untrusted data. Advice cannot change scope or required outputs.
+- The coder compares viable fixes on both supported endpoints. The reviewer may
+  mention an equally safe, simpler alternative in the summary. That alone is no
+  reason to raise a concern. The full round uses `reviewer.md` and, for cleanup,
+  `reviewer_cleanup.md`.
+- [review.py](../factory/orchestration/review.py) asks the coordinator to classify
+  numbered findings. The coder answers them separately. A fresh reviewer can
+  check claimed fixes for accepted findings of any kind and their direct duplicates
+  once against the revision. Only unresolved correctness or compatibility findings
+  hold a PR in draft. Split CI checks eligible held drafts using
+  [confirmation.py](../factory/confirmation.py) with both revision and final branch
+  diffs. This check cannot introduce new findings.
+- [sessions.py](../factory/orchestration/sessions.py) handles structured provider
+  turns. Keep the inline instructions and response schemas in sync.
 
 | File | Used by | Placeholders |
 |---|---|---|
@@ -44,11 +67,13 @@ leftover-reason notes.
 
 ## Changing a prompt
 
-1. Edit the file (or the assembly in `agents.py`). A new or renamed placeholder goes into the file's
+1. Edit the template or the Python code assembling the prompt. A new or renamed placeholder goes into the file's
    `_prompt(...)` call too.
-2. Run `pytest tests/test_prompt_golden.py`. It renders every prompt for fixed states and compares the
-   result byte for byte with [tests/golden/](../tests/golden/); a failure shows what the agents would
-   now read differently.
+2. Run `pytest tests/test_prompt_golden.py` for the fixed examples of fix, wrap-up,
+   commit-message recovery and full review in [tests/golden/](../tests/golden/).
+   These byte comparisons omit coordinator, advice, confirmation and evaluator prompts.
+   Run the [corresponding behavior tests](architecture.md#tests) for those paths and
+   `tests/test_solution_selection.py` for the comparison rules.
 3. If the change is intended, rewrite the golden files with `UPDATE_GOLDENS=1` set and review their diff
    with the change.
 4. A change of behaviour also updates [design.md](design.md).
@@ -72,7 +97,7 @@ Most reasons came from a run that went wrong without the rule.
 | coder_rules.md, search before reading | Each turn re-sends the whole context: a whole file or a content grep over the platform sources (up to 17k characters) stays in it for the rest of the attempt. |
 | coder_cleanup.md, callers' contracts | A restartable read and fallback colour keys changed what callers and users got, and four attempts added machinery to restore it ([cleanup runs](design.md#cleanup-runs---also-fix)). |
 | coder_concerns.md, smallest change and the revert sentence | Rewriting the same code for each round's concerns drew new concerns every review. |
-| coder_concerns.md, answer each by number, declining allowed, nobody reviews again | [One review round](design.md#review): five reviews of one run raised 2, 3, 2, 4 and 4 concerns, mostly one cosmetic colour difference, and the answers grew the change fourfold. A human now reads each answer; a cosmetic, speculative or out-of-scope concern is declined with a reason instead of fixed. |
+| coder_concerns.md, answer each by number, declining allowed, one focused confirmation for eligible claims | [One review round](design.md#review): five reviews of one run raised 2, 3, 2, 4 and 4 concerns, mostly one cosmetic colour difference, and the answers grew the change fourfold. The focused check cannot reopen the full round. A human reads each answer and a cosmetic, speculative or out-of-scope concern is declined with a reason instead of fixed. |
 | coder_cleanup_held.md | After the round no attempt removes more usages: a removal would be code no reviewer saw. |
 | wrap_up.md, files deleted | Written before the cap, they may describe work the wrap-up undid. |
 | reviewer.md, platform-intent criteria | A reviewer approved a renamed deprecated read as "behaviour unchanged" and suggested an API that was itself deprecated on the target. |

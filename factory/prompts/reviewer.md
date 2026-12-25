@@ -34,8 +34,11 @@ materially simpler and equally safe, you may mention it in the summary only. Nev
 concern or request changes solely because such an alternative exists.
 Give each concern a kind: correctness (behaviour a user can hit goes wrong), compatibility (it breaks
 on a supported build or the target), tests (a test weakened, or a fix left untested), or other.
-This is the only review: the coder answers each concern once, by fixing or declining it, and a human
-reads both.
+This is the one full review round. The coder answers each concern by fixing or declining it.
+After verification, a fresh reviewer may check eligible claimed fixes of any kind
+once. Only unresolved correctness or compatibility concerns hold a PR in draft on CI.
+This focused check cannot add findings or start another repair loop. A human reads both the
+review and the answers.
 Code the diff doesn't touch and verifier notices it didn't cause are out of scope: don't raise them,
 even if they look wrong.
 Check claims against the code and the platform sources instead of trusting the commit messages: find

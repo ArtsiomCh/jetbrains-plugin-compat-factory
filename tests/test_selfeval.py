@@ -780,6 +780,16 @@ def test_stats_file_marks_whole_findings_left_out_from_the_last_to_stay_readable
     assert units == [(text,) * 3] * kept + [(selfeval.LEFT_OUT_FILE,) * 3] * (len(findings) - kept)
 
 
+def test_orchestration_rules_reach_evaluator(monkeypatch, tmp_path):
+    prompts = []
+    deliver(monkeypatch, tmp_path, {"status": "escalated", "history": ["x"]},
+            evaluation=lambda spec, prompt, timeout: prompts.append(prompt)
+            or selfeval.Evaluation(no_actionable_finding=True, findings=[]))
+    excerpt = prompts[0].split("docs/design.md#orchestration\n", 1)[1].split("\n\n", 1)[0]
+    assert all(term in excerpt.lower() for term in ("python", "escalation", "fallback", "advice",
+                                                    "critique", "confirmation"))
+
+
 def test_evaluator_prompt_asks_for_the_target_length(monkeypatch, tmp_path):
     prompts = []
     deliver(monkeypatch, tmp_path, {"status": "escalated", "history": ["x"]},

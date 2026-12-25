@@ -7,7 +7,10 @@ pip install -e ".[dev]"
 claude /login                   # only if using Claude
 codex login                     # only if using Codex
 cp .env.example .env            # FACTORY_AGENT, FACTORY_REVIEWER, ...
-export $(grep -v '^#' .env | xargs)
+# Review .env first. Source only trusted shell assignments, quoting commands with spaces.
+set -a
+. ./.env
+set +a
 
 python run.py start --repo ../my-plugin --verify-only   # check the GitHub default branch without an agent or PR
 python run.py start --repo ../my-plugin                 # full run, asks you at the gate
@@ -16,7 +19,7 @@ python run.py start --repo ../my-plugin --no-wait       # pause at the gate and 
 python run.py start --repo ../my-plugin --channel eap   # track EAP builds instead
 python run.py start --repo ../my-plugin --verify-cmd "./gradlew verifyPlugin"
 python run.py start --repo ../my-plugin --also-fix deprecated   # cleanup PR from compat-cleanup/<build>
-python run.py resume --thread compat-1a2b3c4d --action revise --note "use the new ProjectActivity API"   # fix, verify, back to the gate; no review
+python run.py resume --thread compat-1a2b3c4d --action revise --note "use the new ProjectActivity API"   # fix, verify, back to the gate without another full round
 python run.py resume --thread compat-1a2b3c4d --action retry_review   # a new review round, e.g. after the reviewer failed
 pytest
 ```
@@ -25,7 +28,7 @@ pytest
 - **JDK:** Gradle needs one. If `java` isn't on `PATH`, set `JAVA_HOME` first; otherwise the run stops with `status=setup_error` (exit 2).
 - **Don't set `ANTHROPIC_API_KEY`:** `claude -p` then bills the API instead of the subscription.
 - **Side effects of a full run:** approving at the gate opens a PR, and running out of fix attempts pushes a draft "[needs human]" PR without asking; local escalation doesn't go through the gate yet. Locally a clean build pushes nothing.
-- **Usage limits:** before each coder attempt and review the factory reads that CLI's quota (one Haiku turn for claude, none for codex) and logs it. At `FACTORY_QUOTA_THRESHOLD` percent (default 75) the coder uses `FACTORY_AGENT_FALLBACK` if set. The run has one review round: the required reviewer on `FACTORY_REVIEWER`, or on `FACTORY_REVIEWER_FALLBACK`, if set, at 95% of a window; and, if `FACTORY_REVIEWER_SECOND` is set (not `none`), a second one in parallel, skipped over 50% of a window or when it fails (thresholds: [design](design.md#an-unavailable-ai-never-loses-the-work)). The log lines before the round name each model and why. If the required reviewer fails, the run stops at the gate with the reason; if the coder hits its limit, no more attempts run (`status=agent_unavailable`, exit 1, when there is nothing to ship). Pausing at a limit ([Paused PRs](#paused-prs)) needs `--auto-gate`.
+- **Usage limits:** before each coder attempt and review the factory reads that CLI's quota (one Haiku turn for claude, none for codex) and logs it. At `FACTORY_QUOTA_THRESHOLD` percent (default 75) the coder uses `FACTORY_AGENT_FALLBACK` if set. The automatic flow has one full round and at most one focused confirmation. The full round uses the required reviewer on `FACTORY_REVIEWER`, or on `FACTORY_REVIEWER_FALLBACK`, if set, at 95% of a window; and, if `FACTORY_REVIEWER_SECOND` is set (not `none`), a second one in parallel, skipped over 50% of a window or when it fails (thresholds: [design](design.md#an-unavailable-ai-never-loses-the-work)). The log lines before the round name each model and why. If the required reviewer fails, the run stops at the gate with the reason; if the coder hits its limit, no more attempts run (`status=agent_unavailable`, exit 1, when there is nothing to ship). Pausing at a limit ([Paused PRs](#paused-prs)) needs `--auto-gate`.
 - **Platform sources:** before an agent runs, the factory downloads the IntelliJ IDEA sources jar for the target and for the oldest supported branch. Each is ~190 MB, unpacked read-only to ~340 MB under `FACTORY_PLATFORM_SOURCES` (default `~/.cache/compat-factory/platform-sources`) and reused after that; delete a folder there to drop it. `FACTORY_PLATFORM_SOURCES=none` turns this off. A build JetBrains doesn't publish sources for (EAP builds, other IDEs' build numbers) falls back to the IDE version, and otherwise the run goes on without sources, noted in the factory log.
 - **Stopping a run on Windows:** stopping the parent shell leaves `python run.py` and a running `claude -p` agent alive; find them by command line and stop them by process ID.
 - Worktrees go to `<plugin repo>/../.compat-worktrees/<repo>-<build>` (cleanup runs: `<repo>-cleanup-<build>`), recreated on every new run. `start --thread` takes only a new thread ID; continue an existing one with `resume`.
@@ -55,7 +58,13 @@ inherit those variables. Scheduled runs use the variables directly.
 Orchestration is always active on agent runs, including resume. Verify-only skips it.
 The coordinator defaults to the native coder in a separate session. With a custom
 `FACTORY_AGENT_CMD`, select a coordinator explicitly. Log in to its CLI as well
-if it uses a different provider. Local resume restores the saved selection.
+if it uses a different provider. For example, in Bash, export
+`FACTORY_AGENT_CMD='my-agent --task {prompt}'` and
+`FACTORY_ORCHESTRATOR=claude:opus:medium`. Use a standalone `{prompt}` argument.
+The runner splits the command into arguments and replaces that token directly.
+Keep the original command exported for `resume`. SQLite saves the selected native
+roles and coordinator but omits the command. Verify-only ends at verification,
+including on resume.
 
 For example, pick one row and set the second reviewer to `none` for a single reviewer.
 
@@ -71,7 +80,6 @@ but choose effort, use e.g. `codex::high`. Locally `--agent` also overrides `FAC
 Claude model IDs may end in the literal `[1m]`, for example `claude:opus[1m]:high`.
 With no required reviewer specified, the factory checks for the other CLI's login and prefers it.
 Otherwise it announces a fresh review by the coder's vendor. An explicit selection never switches vendors.
-A local `resume` restores role settings from SQLite. Keep a custom command in your environment for resume.
 
 On CI an explicit coder replaces the default retry and fallback models. An explicit reviewer replaces
 its default fallback. Either selection turns off the automatic second reviewer. To add one, specify a
@@ -82,9 +90,35 @@ When login availability determines the reviewer, an incompatible inherited fallb
 dropped with a notice. CI uses the chosen reviewer's default fallback and local runs use none.
 For a single-provider run, leave `FACTORY_SELF_EVAL` at `auto`, set it to `off` or use that same vendor.
 
-**Hub version.** Copy the updated hub workflow and [update all three pins](#bump-pinned-versions)
-to a main-branch commit containing `factory/providers.py` before selecting agents. The template keeps
-the previous pin until the new reusable workflows are published. The hub rejects new dispatch choices on that pin. Existing reviewer variables still work.
+**Hub version.** Use a caller with the `orchestrator` input and
+[three matching pins](#bump-pinned-versions). Check the pinned revision before
+dispatching. A newer checkout alone cannot update a hub.
+
+## Budget and interpret a run
+
+Allow for builds, agents and verification after each worker commit. The default
+`--max-fix-attempts` is five charged attempts. The attempt that answers findings
+uses that same budget. An interrupted worker keeps its reservation. A usage
+limit refunds an attempt only when its edits are discarded.
+
+At eligible verification and review checkpoints Python reserves calls before dispatch.
+Each run allows 15 coordinator decisions (including one possible correction),
+two consultation panels and one optional critique panel. Panel calls use separate sessions. Resume carries
+spent budgets forward. After two turns without progress, an explicit coordinator
+escalation, a provider failure or a limit, look for the Python fallback in the log.
+A coordinator escalation can still end in a ready PR. When fallback disables the
+coordinator, Python continues without it for the rest of the run. If the findings
+have yet to be classified, they get no dispositions and no focused check. Even a
+coder's `fixed` answer then leaves any correctness or compatibility hold in place.
+Check the final status and the
+[retrospective](#inspect-a-run-retrospective) for the outcome and action trace.
+
+Missing optional advice can leave the worker without a proposal. Once critique
+starts, every critic must accept the selection. An incomplete or rejected critique
+stops the handoff at the local gate or escalates to a draft on CI. Check the log
+for advice actually delivered, especially after a restart. The one full review
+can lead to [one focused check](#check-a-held-draft) of eligible fixes. Only an
+explicit local `retry_review` requests another full round.
 
 ## Replay a past PR locally
 
@@ -130,7 +164,8 @@ The real hub run, with its Codex login and Codex review, for a cleanup PR (`also
 
 To replay a pause and its resume, set `FACTORY_FAKE_LIMIT` ([Paused PRs](#paused-prs)) before step 3, and once the replay's draft is open, resume with `-f plugin=<owner>/<repo>` alone; do step 4 only after the resume's `prepare`, since a resume hands over a PR whose base isn't the default branch. Two conditions, or the resume does something else against `replay-base`: no other draft in the plugin repo is labelled `compat-factory-paused` (`gh pr list -R <owner>/<repo> -l compat-factory-paused`), or the resume may pick it and hand it over; and the latest release is already handled, since a run without inputs checks that first.
 
-A replay with 3 attempts and 3 Codex reviews took 47 min of Claude and ChatGPT usage; run it at night when you can.
+An older replay with three attempts and three full reviews took 47 minutes.
+Use the [current run budget](#budget-and-interpret-a-run) when scheduling a replay.
 
 ## Rerun a build, keeping its PR
 
@@ -188,7 +223,8 @@ human commits or comments get one comment with an explanation and a prefilled re
 ## Check a held draft
 
 After compute, the separate `confirm` job uses only the reviewer login and runs
-no plugin code. A fresh reviewer gets one check of eligible reported fixes on
+no plugin code. Only eligible held drafts get a focused review. A fresh reviewer
+can check claimed fixes for accepted findings of any kind and their direct duplicates once on
 the exact revision. Check the job result and the publish log. Publish checks the
 job's receipt independently. A failed or missing check, unresolved finding,
 incomplete or truncated evidence, or ineligible claim leaves the affected
@@ -198,7 +234,7 @@ because confirmation cannot detect findings omitted by compute.
 
 ## Recover after a one-way cutover
 
-The hub cutover is pending. This version always uses orchestration for agent runs.
+This version always uses orchestration for agent runs.
 Fix failures on a newer revision. The older parser tested at `a8e732d` reads a
 new pause but drops the review hold and spent budget in `limits`, even when a
 pending push reached the remote.
@@ -230,8 +266,8 @@ agree on a full commit reachable from the factory default branch.
    reviewer confirmation. A failed, unavailable or unresolved recheck keeps the
    PR in draft.
 5. Keep the hub stopped until all pending writes and drafts are accounted for.
-   Obtain separate deployment approval before advancing all three pins to the
-   reviewed fix. Preserve the schedule, verify the pins on the hub default branch
+   Advance all three pins together to the reviewed fix. The hub owner decides whether
+   to approve deployment and re-enable the hub. Verify the schedule and pins on the hub default branch
    and check that handed-over drafts remain unlabelled for pause and unchanged.
    On the first authorized run verify the revision and PR selection. Stop on a
    mismatch.
@@ -247,7 +283,12 @@ A draft labelled `compat-factory-paused` holds work an AI's usage limit stopped 
 
 ## Set up the hub
 
-Once: the hub is a private repository of your own with two files, a copy of [compat-factory.yml](../.github/workflows/compat-factory.yml) and a `plugins.yml`. It runs the factory for every plugin repo in its `plugins.yml`, calling this repository's workflow pinned by commit ([design](design.md#ci-setup)); the plugin repos get no workflow, secrets or tokens.
+Before enabling agent runs, validate provider metadata and command and write
+isolation for your environment. Deployment approval is the hub owner's decision. Keep the hub
+disabled while these checks are pending. A verified workflow pin alone says
+nothing about live isolation. See the maintainer's [validation checklist](option-d.md#remaining-batches).
+
+The hub is a private repository of your own with two files, a copy of [compat-factory.yml](../.github/workflows/compat-factory.yml) and a `plugins.yml`. It runs the factory for every plugin repo in its `plugins.yml`, calling this repository's workflow pinned by commit ([design](design.md#ci-setup)); the plugin repos get no workflow, secrets or tokens.
 
 What you need first:
 - **GitHub:** the plugin repos, on an account or organisation where you can install a GitHub App, and a plan on which environments with branch rules work in a private repository (step 5 checks it). The hub's Actions policy (Settings > Actions > General) must allow actions and reusable workflows from other owners: the default on a personal account, often not in an organisation. Actions minutes count against the private hub's allowance. Most nights run only `prepare` and `codex-login`, which finish within minutes. A plugin with work can take up to 6 hours of `compute`.
@@ -298,7 +339,7 @@ An AI coding agent in your clone of this repository can do most steps with you: 
    - `factory-github`: `APP_CLIENT_ID` (the Client ID), `APP_PRIVATE_KEY` (the whole `.pem` file; delete your copy once it's set) and optional `CODEX_AUTH_JSON` (uploaded by [Log Codex in for CI](#log-codex-in-for-ci)).
    - `factory-ai`: `CLAUDE_CODE_OAUTH_TOKEN` only if Claude is selected. For Claude, run `claude setup-token` (each run of it makes a new, independent token), save only the token to a file, set the secret from it, and delete the file. When configured, CI copies `CODEX_AUTH_JSON` here automatically.
 7. **`plugins.yml`** in the hub's root: copy [plugins.example.yml](../plugins.example.yml), list the plugin repos as in [Add a plugin repo](#add-a-plugin-repo), one `repo: owner/name` each (they run in that order), and commit and push it to the default branch, where the hub reads it.
-8. **Turn it on** once the first plugin has passed its checks ([Add a plugin repo](#add-a-plugin-repo), steps 1-3): `gh variable set FACTORY_HUB_ENABLED -R <owner>/<hub> --body true`. The variable gates every run, manual ones too, and is read when a run's first job starts: until then, set it for a dispatch and delete it once that run's `plugins` job has started. The schedule is 22:17 UTC daily (the `cron` in [compat-factory.yml](../.github/workflows/compat-factory.yml)); pick a time that is night where you are, so runs don't use the coder's subscription limits during your day. GitHub has started scheduled runs up to 8 hours late, runs only the default branch's copy of the workflow, and reports a failed scheduled run to whoever last changed the `cron`.
+8. **Turn it on** only after deployment approval and the first plugin's checks ([Add a plugin repo](#add-a-plugin-repo), steps 1-4): `gh variable set FACTORY_HUB_ENABLED -R <owner>/<hub> --body true`. The variable gates every run, manual ones too, and is read when a run's first job starts: until then, set it for a dispatch and delete it once that run's `plugins` job has started. The schedule is 22:17 UTC daily (the `cron` in [compat-factory.yml](../.github/workflows/compat-factory.yml)); pick a time that is night where you are, so runs don't use the coder's subscription limits during your day. GitHub has started scheduled runs up to 8 hours late, runs only the default branch's copy of the workflow, and reports a failed scheduled run to whoever last changed the `cron`.
 
 For Codex only, configure both primary roles as Codex, set the second to `none` and skip Claude setup. With only a Claude login and default settings, leave `CODEX_AUTH_JSON` unset in `factory-github`. An unset secret or a blank value stored through the hidden prompt produces the same notice in the `codex-login` log, `CODEX_AUTH_JSON is not set: the reviewer defaults to Claude`. The coder and reviewer use separate Claude sessions on the same subscription, there is no second reviewer, and a PR with a completed same-vendor review says `reviewer: same vendor as the coder`. To choose the reviewers explicitly, set `FACTORY_REVIEWER`, `FACTORY_REVIEWER_FALLBACK` or `FACTORY_REVIEWER_SECOND` (`none` turns the second off) in the hub's Actions repository variables. A Codex reviewer requires the Codex login.
 
@@ -306,11 +347,11 @@ For Codex only, configure both primary roles as Codex, set the second to `none` 
 
 1. Check the plugin repo's own CI first, before any run of the factory pushes to it. The factory's branch pushes, `compat-checked/` tags, PRs, labels and comments start the repo's workflows, and those on the factory's branches run the agent-edited build. Such workflows (on `push`, `pull_request` or `create`) must use no secret outside an environment only the default branch may use, and get a read-only `GITHUB_TOKEN`: check the repository's default (Settings > Actions > General > Workflow permissions) and each workflow's and job's own `permissions:`, which override it. Workflows on `pull_request_target`, `workflow_run`, `issue_comment` or `issues` run on the default branch, so they pass that environment's rule: none may check out or run the factory's branch. The same goes for a CI service or GitHub App installed on the repo that builds pushed branches with credentials of its own.
 2. Install the hub's App on it (the App's page > Install App > the account > add the repository), and add a `repo: owner/name` line to `plugins.yml` on the hub's default branch. Once the hub is on, the next scheduled run includes it.
-3. Check the plugin's Gradle setup against [Verify against your setup](#verify-against-your-setup), then a verify-only run, and a full one only after it passed. Until the hub is on (Set up the hub, step 8), each dispatch needs `FACTORY_HUB_ENABLED` set first, and deleted once its `plugins` job has started (`gh variable delete FACTORY_HUB_ENABLED -R <owner>/<hub>`); without it, the run skips everything.
+3. Check the plugin's Gradle setup against [Verify against your setup](#verify-against-your-setup), then a verify-only run, and a full one only after verification passes, isolation is validated and deployment is approved. Until the hub is on (Set up the hub, step 8), each dispatch needs `FACTORY_HUB_ENABLED` set first, and deleted once its `plugins` job has started (`gh variable delete FACTORY_HUB_ENABLED -R <owner>/<hub>`); without it, the run skips everything.
    ```bash
    gh workflow run compat-factory.yml -R <owner>/<hub> -f plugin=<owner>/<repo> -f verify_only=true
    gh run view <id> -R <owner>/<hub> --log-failed
-   # Only after the verify-only run passed:
+   # Only after verification, isolation checks and deployment approval:
    gh workflow run compat-factory.yml -R <owner>/<hub> -f plugin=<owner>/<repo>
    ```
    Look for `status=verified` in the verify-only run's compute job: prepare skips a build that already has its tag or a PR from its branch, and then compute doesn't run. A verify-only run exits 1 (`status=verify_problems`) on a failed build, a blocking verifier problem or no report for the target; it pushes nothing. A clean full run's compute ends with `status=publish_pending`, and its publish job with `status=already_compatible`, after pushing tag `compat-checked/<build>`.
@@ -358,9 +399,9 @@ Run them in the factory checkout, with its venv active. `upload` checks the logi
 ## Bump pinned versions
 
 CI runs only pinned code ([design](design.md#ci-setup)).
-- **The factory, in a hub:** copy `compat-factory.yml` from this repository's main into the hub again, keeping your own `cron` if you changed it. Its pin, inputs, secrets and action pins come with it, already tested together here. The plugins job refuses a `FACTORY_SHA` that isn't on this repository's default branch or a `uses:` pin that differs from it.
+- **The factory, in a hub:** copy `compat-factory.yml` from this repository's main into the hub again, keeping your own `cron` if you changed it. Check `FACTORY_SHA` and both `uses:` references (`compat-plugin.yml` and `compat-evaluate.yml`) against the same full commit. Review inputs, secrets and action pins too. The plugins job refuses a `FACTORY_SHA` that isn't on this repository's default branch or a `uses:` pin that differs from it.
 - **Actions:** merge Dependabot's PRs; each keeps the SHA and its version comment together.
-- **Agent CLIs:** change the version in `compat-plugin.yml` and `compat-evaluate.yml` together, after checking the flags `agent_command`, `reviewer_command` and `claude_reviewer_command` pass still exist.
+- **Agent CLIs:** change the version in `compat-plugin.yml` and `compat-evaluate.yml` together, then check the coder, reviewer and evaluator flags and test fresh and resumed structured turns in [sessions.py](../factory/orchestration/sessions.py).
 - **Python packages:** after changing `pyproject.toml`'s dependencies, or to take updates, regenerate the lock and run the tests against it:
 
 ```bash
@@ -370,7 +411,7 @@ echo setuptools | uv pip compile pyproject.toml - --generate-hashes --no-header 
 
 ## Deploy options
 
-- **GitHub Actions** (in use). `prepare` decides whether there is work for `compute`. When selected, `codex-login` follows `roles` independently of `prepare` and restores, refreshes when due, and copies a configured login before compute. By default the fixer starts at `claude:opus:medium` and runs `claude:opus:high` after a failed build or verify, or a revise (`FACTORY_AGENT_RETRY`, [design](design.md#coder-attempts)). With a Codex login, the required reviewer defaults to `codex:gpt-6.2-sol:medium` (fallback `codex:gpt-6-luna:high`) and the second to `claude:opus:medium`. With an empty or unset login the required one defaults to `claude:opus:high` (fallback `claude:sonnet:high`) and there is no second. With `--auto-gate`, the PR opens ready for review, or as a draft saying why when a correctness or compatibility concern [remains unresolved](#check-a-held-draft); merging is the human gate. Escalations are drafts. Pushes and PRs use the App's token so their events start the plugin repo's workflows. ([design](design.md#ci-setup), [setup](#set-up-the-hub))
+- **GitHub Actions** (when enabled). `prepare` decides whether there is work for `compute`. When selected, `codex-login` follows `roles` independently of `prepare` and restores, refreshes when due, and copies a configured login before compute. By default the fixer starts at `claude:opus:medium` and runs `claude:opus:high` after a failed build or verify, or a revise (`FACTORY_AGENT_RETRY`, [design](design.md#coder-attempts)). With a Codex login, the required reviewer defaults to `codex:gpt-6.2-sol:medium` (fallback `codex:gpt-6-luna:high`) and the second to `claude:opus:medium`. With an empty or unset login the required one defaults to `claude:opus:high` (fallback `claude:sonnet:high`) and there is no second. With `--auto-gate`, the PR opens ready for review, or as a draft saying why when a correctness or compatibility concern [remains unresolved](#check-a-held-draft); merging is the human gate. A terminal escalation opens a draft. A coordinator escalation can instead fall back to Python and still produce a ready PR. Pushes and PRs use the App's token so their events start the plugin repo's workflows. ([design](design.md#ci-setup), [setup](#set-up-the-hub))
 
 ## Verify against your setup
 
@@ -381,4 +422,4 @@ These parts are deliberately thin:
    The factory sets the Gradle property `compatFactoryTargetIde` (environment variable `ORG_GRADLE_PROJECT_compatFactoryTargetIde`, so the agent's own Gradle runs and `--verify-cmd` get it too) to the target: a release's version (`2026.3.0.1`, looked up in the releases feed when a run gets only `--target-build`), an EAP's build number. Verify `providers.gradleProperty("compatFactoryTargetIde")`, with a fallback for builds outside the factory. Plugin 2.4.0 has no `ide` overload taking a plain type with a Provider version, so wrap the type too: `ide(provider { IntelliJPlatformType.IntellijIdeaUltimate }, providers.gradleProperty("compatFactoryTargetIde").orElse(fallback))`. A fixed pin falls behind new builds, and a newest-release lookup in Gradle (`ProductReleasesValueSource`) drops a version's fourth part: 2026.3.0.1 becomes 2026.3, which resolves 263.7307.200.
 3. **Product code:** default `IIU`; e.g. `CL` for CLion, locally with `--product CL`. The hub always uses `IIU`: it has no setting for another product.
 4. **gradle.properties keys:** IntelliJ Platform Plugin Template names (`pluginSinceBuild`, `pluginUntilBuild`, `platformVersion`). An empty `pluginUntilBuild` is open-ended and left alone.
-5. **Agent CLI flags:** override the coder with `FACTORY_AGENT_CMD`; the reviewers' flags are in `reviewer_command` (codex-cli 0.166) and `claude_reviewer_command` (claude 2.1.329).
+5. **Agent CLI flags:** CI pins Codex CLI `0.166.0` and Claude Code `2.1.337`. Check `reviewer_command` and `claude_reviewer_command` for full review and the session adapters for coordination and focused checks.
