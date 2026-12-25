@@ -201,6 +201,12 @@ inspection results into the next choice and reserves decisions and panels in SQL
 before calling. Each turn checks the checkout and evidence and leaves time for the
 remaining worker, verification, review and publication phases.
 
+The runtime appends authorized choices and consultation outcomes to checkpoint
+history. The runner logs only the lines added during that coordination step.
+Advice stays in memory until the fix call. The runner logs whether it supplies
+advice there, including after a resume that lost the in-memory handoff.
+Neither the action trace nor the escalation code changes the publication intent.
+
 The local checkpoint binds dispositions to the original round. A clean revision can
 spend one focused check with the required reviewer, even if the call fails. Only the
 matching local evidence can clear a hold. Versioned limits travel independently of

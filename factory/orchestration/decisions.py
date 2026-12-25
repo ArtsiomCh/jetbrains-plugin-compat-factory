@@ -15,6 +15,7 @@ from ..state import FactoryState
 from .sessions import Session
 
 Action = Literal["inspect", "consult", "grill", "implement", "review", "revise", "finish", "escalate"]
+ESCALATION_REASONS = ("insufficient_evidence", "conflicting_advice", "unsafe_change", "needs_human_judgment")
 
 
 class Decision(BaseModel, extra="forbid", strict=True, frozen=True, revalidate_instances="always"):
@@ -27,6 +28,8 @@ class Decision(BaseModel, extra="forbid", strict=True, frozen=True, revalidate_i
         # Keep length and conditional constraints out of the providers' schema subset.
         if len(self.reason) > 500 or not self.reason.strip():
             raise ValueError("invalid reason")
+        if self.action == "escalate" and self.reason not in ESCALATION_REASONS:
+            raise ValueError("invalid escalation reason")
         if (self.action == "inspect") != bool(self.view):
             raise ValueError("only inspect requires a view")
         return self
@@ -82,13 +85,16 @@ def _view(state: FactoryState, view: str) -> str:
     raise ValueError("unknown view")
 
 
-def authorize(at: Boundary, decision: Decision) -> Intent:
+def authorize(at: Boundary, decision: Decision, *, record: Callable[[str], None] | None = None) -> Intent:
     """Finish yields to the existing gate. Escalate requests attention only."""
     decision = Decision.model_validate(decision)
     if decision.action in ("consult", "grill"):
         raise ValueError("consultation unavailable")
     if decision.action not in _eligible(at):
         raise ValueError("unavailable decision")
+    if record:
+        detail = decision.reason if decision.action == "escalate" else decision.view
+        record(f"{decision.action} {detail}".rstrip())
     if decision.action == "inspect":
         return Intent("inspect", _view(at.state, decision.view))
     return Intent(decision.action)
@@ -102,7 +108,8 @@ def _choose(session, checked_boundary: Callable[[], Boundary], before: Boundary,
                           "build_ok": before.state["build_ok"] is True,
                           "blocking": has_blocking(before.state["problems"])})
     # Session.turn prepends compact_state only on a fresh start. Resumes need current facts too.
-    turn = session.turn("Choose one allowed action. Give a short reason (1-500 characters). "
+    turn = session.turn("Choose one allowed action. For escalate, set reason to exactly one of "
+                        + ", ".join(ESCALATION_REASONS) + ". Otherwise give a short reason (1-500 characters). "
                         "Use a verification or review view for inspect, otherwise an empty string. "
                         "Current facts: " + summary + context,
                         compact_state="You advise the compatibility runner. Never use tools.", timeout=timeout)

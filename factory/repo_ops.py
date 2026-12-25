@@ -360,7 +360,11 @@ def guard_checks(diff: str, added=()) -> list[str]:
             continue
         elif line.startswith(("+", "-")):
             body = line[1:]
-            if re.search(r"(?i)since-?build", body):
+            # A leading // can still precede code inside a block comment or raw string.
+            kotlin_comment = (body.lstrip(" \t").startswith("//") and bool(paths)
+                              and "*/" not in body and '"""' not in body and "$" not in body
+                              and all(path.endswith((".kt", ".kts")) for path in paths))
+            if not kotlin_comment and re.search(r"(?i)since-?build", body):
                 issues.append(f"since-build changed in {current} (factory must not narrow compatibility)")
             if "failureLevel" in body:
                 issues.append(f"Plugin Verifier failureLevel changed in {current}")

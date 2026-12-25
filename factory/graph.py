@@ -210,8 +210,10 @@ class Runner:
             if name == "coordinate":
                 if not active:
                     raise SetupError("Resume this checkpoint with its injected orchestration adapter.")
+                start = len(self.state.get("history", []))
                 self.step, self.advice = runtime.Runtime(self).run()
                 self.save()
+                log(name, self.state.get("history", [])[start:])
                 continue
             stop_for_edits = False
             if prepare and name == "bump_versions":
@@ -232,6 +234,11 @@ class Runner:
                     check_nested_repositories(self.state["worktree"])
                     self.fixtures_checked = True
                     self.save()
+                if active and name == "fix" and not self.pending:
+                    # Advice is transient and may be gone on resume even after a successful panel.
+                    handoff = "Advice supplied to fix: " + ("yes" if self.advice else "no")
+                    self.state.setdefault("history", []).append(handoff)
+                    log(name, [handoff])
                 update = retried(name, self.call, 3 if name in NETWORK else 2 if name == "review" else 1)
             if name == "bump_versions" and self.state.get("worktree"):
                 self.head = head_sha(self.state["worktree"])

@@ -32,6 +32,13 @@ prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
   commit. Review and finish require a clean verdict on the current commit and no unavailable
   review. Finish returns control to Python with all approval, draft and publication checks
   intact. Escalate requests attention and cannot create a draft. Stops and pauses stay automatic.
+- **Coordinator history is bounded by the decision and panel limits.** Python records
+  authorized actions, the completed phase and route, inspection views and panel counts.
+  Escalation requires one of `insufficient_evidence`, `conflicting_advice`, `unsafe_change`
+  or `needs_human_judgment`. An unknown code follows the invalid-decision rule.
+  The code reports the coordinator's assessment. Free-form reasons, proposal IDs and
+  panel text stay out of the trace. A separate entry says whether Python supplied
+  advice to the fix node. It cannot establish whether a coder used it.
 - **Design advice cannot set the task.** At an eligible fix with no guard findings,
   the coordinator can consult the configured primary and second reviewers in
   fresh sessions. One valid response counts as partial advice, even when only one
@@ -265,7 +272,10 @@ History: [commit messages][h-1122-messages], [unfinished attempts][h-1127-scope]
 A run has one review round, after the coder and the verify loop are clean, then one attempt that answers it.
 A fresh reviewer can check eligible fixes once. A human reads the round and answers in the PR.
 
-- **Guards** run on the whole diff and can't be argued with: no since-build change, no `failureLevel`
+- **Guards** run on the whole diff and can't be argued with. The since-build check skips
+  standalone `//` lines only when all paths are Kotlin (`.kt` or `.kts`). Lines containing
+  `$`, `*/` or `"""` still count because templates, block comments and raw strings can
+  make a leading `//` ambiguous. No since-build change, no `failureLevel`
   change, no `.github/` or agent-configuration edits (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`,
   `AGENTS.override.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`), matched in any case and as whole
   path components: a case-insensitive file system reads `.Claude/` as `.claude/`, and a `.claude` symlink

@@ -63,7 +63,25 @@ class Flow:
 
     def run(self, consequential=False, **kwargs):
         return coordinate_fix(self, self.read, fresh=kwargs.get("fresh", self.fresh), dispatch_fresh=self.worker,
-                              consequential=consequential, timeout=7)
+                              consequential=consequential, timeout=7, record=kwargs.get("record"))
+
+
+def test_invalid_selection_is_not_recorded_as_a_grill():
+    flow = Flow(["consult", "grill:invalid"], [DESIGN, OTHER])
+    history = []
+    with pytest.raises(ValueError, match="invalid proposal selection"):
+        flow.run(record=history.append)
+    assert history == ["consult", "consult received 2/2 valid proposals"]
+
+
+def test_incomplete_rejected_panel_records_only_counts():
+    flow = Flow(["consult", "grill:0"], [DESIGN, None, ACCEPT | {"verdict": "reject"}, None])
+    history = []
+    with pytest.raises(ValueError, match="incomplete or rejected"):
+        flow.run(record=history.append)
+    assert history == ["consult", "consult received 1/2 valid proposals", "grill",
+                       "grill accepted 0, rejected 1, missing 1"]
+    flow.worker.assert_not_called()
 
 
 def test_independent_fresh_turns_and_scoped_worker():

@@ -183,6 +183,9 @@ class Runtime:
             reconcile_hold(self.state, self.at.head)
             self.runner.save()
 
+    def record(self, event):
+        self.state.setdefault("history", []).append(f"Coordinator after {self.completed} ({self.route}) {event}")
+
     def decide(self):
         allowed = _eligible(self.at)
         worker = self.route == "fix"
@@ -194,13 +197,13 @@ class Runtime:
                     intent = coordinate_fix(session, self.read, fresh=fresh, dispatch_fresh=tasks.append,
                                             consequential=False, timeout=budget.REVIEW, reserve_panel=self.charge,
                                             grill_available=self.counts["grills"] < limits.CAPS["grills"],
-                                            inspection=self.inspection, correct=self.correct)
+                                            inspection=self.inspection, correct=self.correct, record=self.record)
                     if tasks:
                         self.advice = tasks[0].advice
                     self.local.pop("grilling", None)
                 else:
                     intent = self.correct(lambda: authorize(self.at, _choose(
-                        session, self.read, self.at, allowed, budget.REVIEW, self.inspection)))
+                        session, self.read, self.at, allowed, budget.REVIEW, self.inspection), record=self.record))
                 if intent.action != "inspect":
                     if intent.action == "escalate":
                         raise Stop("escalation requested")

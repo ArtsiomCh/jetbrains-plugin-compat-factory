@@ -16,7 +16,19 @@ def boundary(completed="verify", head="abc", **changes):
 
 
 def proposal(action, view=""):
-    return Decision(action=action, reason="see evidence", view=view)
+    reason = "insufficient_evidence" if action == "escalate" else "see evidence"
+    return Decision(action=action, reason=reason, view=view)
+
+
+def test_escalation_code_is_prompted_and_revalidated_without_changing_intent():
+    session = provider(proposal("escalate"))
+    assert decide(session, boundary, timeout=7) == Intent("escalate")
+    assert "insufficient_evidence" in session.turn.call_args.args[0]
+    record = Mock()
+    forged = proposal("escalate").model_copy(update={"reason": "unsafe_change\nprivate"})
+    with pytest.raises(ValidationError):
+        authorize(boundary(), forged, record=record)
+    record.assert_not_called()
 
 
 def provider(answer, error=""):

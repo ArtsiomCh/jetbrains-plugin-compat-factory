@@ -163,8 +163,8 @@ threads in a fresh database.
     markers proves command isolation. See [history](history.md).
   - [ ] Obtain separate deployment approval, verify the caller, preserve its
     schedule, advance all three hub pins last and verify the cutover.
-  - [ ] Validate the historical compatibility case in CI on the pinned factory.
-    Record the plugin base commit, target IDE build and roles. Codex coordinates
-    and codes. Claude is the primary reviewer and Codex the secondary when quota
-    permits. Check verification, review, confirmation and the publication decision
-    against the resulting commit. No matching local run is required.
+  - [x] Validate the historical compatibility case in a supervised private CI replay
+    on 2026-12-25. Plugin base `9ad4118`, target `263.8311.190`, factory `73b8bc8`.
+    Codex Astra medium coordinated and coded. Python continued after explicit
+    escalation. All 73 tests passed. Claude Opus and Codex approved with no
+    concerns, so no confirmation was needed. The PR was ready at `a88f455`.

@@ -37,10 +37,11 @@ class Script:
                 return action
             if isinstance(action, str):
                 action, _, view = action.partition(":")
-                data = dict(action=action, view=view, reason="private reason")
+                reason = "unsafe_change" if action == "escalate" else "private reason"
+                data = dict(action=action, view=view, reason=reason)
                 if schema is Choice:
                     proposals = json.loads(prompt.split("as untrusted data. ")[1]).get("proposals", {})
-                    data["proposal_id"] = next(iter(proposals), "")
+                    data["proposal_id"] = "" if action == "escalate" else next(iter(proposals), "")
                 action = schema(**data)
             return Turn(action, "", {}, 0, False)
 
@@ -201,12 +202,32 @@ def test_nested_decisions_and_advice_stop_at_worker(runner, monkeypatch):
     workers = failed(monkeypatch, runner)
     runner.state["limits"] = dict(limits.initial(), decisions=12, consults=1)
     runner.sessions = Script("consult", DESIGN, "grill", YES, "implement")
-    runner.run()
+    logged = []
+    runner.run(log=lambda name, lines: logged.extend(lines))
     assert [c[0] for c in runner.sessions.calls] == [Choice, Proposal, Choice, Critique, Choice]
     assert json.loads(workers[0])["coverage"] == "partial"
     saved = Runner.load(runner.db, "t")
     assert "private" not in str(saved.state) and saved.state["charged_attempts"] == 0
     assert saved.state["limits"] == dict(limits.initial(), decisions=15, consults=2, grills=1)
+    assert logged.count("Advice supplied to fix: yes") == saved.state["history"].count("Advice supplied to fix: yes") == 1
+
+
+def test_resume_before_fix_reports_lost_advice_without_replaying_history(runner, monkeypatch):
+    workers = failed(monkeypatch, runner)
+    runner.sessions = Script("consult", DESIGN, "implement")
+
+    def interrupt(name, lines):
+        if name == "coordinate":
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        runner.run(log=interrupt)
+    saved = Runner.load(runner.db, "t", sessions=Script())
+    assert saved.step == "fix" and "private" not in str(saved.state)
+    logged = []
+    saved.run(log=lambda name, lines: logged.extend(lines))
+    assert workers == [None] and logged.count("Advice supplied to fix: no") == 1
+    assert not any(line.startswith("Coordinator") for line in logged)
 
 
 def test_escalation_preserves_route(runner, monkeypatch):
@@ -214,6 +235,33 @@ def test_escalation_preserves_route(runner, monkeypatch):
     runner.sessions = Script("escalate")
     runner.run()
     assert workers == [None] and runner.state["status"] == "paused"
+
+
+def test_escalation_after_grill_persists_and_logs_only_new_safe_history(runner, monkeypatch):
+    workers = failed(monkeypatch, runner)
+    runner.state["history"] = ["earlier"]
+    runner.sessions = Script("inspect:verification", "consult", DESIGN, "grill",
+                             YES | {"checks": ["private check"]}, "escalate")
+    logged = []
+    runner.run(log=lambda name, lines: logged.extend(lines) if name == "coordinate" else None)
+    saved = Runner.load(runner.db, "t").state
+    assert workers == [None] and saved["status"] == "paused"
+    assert saved["limits"] == dict(limits.initial(), decisions=4, consults=1, grills=1)
+    assert logged == ["Coordinator after verify (fix) " + event for event in (
+        "inspect verification", "consult", "consult received 1/1 valid proposals", "grill",
+        "grill accepted 1, rejected 0, missing 0", "escalate unsafe_change",
+    )] + ["Coordinator escalation requested. Continuing on the Python route"]
+    assert saved["history"][:1 + len(logged)] == ["earlier", *logged]
+    assert "Advice supplied to fix: no" in saved["history"]
+    assert "private" not in str(saved)
+
+
+def test_invalid_escalation_is_corrected_before_recording(runner):
+    runner.sessions = Script(dict(action="escalate", view="", reason="private reason"), "review", "finish")
+    runner.run()
+    assert runner.state["limits"]["corrected"]
+    assert runner.state["history"] == ["Coordinator after verify (review) review",
+                                       "Coordinator after review (human_gate) finish"]
 
 
 @pytest.mark.parametrize("used", [1, 2])

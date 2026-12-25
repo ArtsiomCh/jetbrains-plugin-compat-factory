@@ -3,6 +3,20 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-25 — Trace coordinator escalation and narrow the since-build guard
+
+The [supervised CI replay](option-d.md) spent four decisions, one consultation
+and one grill with no correction. The coordinator explicitly escalated and
+Python continued on the existing route. The reason was discarded and cannot
+be recovered. Future runs record authorized actions, panel outcomes, a fixed
+escalation code and whether the fix node received advice. This keeps private
+model explanations out of the run history.
+
+A standalone Kotlin comment mentioning since-build triggered the same guard
+as a compatibility edit. The line check now skips unambiguous standalone
+`//` comments in Kotlin files while retaining checks on code and ambiguous lines.
+Production deployment remains paused pending isolation checks and approval.
+
 ## 2026-12-24 — Tighten consultation limits and preserve worker results
 
 The coordinator could still request a third consultation. Python now removes that

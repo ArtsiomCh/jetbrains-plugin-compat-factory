@@ -96,6 +96,35 @@ diff --git a/src/test/kotlin/BarTest.kt b/src/test/kotlin/BarTest.kt
     assert guard_checks("diff --git a/src/main/A.kt b/src/main/A.kt\n+val x = 1\n") == []
 
 
+def test_since_build_guard_allows_standalone_kotlin_comments_only():
+    diff = """diff --git a/build.gradle.kts b/build.gradle.kts
++    // Keep compatibility with sinceBuild 233
+diff --git a/src/A.kt b/src/A.kt
+-// since-build 233
+"""
+    assert guard_checks(diff) == []
+    for change in ('+sinceBuild = "241" // new minimum', '-sinceBuild.set("233")',
+                   '+val x = 1 // sinceBuild', '+/* sinceBuild */'):
+        assert any("since-build" in issue for issue in guard_checks(diff + change)), change
+    assert guard_checks(diff + "+// sinceBuild and failureLevel") == [
+        "Plugin Verifier failureLevel changed in src/A.kt"]
+
+
+def test_since_build_guard_keeps_ambiguous_kotlin_comment_lines():
+    for body in ('// */ sinceBuild = "241"', '// """; sinceBuild.set("241")',
+                 '// ${sinceBuild.set("241")}', '// $sinceBuild'):
+        for sign in "+-":
+            diff = f"diff --git a/build.gradle.kts b/build.gradle.kts\n{sign}{body}"
+            assert any("since-build" in issue for issue in guard_checks(diff)), diff
+
+
+def test_since_build_guard_keeps_non_kotlin_and_mixed_rename_checks():
+    for old, new in (("gradle.properties", "gradle.properties"), ("A.java", "A.kt"), ("A.kt", "A.java")):
+        for sign in "+-":
+            diff = f"diff --git a/{old} b/{new}\n{sign}// sinceBuild 233"
+            assert any("since-build" in issue for issue in guard_checks(diff)), diff
+
+
 def test_guard_checks_reject_added_build_output():
     issues = guard_checks("", [".kotlin/sessions/kotlin-compiler-1.salive", "src/A.kt", "sub/build/x.class"])
     assert issues == ["Build output or tool files added: .kotlin/sessions/kotlin-compiler-1.salive, sub/build/x.class"]
