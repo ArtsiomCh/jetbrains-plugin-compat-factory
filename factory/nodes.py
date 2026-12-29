@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import html
 import itertools
 import os
 import re
@@ -89,6 +90,9 @@ def detect_target(state):
 
 
 def _detect(state):
+    if evidence := state.get("exception"):
+        from .exceptions import detect
+        return detect(evidence, _repo(state))
     found = _detect_build(state)
     if found["status"] == "running" or not state.get("resume_mode"):
         return found
@@ -223,10 +227,13 @@ def prepare_worktree(state):
     destinations = {base: _tracking(state), branch: _tracking(state, branch)}
     check_tracking_refs(repo, destinations)
     present = remote_ref_exists(remote, f"refs/heads/{branch}", repo)
+    if state.get("exception") and present:
+        raise SetupError("Exception branch already exists. Inspect it before retrying.")
     refs = [f"+refs/heads/{name}:{ref}" for name, ref in destinations.items() if name == base or present]
     sh(["git", "fetch", "--no-prune", "--refmap=", remote, *refs], cwd=repo, check=True)
     if not present:
-        if state.get("resume") or not branch.startswith(("compat/", "compat-cleanup/")):
+        if state.get("resume") or not (branch.startswith(("compat/", "compat-cleanup/"))
+                                       or state.get("exception") and publish.EXCEPTION_BRANCH.fullmatch(branch)):
             raise SetupError(f"Missing remote branch: {branch}")
         # A stale tip would become the new run's force-with-lease expectation.
         sh(["git", "update-ref", "--no-deref", "-d", destinations[branch]], cwd=repo, check=True)
@@ -237,6 +244,15 @@ def prepare_worktree(state):
         return _prepare_resume(state, repo, wt)
     sh(["git", "worktree", "add", "-B", state["branch"], str(wt), _tracking(state)],
        cwd=repo, check=True)
+    if evidence := state.get("exception"):
+        from .exceptions import excerpts, releases, stopped
+        base_sha = head_sha(wt)
+        if evidence.get("inferred") and releases(repo, base_sha).get(evidence["version"]) != (evidence["affected_sha"], True):
+            return stopped("Fetched base does not confirm the inferred release. Diagnosis only.", worktree=wt)
+        current = excerpts(repo, base_sha, evidence["frames"], require_declaration=len(evidence["frames"]) == 1)
+        if not current.keys() & evidence["sources"].keys():
+            return stopped("No matching source in the current plugin. Diagnosis only.", worktree=wt)
+        return {"worktree": str(wt), "exception": dict(evidence, current=current)}
     # The name, not the path: history reaches the PR body, and the path holds the runner's or the
     # maintainer's home directory.
     return {"worktree": str(wt), "history": [f"Worktree {wt.name}"]}
@@ -543,6 +559,16 @@ def _attempt_event(state, attempt: int, spec: str | None, reading: quota.Quota, 
             "branch_lines": changed_lines(wt, f"{_tracking(state)}...HEAD")}
 
 
+def _exception_rationale(previous: str, attempt: int, message: str) -> str:
+    latest = f"Attempt {attempt}\n{message}"
+    if not previous:
+        return latest[:4000]
+    # On overflow reserve half for the original diagnosis and half for the latest revision.
+    room = 4000 - len("\n\n")
+    prefix = previous[:max(room // 2, room - len(latest))]
+    return f"{prefix}\n\n{latest}"[:4000]
+
+
 def fix(state):
     attempt = state.get("attempts", 0) + 1
     charged = state.get("charged_attempts", state.get("attempts", 0))
@@ -635,20 +661,30 @@ def fix(state):
     elif not stage_all(wt):
         outcome, discarded, result = f"no changes{wrapped}", False, "no_changes"
     else:
+        if state.get("exception"):
+            trailer = ""
+            text = transcripts.redact(text)
         message, recovered = agent_message(text, trailer), ""
         if message is None and agent.session:
             asked, limited = recover_commit_message(wt, agent.session,
                                                     sh_stdout(["git", "diff", "--cached"], cwd=wt), spec)
-            message = agent_message(asked, trailer)
+            message = agent_message(transcripts.redact(asked) if state.get("exception") else asked, trailer)
             recovered = " (message asked for again)" if message else ""
         if message is None:
             saved, stopped = _save_edits(wt, attempt), "no_message"
             discard(wt)
             outcome, reasons = f"no commit message saying what and why{wrapped}, edits discarded{saved}", {}
         else:
-            # Pushed as written, past both exits (_publish, run.log); the edits themselves aren't redacted.
-            message = transcripts.redact(message)
-            commit_all(wt, message)
+            if state.get("exception"):
+                rationale = _exception_rationale(state["exception"].get("rationale", ""), attempt, message)
+                update["exception"] = dict(state["exception"], rationale=rationale)
+                message = publish.EXCEPTION_MESSAGE
+                tree = sh_stdout(["git", "write-tree"], cwd=wt).strip()
+                sha = publish.exception_commit(wt, state["pinned_base"], tree, write=True)
+                sh(["git", "update-ref", "HEAD", sha, start], cwd=wt, check=True)
+            else:
+                message = transcripts.redact(message)
+                commit_all(wt, message)
             outcome, discarded = f"committed{wrapped}{recovered}: {message.splitlines()[0]}", False
             result = "committed"
     # A usage limit's discarded attempt isn't the coder's failure: the resumed run gets it back (routes).
@@ -1227,6 +1263,18 @@ def _header_notes(state) -> str:
 
 
 def open_pr(state):
+    if state.get("exception"):
+        if (not state.get("intent_file") or not state.get("review_trusted")
+                or not state.get("review", {}).get("reviews") or not state.get("build_ok")
+                or not state.get("has_changes") or has_blocking(state["problems"])
+                or state.get("verified_sha") != head_sha(state["worktree"])):
+            return diagnosis(state)
+        if not publish.exception_sources(state["worktree"], state["pinned_base"], state["verified_sha"]):
+            return diagnosis(state)
+        held = bool(held_reason(state)) or state.get("reviewed_sha") != state["verified_sha"]
+        _investigation_summary(state, "review held" if held else "reviewed candidate")
+        return _publish(state, _new_pr(state, publish.EXCEPTION_MESSAGE, "", draft=held,
+                                        held=held, done="Exception PR: {url}"))
     v, kinds = state["target_version"], state.get("also_fix")
     if kinds:
         title = f"Remove {', '.join(kinds)} API usages (verified on {v})"
@@ -1245,6 +1293,30 @@ def open_pr(state):
     # Not a draft even under auto_gate, unless held: merging is the maintainer's gate.
     return _publish(state, _new_pr(state, title, body, draft=bool(held), held=bool(held),
                                    done="Opened as a draft for review: {url}" if held else "PR opened: {url}"))
+
+
+def _investigation_summary(state, reason):
+    if not os.environ.get("GITHUB_STEP_SUMMARY"):
+        return
+    from .exceptions import summary
+    summary(f"### Private investigation {state['exception']['fingerprint'][:12]} — {reason}")
+    review = state.get("review") or {}
+    concerns = "\n".join(concern_line(c) for c in review.get("concerns", []))
+    for label, text in (("Coder claims", state["exception"].get("rationale")),
+                        ("Working notes", state.get("coder_notes")), ("Review concerns", concerns)):
+        if text:
+            clean = transcripts.redact(text)[:4000]
+            summary(f"\n{label} (untrusted)\n\n<pre>{html.escape(clean)}</pre>\n")
+
+
+def diagnosis(state):
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        reason = ("time limit" if state.get("out_of_time") else
+                  "agent or reviewer unavailable" if state.get("agent_unavailable") or state.get("review_unavailable") else
+                  "build, tests, verifier or guards failed" if not state.get("build_ok") or has_blocking(state.get("problems", [])) else
+                  "no reviewed fix supported by the evidence")
+        _investigation_summary(state, reason)
+    return {"status": "diagnosis", "history": ["Exception investigation ended without a reviewed fix."]}
 
 
 def _what(state) -> str:

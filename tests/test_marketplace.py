@@ -1,0 +1,230 @@
+import hashlib
+import io
+import json
+import re
+
+import pytest
+
+from factory import marketplace
+
+
+REPORT = "9123456789012345678"
+ROW = {"id": REPORT, "appBuild": "IU-263.1234.5", "pluginVersion": "1.2-beta",
+       "timestamp": 1780000000000, "comment": "private"}
+TRACE = """java.lang.RuntimeException: private
+    at org.plugin.Wrap.run(Wrap.java:1)
+Caused by: java.lang.NoClassDefFoundError: org/example/Absent
+    at org.plugins.Other.run(Unknown Source)
+    at org.plugin.Main$1.load(Main.kt:42)
+    at org.plugin.Controller.start(Controller.kt:6)
+"""
+URL = "https://bucket.s3.eu-west-1.amazonaws.com/key?X-Amz-Signature=private"
+
+
+def group(*rows, title="private title"):
+    return {"title": title, "reportCount": len(rows), "reports": list(rows)}
+
+
+class Response(io.BytesIO):
+    def __init__(self, body="", location=None, status=200):
+        super().__init__(body.encode() if isinstance(body, str) else body)
+        self.status = status
+        self.location = location
+
+    def getheader(self, name):
+        assert name == "Location"
+        return self.location
+
+
+@pytest.fixture
+def network(monkeypatch):
+    calls, responses = [], []
+
+    class Connection:
+        def __init__(self, host, timeout):
+            self.host = host
+
+        def request(self, method, path, headers):
+            calls.append((self.host, method, path, headers))
+
+        def getresponse(self):
+            return responses.pop(0)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(marketplace, "HTTPSConnection", Connection)
+    responses.extend([Response(json.dumps([group(ROW)])), Response("[]")])
+    return calls, responses
+
+
+def test_redirect_and_resolved(network):
+    calls, responses = network
+    groups = [group(dict(ROW, id="2"), title="Private title"), group(ROW, ROW)]
+    responses[:] = [Response(location=URL, status=301), Response(json.dumps(groups)),
+                    Response('["Private title"]'), Response(location=URL, status=301), Response(TRACE)]
+    result, = marketplace.collect(31300, "secret", ("org.plugin",))
+    base = "/api/plugins/31300/exceptions"
+    auth = {"Authorization": "Bearer secret"}
+    s3 = ("bucket.s3.eu-west-1.amazonaws.com", "GET", "/key?X-Amz-Signature=private", {})
+    assert calls == [("plugins.jetbrains.com", "GET", base, auth), s3,
+                     ("plugins.jetbrains.com", "GET", base + "/resolved", auth),
+                     ("plugins.jetbrains.com", "GET", base + f"/{REPORT}/stacktrace", auth), s3]
+    assert result.pop("report") == hashlib.sha256(REPORT.encode()).hexdigest()
+    assert re.fullmatch("[0-9a-f]{64}", result.pop("fingerprint"))
+    assert result == dict(build=ROW["appBuild"], version=ROW["pluginVersion"],
+                          cause="java.lang.NoClassDefFoundError", missing="org.example.Absent",
+                          frames=["org.plugin.Main$1.load", "org.plugin.Controller.start"])
+
+
+def test_grouping_preserves_distinct_reports(network):
+    _, responses = network
+    responses[0] = Response(json.dumps([group(*(dict(ROW, id=str(i)) for i in range(1, 4)))]))
+    responses.extend([Response(TRACE), Response(TRACE.replace("$1", "$9").replace("42", "7")),
+                      Response(TRACE.replace("Absent", "Different"))])
+    a, b, c = marketplace.collect(1, "secret", ("org.plugin.",))
+    assert a["report"] != b["report"]
+    assert a["fingerprint"] == b["fingerprint"] != c["fingerprint"]
+
+
+@pytest.mark.parametrize("trace", [
+    "user.example.com: private\n    at org.plugin.Controller.run(Controller.kt:42)",
+    TRACE + "\nCaused by: https://private.example.org",
+])
+def test_non_class_headers_cannot_pass_as_causes(network, trace):
+    network[1].append(Response(trace))
+    with pytest.raises(RuntimeError):
+        marketplace.collect(1, "secret", ("org.plugin",))
+
+
+def test_elided_nested_cause_inherits_two_enclosing_frames(network):
+    network[1].append(Response(TRACE + "\nCaused by: java.lang.AssertionError: private\n    ... 2 more"))
+    sample, = marketplace.collect(1, "secret", ("org.plugin",))
+    assert sample["cause"] == "java.lang.AssertionError"
+    assert sample["frames"] == ["org.plugin.Main$1.load", "org.plugin.Controller.start"]
+    assert sample["missing"] == ""
+
+
+@pytest.mark.parametrize("prefixes", [(), ("org.plugin",)])
+def test_diagnosis_only(network, prefixes):
+    network[1].append(Response(TRACE.replace("org.plugin.Main", "org.other.Main") if prefixes else TRACE))
+    result, = marketplace.collect(1, "secret", prefixes)
+    assert result["frames"] == (["org.plugin.Controller.start"] if prefixes else [])
+
+
+@pytest.mark.parametrize("url", [
+    URL.replace("https", "http"), URL.replace(".com", ".com.evil.test"),
+    URL.replace("bucket", "user@bucket"), URL.split("?")[0], "https://example.org/private",
+])
+@pytest.mark.parametrize("endpoint", [0, 2])
+def test_reject_redirect(network, url, endpoint):
+    calls, responses = network
+    responses.insert(endpoint, Response(location=url, status=307))
+    with pytest.raises(RuntimeError):
+        marketplace.collect(1, "secret", ())
+    assert len(calls) == endpoint + 1
+
+
+@pytest.mark.parametrize("body", [
+    "private", "{}", "[true]", json.dumps([ROW]),
+    json.dumps([group(ROW), dict(group(ROW), title=None)]),
+    json.dumps([dict(group(ROW), reportCount=True)]),
+    json.dumps([dict(group(ROW, ROW), reportCount=1)]),
+    json.dumps([dict(group(ROW), reports={})]),
+    json.dumps([dict(group(ROW), reports=[])]),
+    json.dumps([group()] * 1001),
+    json.dumps([group(*([ROW] * 500)), group(*([ROW] * 501))]),
+])
+def test_bad_listing(network, body):
+    calls, responses = network
+    responses[0] = Response(body)
+    with pytest.raises(RuntimeError) as error:
+        marketplace.collect(1, "secret", ())
+    assert len(calls) <= 2
+    assert error.value.__context__ is None
+    assert "private" not in str(error.value)
+
+
+@pytest.mark.parametrize("response", [
+    Response("private", status=403), Response("<html>private</html>"), Response("private.example"),
+    Response(TRACE + "x" * marketplace._LIMIT), Response(location=URL, status=302),
+])
+def test_bad_trace(network, response):
+    calls, responses = network
+    responses.extend([Response(location=URL, status=302), response])
+    with pytest.raises(RuntimeError):
+        marketplace.collect(1, "secret", ())
+    assert len(calls) == 4
+
+
+@pytest.mark.parametrize("groups,resolved", [
+    ([], []), ([group(ROW)], ["private title"]), ([dict(group(ROW), reportCount=4)], ["private title"]),
+])
+def test_no_unresolved_reports(network, groups, resolved, capsys):
+    calls, responses = network
+    responses[:] = [Response(json.dumps(groups)), Response(json.dumps(resolved))]
+    assert marketplace.collect(1, "secret", (), on_skipped=pytest.fail) == []
+    assert len(calls) == 2
+    assert not capsys.readouterr().out
+
+
+def test_truncated_listing_signals_partial_without_misclassifying_missing_reports(network, capsys):
+    _, responses = network
+    responses[0] = Response(json.dumps([dict(group(ROW), reportCount=4)]))
+    responses.append(Response(TRACE))
+    skipped = []
+    assert len(marketplace.collect(1, "secret", ("org.plugin",), on_skipped=skipped.append)) == 1
+    assert skipped == [3]
+    assert capsys.readouterr().out == "::warning::Marketplace exception index omitted 3 reports\n"
+
+
+@pytest.mark.parametrize("resolved", ["{}", "[1]", '[{"title":"private"}]', '[""]'])
+def test_reject_non_title_resolution(network, resolved):
+    calls, responses = network
+    responses[1] = Response(resolved)
+    with pytest.raises(RuntimeError):
+        marketplace.collect(1, "secret", ())
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("bad", [
+    None, {}, dict(ROW, id="../private"), dict(ROW, id=int(REPORT)), dict(ROW, id=str(2**63)),
+    dict(ROW, timestamp=False), dict(ROW, pluginVersion="1\nprivate"), dict(ROW, appBuild=None),
+    dict(ROW, appBuild="263.1234.5"),
+])
+def test_all_invalid_reports_fail_without_trace_fetch(network, bad):
+    calls, responses = network
+    responses[0] = Response(json.dumps([group(bad)]))
+    with pytest.raises(RuntimeError):
+        marketplace.collect(1, "secret", (), on_skipped=pytest.fail)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("bad_trace", ["private", b"\xff", "x" * (marketplace._LIMIT + 1)],
+                         ids=["invalid", "encoding", "oversized"])
+def test_partial_poll_only_warns_with_count(network, capsys, bad_trace):
+    calls, responses = network
+    responses[0] = Response(json.dumps([group(None, dict(ROW, id="7")), group(ROW, title="other")]))
+    responses.extend([Response(bad_trace), Response(TRACE)])
+    skipped = []
+    sample, = marketplace.collect(1, "secret", ("org.plugin",), on_skipped=skipped.append)
+    assert skipped == [2]
+    assert len(calls) == 4
+    assert sample["report"] == hashlib.sha256(REPORT.encode()).hexdigest()
+    assert "private" not in str(sample) and REPORT not in str(sample)
+    assert capsys.readouterr() == ("::warning::Skipped 2 malformed Marketplace exception reports\n", "")
+
+
+@pytest.mark.parametrize("failure", [
+    Response("private", status=401), Response("private", status=503),
+    Response(location="https://private.invalid", status=301),
+])
+def test_transport_failure_after_success_is_fatal(network, capsys, failure):
+    _, responses = network
+    responses[0] = Response(json.dumps([group(ROW, dict(ROW, id="2"))]))
+    responses.extend([Response(TRACE), failure])
+    with pytest.raises(RuntimeError) as error:
+        marketplace.collect(1, "secret", (), on_skipped=pytest.fail)
+    assert error.value.__context__ is None
+    assert str(error.value) == "Marketplace exception collection failed"
+    assert capsys.readouterr() == ("", "")

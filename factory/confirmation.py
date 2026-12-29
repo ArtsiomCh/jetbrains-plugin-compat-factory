@@ -107,8 +107,14 @@ def _candidate(raw, out, record, repo):
         if fingerprint(progress) != fingerprint(r) or fingerprint(saved) != fingerprint(dict(r, trusted=False)):
             raise ValueError
     context = _context()
-    for start, end in ((record["head"], reviewed), (reviewed, out.sha)):
-        sh_stdout(["git", "merge-base", "--is-ancestor", start, end], cwd=repo)
+    if state.get("exception"):
+        # Revisions are siblings. The private review ref never becomes part of the push.
+        if sh_stdout(["git", "rev-parse", publish.REVIEW_REF], cwd=repo).strip() != reviewed:
+            raise ValueError
+        publish.check_exception_commit(repo, record["base_sha"], reviewed)
+    else:
+        for start, end in ((record["head"], reviewed), (reviewed, out.sha)):
+            sh_stdout(["git", "merge-base", "--is-ancestor", start, end], cwd=repo)
     original = _diff(repo, record["base_sha"], reviewed)
     full = _diff(repo, record["base_sha"], out.sha)
     revision = _diff(repo, reviewed, out.sha)
@@ -153,7 +159,7 @@ def apply_receipt(raw, out, record, repo, receipt):
         digest, *_ = _candidate(raw, candidate, record, repo)
         if receipt != json.dumps(dict(digest=digest, confirmed=True), separators=(",", ":")):
             return out
-    except (KeyError, ValueError, TypeError, AttributeError, OSError, RuntimeError, RecursionError):
+    except (KeyError, ValueError, TypeError, AttributeError, OSError, RuntimeError, RecursionError, publish.Refused):
         return out
     body = out.body.removeprefix(publish.DRAFT_HEADER.format(publish.CONFIRMATION_HOLD))
     body = body.replace("**Commits after the review** (no reviewer saw them):", "**Commits after the review**:", 1)

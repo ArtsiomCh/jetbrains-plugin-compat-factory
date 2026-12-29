@@ -107,6 +107,8 @@ def _choose(session, checked_boundary: Callable[[], Boundary], before: Boundary,
     summary = json.dumps({"after": before.completed, "allowed": choices,
                           "build_ok": before.state["build_ok"] is True,
                           "blocking": has_blocking(before.state["problems"])})
+    if before.state.get("exception"):
+        summary += " Investigate a runtime exception even when baseline verification is clean."
     # Session.turn prepends compact_state only on a fresh start. Resumes need current facts too.
     turn = session.turn("Choose one allowed action. For escalate, set reason to exactly one of "
                         + ", ".join(ESCALATION_REASONS) + ". Otherwise give a short reason (1-500 characters). "

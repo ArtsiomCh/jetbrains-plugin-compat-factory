@@ -10,6 +10,9 @@ name: IDE compatibility factory, one plugin
 on:
   workflow_call:
     inputs:
+      exception:
+        type: string
+        default: ""
       repo:
         type: string
         required: true
@@ -269,9 +272,9 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ inputs.owner }}
           repositories: ${{ inputs.name }}
-          permission-contents: write
-          permission-pull-requests: write
-          permission-issues: write
+          permission-contents: ${{ inputs.exception != '' && 'read' || 'write' }}
+          permission-pull-requests: ${{ inputs.exception != '' && 'read' || 'write' }}
+          permission-issues: ${{ inputs.exception != '' && 'read' || 'write' }}
 
       # As in codex-login.
       - name: Fetch the factory
@@ -318,6 +321,7 @@ jobs:
           ALSO_FIX: ${{ inputs.also_fix }}
           VERIFY_ONLY: ${{ inputs.verify_only }}
           EVENT: ${{ github.event_name }}
+          FACTORY_EXCEPTION: ${{ inputs.exception }}
         run: |
           [[ "$CHANNEL" =~ ^(release|eap)$ ]] || { echo "::error::channel must be release or eap"; exit 1; }
           [[ -z "$TARGET_BUILD" || "$TARGET_BUILD" =~ ^[0-9]+(\.[0-9]+)+$ ]] || {
@@ -336,6 +340,7 @@ jobs:
           if [ "$VERIFY_ONLY" = true ]; then ARGS+=(--verify-only)
           # A paused draft, when there is no new build: nightly once its limit has reset, a manual run
           # without inputs at once.
+          elif [ -n "$FACTORY_EXCEPTION" ]; then :
           elif [ "$EVENT" = schedule ]; then ARGS+=(--paused due)
           elif [ -z "$TARGET_BUILD" ] && [ -z "$ALSO_FIX" ]; then ARGS+=(--paused any)
           fi
@@ -552,7 +557,7 @@ jobs:
 
       # Bounded inside by quota.PROBE_TIMEOUT and selfeval.TIMEOUT (7 min); the step's timeout adds slack.
       - name: Evaluate the run
-        if: ${{ !cancelled() && !inputs.verify_only }}
+        if: ${{ !cancelled() && !inputs.verify_only && inputs.exception == '' }}
         continue-on-error: true
         timeout-minutes: 10
         env:
@@ -718,8 +723,88 @@ jobs:
           python -I -m factory.confirmation --intent "$intent" --prep "$(dirname "$record")" \
             --bundle "$intent.bundle" --repo "$RUNNER_TEMP/confirm/plugin"
 
+  regression:
+    needs: [prepare, compute]
+    if: >-
+      ${{ !cancelled() && inputs.exception != '' && needs.prepare.result == 'success'
+      && needs.compute.result == 'success' && needs.compute.outputs.status == 'publish_pending'
+      && needs.prepare.outputs.prep_artifact != '' && needs.compute.outputs.out_artifact != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions: {}
+    outputs:
+      receipt: ${{ steps.check.outputs.receipt }}
+    steps:
+      - name: Validate artifact IDs
+        env:
+          PREP_ID: ${{ needs.prepare.outputs.prep_artifact }}
+          OUT_ID: ${{ needs.compute.outputs.out_artifact }}
+        run: |
+          [[ "$PREP_ID" =~ ^[1-9][0-9]*$ && "$OUT_ID" =~ ^[1-9][0-9]*$ && "$PREP_ID" != "$OUT_ID" ]]
+
+      # As in codex-login.
+      - name: Fetch the factory
+        env:
+          REPO: ${{ job.workflow_repository }}
+          SHA: ${{ job.workflow_sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::no workflow repository and commit to fetch the factory from"; exit 1; }
+          git init -q .factory
+          for try in 1 2 3; do
+            git -C .factory fetch -q --no-tags --depth 1 "https://github.com/$REPO" "$SHA" && break
+            [ "$try" = 3 ] && { echo "::error::couldn't fetch $SHA from $REPO"; exit 1; }
+            sleep $((try * 10))
+          done
+          git -C .factory -c advice.detachedHead=false checkout -q "$SHA"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # As in compat-factory.yml's plugins job.
+      - run: |
+          pip install --require-hashes --only-binary :all: -r .factory/requirements.lock
+          pip install --no-deps --no-build-isolation ./.factory
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.prep_artifact }}
+          path: ${{ runner.temp }}/prep-dl
+
+      # Untrusted, kept apart from the factory's code. compute's id only picks which artifact of the run
+      # regression checks.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.compute.outputs.out_artifact }}
+          path: ${{ runner.temp }}/untrusted
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Check matching regression
+        id: check
+        env:
+          PREP_SHA: ${{ needs.prepare.outputs.prep_sha }}
+        run: |
+          one() { mapfile -d '' -t found < <(find "$1" -type f -name "$2" -print0)
+            [ "${#found[@]}" = 1 ] || { echo "::error::expected one $2 in the artifact" >&2; exit 1; }
+            printf '%s' "${found[0]}"; }
+          record=$(one "$RUNNER_TEMP/prep-dl" prep.json)
+          echo "$PREP_SHA  $record" | sha256sum -c --quiet
+          intent=$(one "$RUNNER_TEMP/untrusted" publish-intent.json)
+          python -I -m factory.regression --intent "$intent" --prep "$(dirname "$record")" \
+            --bundle "$intent.bundle" --repo "$RUNNER_TEMP/regression/plugin"
+
   publish:
-    needs: [prepare, compute, confirm]
+    needs: [prepare, compute, confirm, regression]
     # compute's outputs are untrusted: they only decide whether to try; run.py publish checks the write.
     # An empty id would download every artifact of the run.
     if: >-
@@ -798,6 +883,7 @@ jobs:
           PREP_SHA: ${{ needs.prepare.outputs.prep_sha }}
           FACTORY_WORKFLOW_SHA: ${{ job.workflow_sha }}
           FACTORY_CONFIRMATION: ${{ needs.confirm.result == 'success' && needs.confirm.outputs.receipt || '' }}
+          FACTORY_REGRESSION: ${{ needs.regression.result == 'success' && needs.regression.outputs.receipt || '' }}
         run: |
           # The artifact's directory layout is download-artifact's; find the file instead of assuming it.
           one() { mapfile -t found < <(find "$1" -type f -name "$2"); [ "${#found[@]}" = 1 ] || {
@@ -813,7 +899,7 @@ jobs:
             --bundle "$intent.bundle" --repo "$RUNNER_TEMP/publish/plugin"
 
       - name: Notify the maintainer
-        if: steps.publish.outputs.pr_url != ''
+        if: steps.publish.outputs.pr_url != '' && inputs.exception == ''
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           PLUGIN_REPO: ${{ inputs.repo }}

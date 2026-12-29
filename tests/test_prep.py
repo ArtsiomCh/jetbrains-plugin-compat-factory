@@ -2,12 +2,13 @@
 repository rebuilt from the bundle. Real git with a bare remote stands in for GitHub; gh is stubbed."""
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 import run
-from factory import agents, limits, nodes, pause, prep, publish, repo_ops, snapshots
+from factory import agents, exceptions, limits, marketplace, nodes, pause, prep, publish, repo_ops, snapshots
 from factory.repo_ops import sh
 
 
@@ -43,6 +44,167 @@ def main(monkeypatch, *argv) -> int:
 
 
 TARGET = ["--target-build", "263.1", "--target-version", "2026.3"]
+
+
+def _release(checkout, version, subject):
+    (checkout / "build.gradle.kts").write_text(f'version = "{version}"\nideaVersion {{\n    version = "nested"\n}}\n')
+    git(checkout, "add", "-A")
+    git(checkout, "commit", "--allow-empty", "-qm", subject)
+    return git(checkout, "rev-parse", "HEAD")
+
+
+def test_release_candidates_and_peeled_tags(plugin):
+    checkout, _ = plugin
+    start = _release(checkout, "1.0", "initial")
+    first = _release(checkout, "1.1", "Release 1.1: first")
+    _release(checkout, "1.1", "Release 1.1: unchanged")
+    _release(checkout, "1.2", "Release 1.20: wrong version")
+    assert exceptions.releases(checkout)["1.1"] == (first, True)
+    assert "1.2" not in exceptions.releases(checkout)
+    _release(checkout, "1.1", "Release 1.1: duplicate")
+    assert "1.1" not in exceptions.releases(checkout)
+    git(checkout, "tag", "-a", "v1.1", "-m", "release", start)
+    assert exceptions.releases(checkout)["1.1"] == (start, False)
+    git(checkout, "tag", "1.1", first)
+    assert "1.1" not in exceptions.releases(checkout, first)
+
+
+@pytest.mark.parametrize("problem", ["", "affected", "current", "changed base"])
+def test_single_frame_needs_both_declarations_and_confirmed_history(plugin, monkeypatch, problem):
+    checkout, _ = plugin
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setattr(repo_ops, "branch_prs", lambda *args: [])
+    monkeypatch.setattr(exceptions, "release_version", lambda *args: "2026.3")
+    _release(checkout, "1.0", "initial")
+    source = checkout / "src/main/kotlin/org/plugin/Editor.kt"
+    source.parent.mkdir(parents=True)
+    declaration = "package org.plugin\nclass Editor { fun load() = 42 }\n"
+    fallback = declaration.replace("load()", "other()")
+    source.write_text(fallback if problem == "affected" else declaration)
+    sha = _release(checkout, "1.1", "Release 1.1: update")
+    source.write_text(fallback if problem == "current" else declaration)
+    _release(checkout, "1.1", "later changes")
+    if problem != "changed base":
+        git(checkout, "push", "-q", "origin", "main")
+    trace = "java.lang.NoClassDefFoundError: lib/Gone\n    at org.plugin.Editor.load(Editor.kt:2)"
+    row = dict(marketplace._diagnosis(trace, ("org.plugin",)), report="1", version="1.1", build="IU-263.1")
+    sample = exceptions.select(exceptions.clusters([row]), {}, set(), exceptions.releases(checkout))
+    state = exceptions.detect(sample, checkout)
+    if problem == "affected":
+        assert state["status"] == "already_handled"
+        assert state["history"] == ["No matching plugin source found in the affected release. Diagnosis only."]
+        return
+    assert state["exception"]["affected_sha"] == sha and state["exception"]["inferred"]
+    assert "inferred from history" in agents.build_fix_prompt(state)
+    result = nodes.prepare_worktree(dict(state, repo_path=str(checkout), base="main"))
+    if problem:
+        assert result["status"] == "diagnosis"
+        reason = ("Fetched base does not confirm the inferred release." if problem == "changed base"
+                  else "No matching source in the current plugin.")
+        assert result["history"] == [reason + " Diagnosis only."]
+    else:
+        assert result["exception"]["current"] == state["exception"]["sources"]
+
+
+def test_exception_prepare_compute_and_checked_publish(plugin, monkeypatch, tmp_path):
+    monkeypatch.setattr(exceptions, "release_version", lambda *args: "2026.3")
+    checkout, remote = plugin
+    source = "src/main/kotlin/org/plugin/Editor.kt"
+    file = checkout / source
+    file.parent.mkdir(parents=True)
+    file.write_text("package org.plugin\nclass Editor { fun load() = 42 }\n")
+    git(checkout, "add", source)
+    git(checkout, "commit", "-qm", "release")
+    git(checkout, "tag", "1.1")
+    git(checkout, "push", "-q", "origin", "main", "1.1")
+    monkeypatch.setattr(repo_ops, "branch_prs", lambda *args: [])
+    evidence = dict(build="IU-263.1", version="1.1", cause="java.lang.IllegalStateException",
+                    frames=["org.plugin.Editor.load", "org.plugin.Action.start"], missing="")
+    evidence["fingerprint"] = marketplace.fingerprint(evidence["cause"], "", evidence["frames"])
+    with monkeypatch.context() as context:
+        context.chdir(checkout.parent)
+        context.setenv("PLUGIN_REPO", "org/plugin")
+        context.setenv("GITHUB_OUTPUT", str(tmp_path / "inventory"))
+        context.setattr(exceptions, "github", lambda *args, **kwargs: [])
+        exceptions.inventory()
+        inventory = (tmp_path / "inventory").read_text()
+        assert 'packages=["org.plugin"]' in inventory and 'versions=["1.0","1.1"]' in inventory
+    monkeypatch.setenv("FACTORY_EXCEPTION", json.dumps(evidence))
+    out = tmp_path / "prep"
+    assert main(monkeypatch, "prepare", "--repo", checkout, "--base", "main", "--out", out) == 0
+    record = prep.read(out)
+    assert record["branch"] == "exception/" + evidence["fingerprint"]
+    assert record["state"]["exception"]["current"] == record["state"]["exception"]["sources"]
+    intent = tmp_path / "intent.json"
+    runner = run.Runner({})
+    run.seed(runner, record, out, tmp_path / "compute" / "plugin",
+             dict(auto_gate=True, intent_file=str(intent), limits=limits.initial()))
+    assert runner.step == "verify"
+
+    def coder(worktree, prompt, **kwargs):
+        wt = Path(worktree)
+        attempt = kwargs["attempt"]
+        (wt / source).write_text("private intermediate edit")
+        git(wt, "commit", "-qam", "private intermediate message")
+        value = 0 if attempt == 1 else 43
+        (wt / source).write_text(f"package org.plugin\nclass Editor {{ fun load() = {value} }}\n")
+        msg = next(word for word in prompt.split() if word.startswith(".factory-commit-msg-"))
+        (wt / msg).write_text(f"private subject {attempt}\n\nprivate details {attempt} {secret}" + "x" * 4100)
+        return agents.AgentRun(0, "", "", "", "", False)
+
+    secret = "test-secret-" * 3
+    monkeypatch.setenv("TEST_TOKEN", secret)
+    monkeypatch.setenv("FACTORY_AGENT_CMD", "test")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    monkeypatch.setattr(nodes, "platform_sources", lambda state: {})
+    monkeypatch.setattr(nodes, "run_coding_agent", coder)
+    monkeypatch.setattr(nodes, "verify", lambda state: dict(build_ok=state["attempts"] != 1, problems=[],
+                        has_changes=bool(state["attempts"]), verified_sha=git(state["worktree"], "rev-parse", "HEAD")))
+    monkeypatch.setattr(nodes, "review", lambda state: dict(review_trusted=True, reviewed_sha=state["verified_sha"],
+                        review=dict(reviews=[{"role": "required", "verdict": "approve"}], concerns=[])))
+    runner.run()
+    assert runner.state["status"] == publish.PENDING
+    rationale = runner.state["exception"]["rationale"]
+    assert len(rationale) <= 4000 and secret not in rationale
+    for attempt in (1, 2):
+        assert f"Attempt {attempt}\nprivate subject {attempt}" in rationale
+        assert f"private details {attempt}" in agents._review_prompt("diff", runner.state)
+        assert f"private details {attempt}" in (tmp_path / "summary").read_text(encoding="utf-8")
+    assert "private details" not in intent.read_text()
+    run.bundle_result(intent, Path(runner.state["repo_path"]))
+    rebuilt = tmp_path / "publish" / "plugin"
+    prep.materialize(record, out, rebuilt, None)
+    checked, lease = publish.checked(publish.load(intent), record, rebuilt, run.result_bundle(intent))
+    assert checked.draft and checked.branch == record["branch"] and not lease
+    assert git(rebuilt, "show", "-s", "--format=%P", checked.sha) == record["base_sha"]
+    assert git(rebuilt, "show", "-s", "--format=%B", checked.sha) == publish.EXCEPTION_MESSAGE
+    assert "load() = 43" in git(rebuilt, "show", f"{checked.sha}:{source}")
+    assert checked.sha == runner.state["reviewed_sha"] == runner.state["verified_sha"]
+    wt = Path(runner.state["worktree"])
+    tree = git(wt, "rev-parse", "HEAD^{tree}")
+    original = git(wt, "rev-parse", f"{record['base_sha']}:{source}")
+    for mode, oid in (("100755", original), ("120000", original), ("160000", checked.sha)):
+        git(wt, "update-index", "--cacheinfo", mode, oid, source)
+        bad = publish.exception_commit(wt, record["base_sha"], git(wt, "write-tree"), write=True)
+        assert not publish.exception_sources(wt, bad, record["base_sha"])
+        git(wt, "update-ref", "HEAD", bad)
+        forged = tmp_path / "unsafe.bundle"
+        git(wt, "bundle", "create", str(forged), f"refs/heads/{record['branch']}")
+        for draft in (False, True):
+            with pytest.raises(publish.Refused, match="production code"):
+                publish.checked(replace(publish.load(intent), sha=bad, draft=draft), record, rebuilt, forged)
+    for bad in (git(wt, "commit-tree", tree, "-p", record["base_sha"], "-m", "private"),
+                publish.exception_commit(wt, checked.sha, tree, write=True),
+                git(wt, "commit-tree", tree, "-p", record["base_sha"], "-p", checked.sha,
+                    "-m", publish.EXCEPTION_MESSAGE)):
+        git(wt, "update-ref", "HEAD", bad)
+        forged = tmp_path / "forged.bundle"
+        git(wt, "bundle", "create", str(forged), f"refs/heads/{record['branch']}")
+        for draft in (False, True):
+            with pytest.raises(publish.Refused, match="fixed metadata"):
+                publish.checked(replace(publish.load(intent), sha=bad, draft=draft), record, rebuilt, forged)
+    assert git(remote, "tag", "--list", "compat-checked/*") == ""
+    assert git(remote, "branch", "--list", "exception/*") == ""
 
 
 def paused_only(monkeypatch, pr):

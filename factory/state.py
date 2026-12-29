@@ -16,6 +16,7 @@ class Decision(TypedDict, total=False):
 
 
 class FactoryState(TypedDict):
+    exception: NotRequired[dict]
     # ---- input -------------------------------------------------------------
     repo_path: NotRequired[str]        # local checkout of the plugin repo ...
     repo_url: NotRequired[str]         # ... or a URL to clone (for hosted runtimes)

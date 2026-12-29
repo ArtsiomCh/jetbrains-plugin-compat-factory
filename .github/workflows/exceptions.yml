@@ -1,0 +1,185 @@
+name: Marketplace exceptions
+on:
+  workflow_call:
+    inputs:
+      marketplace_id:
+        type: string
+        required: true
+      repo:
+        type: string
+        required: true
+      owner:
+        type: string
+        required: true
+      name:
+        type: string
+        required: true
+      # Artifact names: repo without the "/".
+      key:
+        type: string
+        required: true
+    secrets:
+      APP_CLIENT_ID:
+        required: false
+      APP_PRIVATE_KEY:
+        required: false
+      CODEX_AUTH_JSON:
+        required: false
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+permissions: {}
+jobs:
+  inventory:
+    if: vars.FACTORY_HUB_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    environment:
+      name: factory-github
+      deployment: false
+    outputs:
+      packages: ${{ steps.inventory.outputs.packages }}
+      versions: ${{ steps.inventory.outputs.versions }}
+      handled: ${{ steps.inventory.outputs.handled }}
+    steps:
+      - name: Refuse a public hub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = private ] || {
+            echo "::error::The hub must run from a private repository (docs/design.md#ci-setup)"; exit 1; }
+      - name: Fetch the factory
+        env:
+          REPO: ${{ job.workflow_repository }}
+          SHA: ${{ job.workflow_sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::no workflow repository and commit to fetch the factory from"; exit 1; }
+          git init -q .factory
+          for try in 1 2 3; do
+            git -C .factory fetch -q --no-tags --depth 1 "https://github.com/$REPO" "$SHA" && break
+            [ "$try" = 3 ] && { echo "::error::couldn't fetch $SHA from $REPO"; exit 1; }
+            sleep $((try * 10))
+          done
+          git -C .factory -c advice.detachedHead=false checkout -q "$SHA"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ inputs.owner }}
+          repositories: ${{ inputs.name }}
+          permission-contents: read
+          permission-pull-requests: read
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.repo }}
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: plugin
+      - id: inventory
+        env:
+          PLUGIN_REPO: ${{ inputs.repo }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: PYTHONPATH="$PWD/.factory" python -P -m factory.exceptions inventory
+
+  retrieve:
+    needs: inventory
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    environment:
+      name: factory-marketplace
+      deployment: false
+    outputs:
+      groups: ${{ steps.collect.outputs.groups }}
+      skipped: ${{ steps.collect.outputs.skipped }}
+    steps:
+      - name: Fetch the factory
+        env:
+          REPO: ${{ job.workflow_repository }}
+          SHA: ${{ job.workflow_sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::no workflow repository and commit to fetch the factory from"; exit 1; }
+          git init -q .factory
+          for try in 1 2 3; do
+            git -C .factory fetch -q --no-tags --depth 1 "https://github.com/$REPO" "$SHA" && break
+            [ "$try" = 3 ] && { echo "::error::couldn't fetch $SHA from $REPO"; exit 1; }
+            sleep $((try * 10))
+          done
+          git -C .factory -c advice.detachedHead=false checkout -q "$SHA"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - id: collect
+        env:
+          PACKAGES: ${{ needs.inventory.outputs.packages }}
+          MARKETPLACE_ID: ${{ inputs.marketplace_id }}
+          MARKETPLACE_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
+        run: PYTHONPATH="$PWD/.factory" python -P -m factory.exceptions collect
+
+  track:
+    needs: [inventory, retrieve]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      exception: ${{ steps.track.outputs.exception }}
+    steps:
+      - name: Fetch the factory
+        env:
+          REPO: ${{ job.workflow_repository }}
+          SHA: ${{ job.workflow_sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::no workflow repository and commit to fetch the factory from"; exit 1; }
+          git init -q .factory
+          for try in 1 2 3; do
+            git -C .factory fetch -q --no-tags --depth 1 "https://github.com/$REPO" "$SHA" && break
+            [ "$try" = 3 ] && { echo "::error::couldn't fetch $SHA from $REPO"; exit 1; }
+            sleep $((try * 10))
+          done
+          git -C .factory -c advice.detachedHead=false checkout -q "$SHA"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - id: track
+        env:
+          PLUGIN_REPO: ${{ inputs.repo }}
+          MARKETPLACE_ID: ${{ inputs.marketplace_id }}
+          GROUPS_JSON: ${{ needs.retrieve.outputs.groups }}
+          SKIPPED: ${{ needs.retrieve.outputs.skipped }}
+          VERSIONS: ${{ needs.inventory.outputs.versions }}
+          HANDLED: ${{ needs.inventory.outputs.handled }}
+          GH_TOKEN: ${{ github.token }}
+        run: PYTHONPATH="$PWD/.factory" python -P -m factory.exceptions track
+
+  investigate:
+    needs: track
+    if: needs.track.outputs.exception != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/compat-plugin.yml
+    with:
+      repo: ${{ inputs.repo }}
+      owner: ${{ inputs.owner }}
+      name: ${{ inputs.name }}
+      key: exception-${{ inputs.key }}
+      exception: ${{ needs.track.outputs.exception }}
+    secrets:
+      APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

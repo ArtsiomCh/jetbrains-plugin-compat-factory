@@ -81,7 +81,8 @@ def _question(at: Boundary) -> str:
         "owed": {k: sum(c.get("kind") == k for c in concerns) for k in routes.CONCERN_KINDS}
                 if routes.owes_answer(state) else {},
     }
-    return ("What minimal compatibility repair and verification checks fit these facts? "
+    goal = "runtime exception investigation" if state.get("exception") else "compatibility repair"
+    return (f"What minimal {goal} and verification checks fit these facts? "
             "Use no tools. Give up to five objections and one to five checks, each 1-300 characters. "
             "Facts: " + json.dumps(facts))
 

@@ -192,7 +192,7 @@ def seed(runner, record: dict, prep_dir: Path, repo: Path, options: dict) -> Non
     prep.materialize(record, prep_dir, repo, wt)
     runner.state = {**state, **options, "repo_path": str(repo), "worktree": str(wt), "from_prep": True,
                     "history": [*state.get("history", []), f"Continued from the prepared run in {wt.name}"]}
-    runner.step = "bump_versions"
+    runner.step = "verify" if state.get("exception") else "bump_versions"
     runner.prepared()
 
 
@@ -212,7 +212,12 @@ def bundle_result(intent: Path, repo: Path) -> None:
     publishing job doesn't have. The whole branch, so the bundle needs nothing the publisher lacks."""
     written = publish.load(intent)
     if written.kind in ("pr", "resumed"):
-        sh(["git", "bundle", "create", str(result_bundle(intent).resolve()), f"refs/heads/{written.branch}"],
+        refs = [f"refs/heads/{written.branch}"]
+        if publish.EXCEPTION_BRANCH.fullmatch(written.branch) and written.evidence:
+            reviewed = written.evidence["round"]["sha"]
+            sh(["git", "update-ref", publish.REVIEW_REF, reviewed], cwd=repo, check=True)
+            refs.append(publish.REVIEW_REF)
+        sh(["git", "bundle", "create", str(result_bundle(intent).resolve()), *refs],
            cwd=repo, check=True, timeout=1800)
 
 
@@ -411,7 +416,12 @@ def main() -> int:
     if args.cmd == "prepare":
         # detect_target's run_id travels in the record: the continuing run's write is this run's.
         with snapshots.checkout_lock(args.repo):
-            prepare_run(target_input(args), Path(args.out), args.verify_only)
+            inp = target_input(args)
+            if raw := os.environ.get("FACTORY_EXCEPTION"):
+                if args.verify_only or args.also_fix or args.target_build or args.paused:
+                    ap.error("Exception preparation cannot use compatibility options")
+                inp["exception"] = json.loads(raw)
+            prepare_run(inp, Path(args.out), args.verify_only)
         return 0
     if args.cmd == "publish":
         publish_recorded(args.intent, Path(args.prep), Path(args.bundle), Path(args.repo))

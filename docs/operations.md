@@ -1,5 +1,57 @@
 # Operations
 
+## Marketplace exceptions
+
+1. Use an enabled **private** hub with Issues enabled and the normal App and AI environments.
+   Deploy only after a factory commit containing all three reusable workflows is on main.
+   Copy the caller and update all four pins together as described under [Bump pinned versions](#bump-pinned-versions).
+   The historical pin predates the new workflow and cannot run it.
+2. Create the hub environment `factory-marketplace`, restrict deployments to the trusted default
+   branch and repeat the step 5 branch-rule check with `factory-marketplace` before adding a
+   secret. Set its environment secret `MARKETPLACE_TOKEN` to the owner's Marketplace bearer
+   token. Keep it out of repository secrets, other environments, plugin repositories and logs.
+   Use the minimum access available and revoke it if exposed. The internal API and token
+   permissions may change. This flow never marks reports resolved.
+3. Opt in by adding the numeric Marketplace listing ID to the entry in the hub's `plugins.yml`.
+
+   ```yaml
+   plugins:
+     - repo: owner/plugin
+       exceptions:
+         marketplace_id: 12345
+     - repo: owner/compatibility-only
+   ```
+
+4. Dispatch with `exceptions_only` and optionally `plugin`. Leave build, cleanup, verify-only
+   and evaluation inputs unset. This can publish a PR. Scheduled runs check every opted-in
+   plugin serially after compatibility and evaluation. Normal manual dispatches skip exceptions.
+   Review the private job summaries, transcripts and the hub's bot-owned tracker issue.
+   The tracker stores counts and hashed report identifiers. Keep its JSON intact.
+   An attempted sample waits for a new eligible report or manual retry. Complete polls remove
+   obsolete groups and hashes. A partial poll reports missing or malformed rows and preserves
+   prior history. Check the private compute summary for the coder's claims and review concerns.
+   Closing or merging its PR suppresses further proposals. An existing branch without a PR
+   requires manual inspection. To disable polling, remove the entry's `exceptions` section.
+
+Use full IDEA Ultimate builds (`IU-`) and conventional Java/Kotlin sources under `src/main`.
+Prefer exact `VERSION` or `vVERSION` release tags. Conflicting tags block investigation.
+Without either tag, a unique first-parent `Release VERSION:` commit changing the literal
+root `build.gradle.kts` version can support a draft. Verify the distributed source revision
+before marking it ready. A named class-loading failure with only one owned frame requires
+one matching declaration in the reported owner in both revisions. Local preparation logs
+explain missing releases, source mismatches and changes after fetch. During detection,
+`already_handled` ends the graph for both a diagnosis and an existing PR. Check the log
+for which occurred. The release feed maps listed builds to installer
+versions. Unlisted builds use their build number. Other products and missing evidence stay private.
+The collector accepts at most
+1,000 listing entries. Oversize job outputs (100,000 characters) or tracker bodies (65,000)
+fail closed. For independent reproduction, add one new root `src/test/java` or `src/test/kotlin`
+file whose path matches the test class and which contains one test. The job runs Gradle
+`test --tests` in separate snapshots with fresh homes and a 20-minute limit each. It requires
+the same named test to fail on base with the matching class, plugin method and missing class
+if present, then pass on head. Unsupported layouts, symlinks or missing reports leave a draft.
+Review the code and regression manually before merging.
+
 ## Run locally
 
 ```bash
@@ -241,7 +293,7 @@ pending push reached the remote.
 
 Before cutover, inventory paused drafts and local checkpoints. Record the hub
 caller revision, schedule, enabled state and configuration. Check that `FACTORY_SHA`
-and both reusable workflow references (`compat-plugin.yml` and `compat-evaluate.yml`)
+and all three reusable workflow references (`compat-plugin.yml`, `compat-evaluate.yml` and `exceptions.yml`)
 agree on a full commit reachable from the factory default branch.
 
 1. Stop the hub. Clear `FACTORY_HUB_ENABLED`, prevent dispatches and reruns, and
@@ -266,7 +318,7 @@ agree on a full commit reachable from the factory default branch.
    reviewer confirmation. A failed, unavailable or unresolved recheck keeps the
    PR in draft.
 5. Keep the hub stopped until all pending writes and drafts are accounted for.
-   Advance all three pins together to the reviewed fix. The hub owner decides whether
+   Advance all four pins together to the reviewed fix. The hub owner decides whether
    to approve deployment and re-enable the hub. Verify the schedule and pins on the hub default branch
    and check that handed-over drafts remain unlabelled for pause and unchanged.
    On the first authorized run verify the revision and PR selection. Stop on a
@@ -307,10 +359,10 @@ An AI coding agent in your clone of this repository can do most steps with you: 
    cp .github/workflows/compat-factory.yml ../<hub>/.github/workflows/
    git -C ../<hub> add .github && git -C ../<hub> commit -m "Add the hub workflow" && git -C ../<hub> push
    ```
-   Leave its pin as it is: `FACTORY_SHA` and the run and evaluate jobs' `uses:` references name the same commit of this repository's main ([Bump pinned versions](#bump-pinned-versions) moves all three). Private, because OpenAI allows the ChatGPT login CI uses for Codex only in private repositories, and the run's artifacts (prepare's bundle, the transcripts) hold plugin source that anyone signed in could download from a public one. The workflow refuses to run in a public repository. It can't hide runs made before a change of visibility: delete the hub's workflow runs before making it anything but private.
+   Set `FACTORY_SHA` and the run, evaluate and exceptions jobs’ `uses:` references to the same reviewed commit on main ([Bump pinned versions](#bump-pinned-versions)). Private, because OpenAI allows the ChatGPT login CI uses for Codex only in private repositories, and the run's artifacts (prepare's bundle, the transcripts) hold plugin source that anyone signed in could download from a public one. The workflow refuses to run in a public repository. It can't hide runs made before a change of visibility: delete the hub's workflow runs before making it anything but private.
 2. **A GitHub App** (Settings > Developer settings > GitHub Apps > New). Any unique name; the Homepage URL is required but unused, so the hub's URL will do. No webhook (untick Active). Repository permissions: Contents, Pull requests and Issues read/write, Environments read/write, Metadata read; no Workflows. An App has one set of permissions for all its installations, so each job narrows its token: prepare and publish to contents, pull requests and issues on one plugin repo, codex-login to environments on the hub. "Where can this GitHub App be installed": "Only on this account" when the hub and every plugin repo belong to one account; "Any account" when a plugin repo belongs to another (an organisation's), which then needs its own installation. Generate a private key, and note the App's Client ID (it starts with `Iv`; the numeric App ID next to it isn't used).
 3. **Install the App** on "Only select repositories": the hub and each plugin repo, once per account.
-4. **Two environments** in the hub (Settings > Environments), `factory-github` and `factory-ai`, each with Deployment branches and tags set to "Selected branches and tags" and only the default branch, by its exact name.
+4. **Required environments** in the hub (Settings > Environments) are `factory-github` and `factory-ai`, each with Deployment branches and tags set to "Selected branches and tags" and only the default branch, by its exact name. [Marketplace exceptions](#marketplace-exceptions) require a separate third environment with the same branch restriction.
 5. **Check the branch rule** before any secret goes in. Push a throwaway branch that adds this as `.github/workflows/canary.yml`. Both jobs must fail with "due to environment protection rules" (in the run's annotations; the jobs have no log), not with any other error. Then delete the branch. GitHub documents environments in private repositories for paid plans; on a plan where the rule doesn't hold, every branch's workflows could read the App key. If either job runs and prints its line, stop: don't add the secrets on this plan.
    ```yaml
    on: push
@@ -399,7 +451,7 @@ Run them in the factory checkout, with its venv active. `upload` checks the logi
 ## Bump pinned versions
 
 CI runs only pinned code ([design](design.md#ci-setup)).
-- **The factory, in a hub:** copy `compat-factory.yml` from this repository's main into the hub again, keeping your own `cron` if you changed it. Check `FACTORY_SHA` and both `uses:` references (`compat-plugin.yml` and `compat-evaluate.yml`) against the same full commit. Review inputs, secrets and action pins too. The plugins job refuses a `FACTORY_SHA` that isn't on this repository's default branch or a `uses:` pin that differs from it.
+- **The factory, in a hub:** copy `compat-factory.yml` from this repository's main into the hub again, keeping your own `cron` if you changed it. Check `FACTORY_SHA` and all three `uses:` references (`compat-plugin.yml`, `compat-evaluate.yml` and `exceptions.yml`) against the same full commit. Review inputs, secrets and action pins too. The plugins job refuses a `FACTORY_SHA` that isn't on this repository's default branch or a `uses:` pin that differs from it.
 - **Actions:** merge Dependabot's PRs; each keeps the SHA and its version comment together.
 - **Agent CLIs:** change the version in `compat-plugin.yml` and `compat-evaluate.yml` together, then check the coder, reviewer and evaluator flags and test fresh and resumed structured turns in [sessions.py](../factory/orchestration/sessions.py).
 - **Python packages:** after changing `pyproject.toml`'s dependencies, or to take updates, regenerate the lock and run the tests against it:

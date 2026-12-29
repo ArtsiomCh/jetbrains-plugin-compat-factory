@@ -11,6 +11,10 @@ on:
     - cron: "17 22 * * *"
   workflow_dispatch:
     inputs:
+      exceptions_only:
+        description: Check Marketplace exceptions only, for opted-in plugins
+        type: boolean
+        default: false
       agent:
         description: Coder (vendor:model:effort), blank uses the repository setting
         type: string
@@ -67,8 +71,9 @@ jobs:
       contents: read
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
+      exceptions: ${{ steps.exceptions.outputs.matrix }}
       agents: ${{ steps.providers.outputs.agents }}
-    # The factory this hub runs. Change both together with the run job's `uses:` below, to a commit of
+    # The factory this hub runs. Change together with all three reusable workflow pins, to a commit of
     # FACTORY_REPO's default branch (docs/operations.md, "Bump pinned versions").
     env:
       FACTORY_REPO: ArtsiomCh/jetbrains-plugin-compat-factory
@@ -97,6 +102,8 @@ jobs:
           [[ "$FACTORY_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$FACTORY_SHA" =~ ^[0-9a-f]{40}$ ]] || {
             echo "::error::FACTORY_REPO must be owner/name and FACTORY_SHA a full commit id"; exit 1; }
           wf=${GITHUB_WORKFLOW_REF#*/*/}
+          grep -qF "uses: $FACTORY_REPO/.github/workflows/exceptions.yml@$FACTORY_SHA" "${wf%@*}" || {
+            echo "::error::the exceptions job must use the same factory commit"; exit 1; }
           grep -qF "uses: $FACTORY_REPO/.github/workflows/compat-plugin.yml@$FACTORY_SHA" "${wf%@*}" || {
             echo "::error::the run job's uses: must name $FACTORY_REPO at $FACTORY_SHA"; exit 1; }
           grep -qF "uses: $FACTORY_REPO/.github/workflows/compat-evaluate.yml@$FACTORY_SHA" "${wf%@*}" || {
@@ -145,9 +152,19 @@ jobs:
           PLUGIN: ${{ inputs.plugin }}
         run: python -I -m factory.hub matrix plugins.yml "$PLUGIN"
 
+      - name: Opted-in Marketplace plugins
+        id: exceptions
+        if: github.event_name == 'schedule' || inputs.exceptions_only
+        env:
+          PLUGIN: ${{ inputs.plugin }}
+          CONFLICT: ${{ inputs.exceptions_only && (inputs.verify_only || inputs.evaluate_only || inputs.also_fix != '' || inputs.target_build != '') }}
+        run: |
+          [ "$CONFLICT" != true ] || { echo "::error::Incompatible exception inputs"; exit 1; }
+          python -I -m factory.hub exceptions plugins.yml "$PLUGIN"
+
   run:
     needs: plugins
-    if: ${{ !inputs.evaluate_only }}
+    if: ${{ !inputs.evaluate_only && !inputs.exceptions_only }}
     strategy:
       matrix: ${{ fromJSON(needs.plugins.outputs.matrix) }}
       # One plugin at a time: they share the Codex login and the AI usage limits.
@@ -181,7 +198,7 @@ jobs:
     # evaluate_only), after run so they never share the Codex login or AI quota at once.
     if: >-
       ${{ !cancelled() && needs.plugins.result == 'success' && !inputs.verify_only
-      && vars.FACTORY_SELF_EVAL != 'off' }}
+      && !inputs.exceptions_only && vars.FACTORY_SELF_EVAL != 'off' }}
     strategy:
       matrix: ${{ fromJSON(needs.plugins.outputs.matrix) }}
       max-parallel: 1
@@ -196,6 +213,31 @@ jobs:
       owner: ${{ matrix.owner }}
       name: ${{ matrix.name }}
       key: ${{ matrix.key }}
+    secrets:
+      APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      CODEX_AUTH_JSON: ${{ fromJSON(needs.plugins.outputs.agents).codex && secrets.CODEX_AUTH_JSON || '' }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ fromJSON(needs.plugins.outputs.agents).claude && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+
+  exceptions:
+    needs: [plugins, run, evaluate]
+    if: >-
+      ${{ !cancelled() && needs.plugins.result == 'success' && needs.plugins.outputs.exceptions != ''
+      && (github.event_name == 'schedule' || inputs.exceptions_only) }}
+    strategy:
+      matrix: ${{ fromJSON(needs.plugins.outputs.exceptions) }}
+      max-parallel: 1
+      fail-fast: false
+    permissions:
+      contents: read
+      issues: write
+    uses: ArtsiomCh/jetbrains-plugin-compat-factory/.github/workflows/exceptions.yml@3cd938090fba07c0bdd4f2ad5a797c06c9acd52c
+    with:
+      repo: ${{ matrix.repo }}
+      owner: ${{ matrix.owner }}
+      name: ${{ matrix.name }}
+      key: ${{ matrix.key }}
+      marketplace_id: ${{ matrix.marketplace_id }}
     secrets:
       APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

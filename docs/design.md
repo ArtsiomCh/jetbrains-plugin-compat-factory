@@ -4,6 +4,61 @@ How the factory works now and why, by topic. Edit it in place when behaviour cha
 current rules, not their history. How the code is laid out: [architecture.md](architecture.md). The
 prompts: [prompts.md](prompts.md). Running it: [operations.md](operations.md).
 
+## Marketplace exception policy
+
+The owner token can be broader than this task. Only the trusted retrieval step reads it, using
+GET on the selected plugin's reports, resolved titles and trace endpoints. The index is an array
+of groups with `title`, `reportCount` and `reports`. Each report supplies a decimal string `id`,
+`appBuild`, `pluginVersion` and `timestamp`. Match the `/resolved` array of title strings in memory
+and discard the titles. Index and trace requests may each redirect once to a signed HTTPS S3
+address with no Authorization header. Responses are capped at 4 MiB each. Reject unexpected
+group shapes or transport errors without printing response content. No title, raw trace,
+report message, comment, signed URL or report ID leaves retrieval. The private hub receives
+hashed IDs and a bounded projection of version, build, class names and methods. Treat that
+projection and both sets of source excerpts as untrusted data in model prompts.
+
+The fingerprint hashes the deepest cause, missing class where relevant and up to five plugin
+frames with anonymous numeric suffixes normalized. Both collection and regression matching
+ignore suppressed branches and expand shared Java frame suffixes before filtering by owner.
+File locations and versions do not split groups. Require a full IDEA Ultimate build (`IU-`),
+overlapping source evidence and two owned frames. A named `NoClassDefFoundError` or
+`ClassNotFoundException` can use one owned frame if its declaration is found in both revisions.
+Require a unique match in the reported class and nested owners or the matching Kotlin file
+facade. Reject ambiguous overloads and declarations whose scope cannot be established.
+Normalize slash-separated class names and discard the entire `PluginClassLoader(...)` suffix
+after a valid dotted class name in a `ClassNotFoundException`. Reject conflicting names.
+
+Prefer exact `VERSION` or `vVERSION` tags that peel to a single commit. Only when both are absent,
+accept one first-parent `Release VERSION:` commit changing the root `build.gradle.kts` literal
+version from a different literal. Check both files for one top-level assignment, ignoring
+comments, quoted examples and nested blocks. Recheck inference against the fetched base. That commit
+may differ from the distributed artifact, so inferred proposals stay in draft even with
+a matching regression receipt. The hub records selection before compute so retries cannot
+consume the same budget every night. Select an unseen eligible sample first and record only
+the hashes belonging to that sample. Complete polls prune obsolete groups and hashes. If
+reports are malformed or the index lists fewer rows than advertised, retain prior history.
+Fail if all returned unresolved reports are malformed, a nonempty group has no rows or a
+group contains more rows than advertised. Mark exhausted groups attempted on the next poll.
+New groups precede repeated groups. An existing PR in
+any state ends investigation for that fingerprint. No Marketplace mutations or plugin writes
+for inconclusive diagnoses.
+
+Only a reviewed, verified production change limited to Java or Kotlin source and tests can
+reach an `exception/<sha256>` PR. No version widening, checked tags, pause state, retro,
+compatibility provenance or automatic merge. Recheck guards for drafts too. Replace all
+compute-supplied PR prose with fixed text. Check both Git modes for every changed path and
+require a production blob change. Reject symlinks and submodules even in tests. Keep the
+coder's bounded, redacted rationale as an untrusted claim for reviewers and the private job
+summary, which also includes review concerns. Each attempt produces a single commit directly on
+the prepared base, with a fixed identity, message and the base timestamp. Recompute its ID
+from the final tree and prepared base before accepting even a draft. Only the private bundle
+retains the earlier reviewed revision for confirmation. Existing review holds and confirmation rules still
+apply. A separate runner with no App, Marketplace or AI login tests the added regression
+against base and head. Its successful receipt must match the prepared operation, fingerprint
+and both commit IDs. A missing, stale or failed check keeps the PR in draft. As elsewhere,
+repository-controlled builds can lie about results and compute can omit findings. Human review
+remains essential.
+
 ## Principles
 
 - **Deterministic work stays deterministic.** Version bumps, verifier parsing, routing and the guards are
@@ -700,7 +755,8 @@ a public repository's artifacts and the Codex login policy (below) rule it out. 
   no publisher credentials and no plugin execution. It returns a receipt by job output.
   Everything compute leaves is untrusted. Publish rebuilds the write from prepare's
   record and checks the receipt separately. Verify-only skips confirm and gives compute no AI login.
-- **Secrets** live in the two environments, each limited to the default branch by a custom branch policy, so
+- **Secrets** live in `factory-github`, `factory-ai` and, for exception polling only, `factory-marketplace`.
+  The Marketplace token lives only in that environment. Each is limited to the default branch by a custom branch policy, so
   a workflow run from any other branch can't read them; the jobs use `deployment: false`, which keeps the
   branch rule without listing runs under Deployments. Environment secrets are read when each job starts, not
   once per run, so a queued run doesn't start with a refresh token already spent. Both behaviours are

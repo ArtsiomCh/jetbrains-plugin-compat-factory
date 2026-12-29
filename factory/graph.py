@@ -101,7 +101,7 @@ class Runner:
                                f"found {base or 'missing'}")
         # The disposable build's timeout path can only park a commit or end.
         # The bundle reads the branch ref, never the index or verifier leftovers.
-        ending = self.state.get("out_of_time") and self.step in ("pause", "hand_over", "out_of_time")
+        ending = self.state.get("out_of_time") and self.step in ("pause", "hand_over", "out_of_time", "diagnosis")
         parking = self.state.get("from_prep") and self.state.get("intent_file") and (timed_out or ending)
         if not parking and not allow_edits and worktree_edits(wt):
             differences.append("expected a clean worktree, found edits (inspect git status)")
@@ -204,6 +204,9 @@ class Runner:
                 raise SetupError(str(e)) from e
         while self.step != "end":
             name = self.step
+            if self.state.get("exception") and name in ("pause", "hand_over", "escalate", "no_changes",
+                                                        "agent_unavailable", "out_of_time", "cleanup_done"):
+                self.step = name = "diagnosis"
             if active and "coordination" not in self.state and name != "detect_target":
                 self.state["coordination"] = {"inherited_hold": self.state["limits"]["hold"]}
                 runtime.reconcile_hold(self.state, self.head)

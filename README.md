@@ -7,6 +7,10 @@ build on a channel, it widens `pluginUntilBuild` if needed, builds, runs the tes
 when something breaks, has a coding agent fix it. Reviewers run one full round and can check reported fixes once. The result is a PR that a
 human merges, or, when nothing needed changing, a tag that records the build as checked.
 
+The same private hub can also [check Marketplace exceptions](docs/operations.md#marketplace-exceptions)
+for selected plugins after the nightly compatibility runs. It keeps inconclusive diagnoses private.
+A reviewed fix needs independent reproduction before the factory can open it ready for human review.
+
 ## See it work
 
 The first public example is [paparazzi-plugin PR 1](https://github.com/ArtsiomCh/paparazzi-plugin/pull/1), "Compatibility
@@ -29,7 +33,7 @@ The design question is not "can an agent fix this" but "what is each party allow
 | **Reviewers** (Claude Code or Codex, one required and one optional) | approve or raise concerns in independent, blind sessions. The coder answers each concern | read-only tools in a clean checkout of the branch |
 | **Confirm**, a separate job | ask a fresh reviewer once whether the reported fixes resolve the findings on the exact commit | AI credentials only, no plugin execution. Findings omitted by compute remain undetectable |
 | **Hard guards**, plain Python | reject the diff outright: since-build or `failureLevel` changes, CI or agent-config edits, removed or disabled tests | nothing a model says: when they fail, no model review runs, and publishing checks them again outside the agents' job. They are line checks, so they catch the obvious cases and the reviewer covers the rest |
-| **Publish**, a separate job | push the recorded commit to a `compat/` or `compat-cleanup/` branch, open or update its PR, or push a `compat-checked/` tag | runs no plugin code, and refuses any other ref before any remote write. Its token could write more: that rule is the factory's, since private repos on GitHub Free have no branch protection |
+| **Publish**, a separate job | push the recorded commit to a `compat/`, `compat-cleanup/` or opted-in `exception/` branch, open or update its PR, or push a `compat-checked/` tag | runs no plugin code, and refuses any other ref before any remote write. Its token could write more: that rule is the factory's, since private repos on GitHub Free have no branch protection |
 | **The maintainer** | the merge; in a local run, also approve or send the fix back with a note | nothing: the factory never merges or pushes to the default branch |
 
 The agents run on subscription logins, not API keys, and are judged on the platform's intent, not
@@ -66,7 +70,7 @@ through a GitHub App. **Prepare** selects work, **compute** runs plugin code and
 repository token, **confirm** checks eligible claims and **publish** independently checks the receipt
 before clearing a review hold. Unresolved correctness or compatibility findings keep the PR in draft.
 A hub is a private
-repository holding only the hub workflow and its `plugins.yml`; it pins the plugin and closed PR evaluation workflows
+repository holding only the hub workflow and its `plugins.yml`; it pins the plugin, exception and closed PR evaluation workflows
 to the same commit as `FACTORY_SHA` on this repository's main. Private, because its run artifacts hold the
 coder's transcripts of private plugin code, and Codex's ChatGPT login is allowed only in private
 repositories. In this repository the hub workflow is disabled, and it runs nowhere unless the
@@ -115,7 +119,7 @@ Orchestration runs on `start` and `resume` except for verify-only runs. It defau
 coder. With a custom coder command, select a logged-in provider using `start --orchestrator` or
 `FACTORY_ORCHESTRATOR` in the same format. There is no off switch.
 The maintainer [enabled the private hub](docs/option-d.md#remaining-batches) on 2026-12-25.
-For the public caller's revision, see `FACTORY_SHA` and the `run` and `evaluate` jobs'
+For the public caller's revision, see `FACTORY_SHA` and the `run`, `evaluate` and `exceptions` jobs'
 `uses:` references in the [hub workflow](.github/workflows/compat-factory.yml).
 
 To run it every night on your own plugins, set up a hub: a private repository with a copy of the hub

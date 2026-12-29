@@ -4,6 +4,35 @@ How the code is laid out and how a run moves through it. Why each rule exists: [
 The graph's fields and edges are defined once, in [state.py](../factory/state.py) and
 [graph.py](../factory/graph.py); this page doesn't copy them.
 
+## Exception path
+
+The hub's second matrix calls [exceptions.yml](../.github/workflows/exceptions.yml) after both
+compatibility jobs finish. Its inventory job reads the default branch's package declarations,
+tags, first-parent release history and all PR heads with a read-only App token. Only the retrieve job imports the owner token
+into a step. [marketplace.py](../factory/marketplace.py) follows the trace redirect, parses the
+root cause and filters frames. [exceptions.py](../factory/exceptions.py) groups reports, updates
+the private hub issue and selects one group. Its reusable call to `compat-plugin.yml` uses the
+same commit and a distinct artifact key.
+
+Inventory and preparation share release discovery in `exceptions.py`. Git batch reads peel tags
+and inspect candidate and parent build files without executing scripts. Preparation rechecks
+PR history and inferred commits against the fetched base, resolves IDEA release builds through
+the release feed and includes bounded source excerpts from the release and current base. The extractor
+looks for method and constructor declarations, including common Kotlin synthetic frame names,
+and labels file excerpts when it cannot locate a declaration. A single named linkage frame
+requires a unique declaration in the matching owner on both sides. The strict extractor and
+release lookup mask comments and strings before checking scope. Early exits record a fixed
+reason in run history and the private summary. Publish enforces draft status for inferred releases
+using the trusted preparation record. The prepared
+runner starts at verification. A clean baseline routes to investigation. Each staged change
+becomes one fixed commit on the prepared base before verification, orchestration and review.
+For confirmation, the private bundle can carry the reviewed sibling under a separate ref.
+Only the final candidate is eligible for the PR. Compute and publish share a raw Git diff check
+for source paths, modes and blob changes. Publication rechecks the exact commit object.
+Other terminal routes become a private diagnosis. Confirmation and [regression.py](../factory/regression.py)
+run separately from the same preparation and candidate artifacts. Publish validates both outcomes
+and reconstructs the PR text. The compatibility evaluator recognizes only compatibility branches.
+
 ## The graph
 
 [routes.py](../factory/routes.py) chooses the next node. The diagram groups equivalent

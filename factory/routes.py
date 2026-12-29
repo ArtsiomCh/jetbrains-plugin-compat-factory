@@ -95,6 +95,8 @@ def after_detect(state) -> str:
 
 def after_prepare(state) -> str:
     """A resumed PR whose head someone else pushed, or whose base doesn't merge."""
+    if state.get("exception") and state.get("status") == "diagnosis":
+        return "end"
     return "hand_over" if state.get("hand_over") else "bump_versions"
 
 
@@ -145,6 +147,10 @@ def after_verify(state) -> str:
     if stop := _time_up(state):
         return stop
     problems = state.get("problems", [])
+    if state.get("exception") and not state.get("has_changes"):
+        if not state.get("attempts") and state.get("build_ok") and not has_blocking(problems) and attempts_left(state):
+            return "fix"
+        return "diagnosis"
     if state.get("build_ok") and not has_blocking(problems):
         if not removal_round(state):
             return _after_round(state)

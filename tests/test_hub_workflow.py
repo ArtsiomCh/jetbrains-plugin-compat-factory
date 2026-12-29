@@ -58,7 +58,7 @@ def test_python_packages_come_only_from_the_hashed_lock():
     root = WORKFLOWS.parents[1]
     installs = [line.strip() for name in ("compat-factory.yml", "compat-plugin.yml", "compat-evaluate.yml")
                 for line in (WORKFLOWS / name).read_text(encoding="utf-8").splitlines() if "pip install" in line]
-    assert len(installs) == 20, installs  # two installs per Python job
+    assert len(installs) == 22, installs  # two installs per Python job
     for line in installs:
         assert ("--require-hashes --only-binary :all: -r " in line and line.endswith("requirements.lock")) \
             or "--no-deps --no-build-isolation " in line, line
@@ -72,7 +72,7 @@ def test_python_packages_come_only_from_the_hashed_lock():
 FETCH = "Fetch the factory"
 
 
-@pytest.mark.parametrize("job", ("codex-login", "prepare", "compute", "confirm", "publish"))
+@pytest.mark.parametrize("job", ("codex-login", "prepare", "compute", "confirm", "regression", "publish"))
 def test_each_called_job_runs_the_factory_from_the_workflows_own_commit(job):
     """github.* names the caller; job.workflow_* names this file's repository and commit, which the hub pins."""
     names = [s.get("name") for s in steps(job)]
@@ -257,7 +257,7 @@ def test_publish_survives_skipped_or_failed_confirmation_but_discards_its_receip
                       "needs.prepare.outputs.prep_artifact != ''", "needs.compute.outputs.out_artifact != ''"):
         assert condition in confirm["if"]
     assert confirm["outputs"] == {"receipt": "${{ steps.confirm.outputs.receipt }}"}
-    assert set(JOBS["publish"]["needs"]) == {"prepare", "compute", "confirm"}
+    assert set(JOBS["publish"]["needs"]) == {"prepare", "compute", "confirm", "regression"}
     for job in ("confirm", "publish"):
         env = next(s["env"] for s in steps(job) if s.get("id") == job)
         assert env["PREP_SHA"] == "${{ needs.prepare.outputs.prep_sha }}"
@@ -361,7 +361,8 @@ def test_retro_runs_after_compute_and_keeps_its_private_output_out_of_publish():
     factory = next(i for i, step in enumerate(compute) if step.get("id") == "factory")
     retro = compute[factory + 1]
     assert retro["name"] == "Evaluate the run"
-    assert retro["if"] == "${{ !cancelled() && !inputs.verify_only }}" and retro["continue-on-error"] is True
+    assert retro["if"] == "${{ !cancelled() && !inputs.verify_only && inputs.exception == '' }}"
+    assert retro["continue-on-error"] is True
     assert retro["timeout-minutes"] * 60 > quota.PROBE_TIMEOUT + selfeval.TIMEOUT + 60
     assert retro["env"]["FACTORY_AGENT"] == compute[factory]["env"]["FACTORY_AGENT"]
     assert retro["env"]["FACTORY_ORCHESTRATOR"] == compute[factory]["env"]["FACTORY_ORCHESTRATOR"]

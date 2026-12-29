@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import replace
 
 import pytest
+import run
 
 from factory import agents, confirmation, limits, nodes, pause, prep, publish
 from factory.orchestration.review import Checks, round_id
@@ -29,6 +30,47 @@ def revision(head, sha):
 
 def checks(*numbers, unresolved=()):
     return dict(items=[dict(n=n, confirmed=n not in unresolved, reason="checked") for n in numbers])
+
+
+def test_exception_revision_confirmed_without_publishing_prior_history(plugin, tmp_path, monkeypatch):
+    work, _ = plugin
+    record, out = prepared(plugin, monkeypatch, tmp_path)
+    repo = tmp_path / "confirm"
+    prep.materialize(record, out, repo, None)
+    fp = "e" * 64
+    branch = "exception/" + fp
+    record.update(branch=branch, state=record["state"] | dict(exception={"fingerprint": fp}, branch=branch))
+    git(work, "checkout", "-qb", branch)
+    source = work / "src/main/kotlin/Editor.kt"
+    source.parent.mkdir(parents=True)
+    versions = []
+    for value in (2, 3):
+        source.write_text(f"val a = {value}\n")
+        git(work, "add", "src")
+        versions.append(publish.exception_commit(work, record["base_sha"], git(work, "write-tree"), write=True))
+        git(work, "update-ref", "HEAD", versions[-1])
+    path = tmp_path / "intent"
+    state = record["state"] | revision(*versions) | dict(
+        worktree=str(work), intent_file=str(path), pinned_base=record["base_sha"], attempts=2, has_changes=True)
+    state["coordination"]["round"] = round_id(state)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
+    nodes.open_pr(state)
+    summary = (tmp_path / "summary").read_text(encoding="utf-8")
+    assert "review held" in summary and "issue 1" in summary and "issue 3" in summary
+    raw = publish.load(path)
+    assert raw.held and raw.evidence
+    run.bundle_result(path, work)
+    monkeypatch.setattr(confirmation, "_context", lambda: ["run"])
+    monkeypatch.setenv("FACTORY_REVIEWER", "codex")
+    reviewer = Script(checks(1, 2, 3))
+    monkeypatch.setattr(confirmation.sessions, "session", reviewer)
+    receipt = confirmation.confirm(raw, record, repo, run.result_bundle(path))
+    assert receipt["confirmed"] and "val a = 2" in reviewer.calls[0][1]
+    monkeypatch.setenv("FACTORY_CONFIRMATION", json.dumps(receipt, separators=(",", ":")))
+    monkeypatch.setenv("FACTORY_REGRESSION", publish.regression_receipt(record, versions[-1]))
+    approved, _ = publish.checked(raw, record, repo, run.result_bundle(path))
+    assert publish.is_ready(approved)
+    assert git(repo, "rev-list", f"{record['base_sha']}..{approved.sha}") == versions[-1]
 
 
 @pytest.mark.parametrize("resumed", [False, True])

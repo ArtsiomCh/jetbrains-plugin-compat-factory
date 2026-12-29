@@ -49,8 +49,14 @@ def plugins(text: str) -> list[dict[str, str]]:
         raise HubError("plugins.yml needs one key, plugins, with a non-empty list")
     out, seen = [], set()
     for i, entry in enumerate(entries, 1):
-        if not isinstance(entry, dict) or set(entry) != {"repo"} or not isinstance(entry["repo"], str):
+        if (not isinstance(entry, dict) or set(entry) - {"repo", "exceptions"}
+                or not isinstance(entry.get("repo"), str)):
             raise HubError(f"plugins.yml entry {i}: only `repo: owner/name` is allowed")
+        if "exceptions" in entry:
+            config = entry["exceptions"]
+            if (not isinstance(config, dict) or set(config) != {"marketplace_id"}
+                    or type(config["marketplace_id"]) is not int or not 0 < config["marketplace_id"] < 2**31):
+                raise HubError(f"plugins.yml entry {i}: exceptions needs a positive integer marketplace_id")
         m = REPO.fullmatch(entry["repo"])
         if not m or m["name"] in (".", ".."):
             raise HubError(f"plugins.yml entry {i}: not an owner/name repository")
@@ -60,16 +66,20 @@ def plugins(text: str) -> list[dict[str, str]]:
         # Artifact names can't hold "/"; "__" can't occur in an owner, so keys don't collide.
         out.append({"repo": entry["repo"], "owner": m["owner"], "name": m["name"],
                     "key": f"{m['owner']}__{m['name']}"})
+        if "exceptions" in entry:
+            out[-1]["marketplace_id"] = str(entry["exceptions"]["marketplace_id"])
     return out
 
 
-def matrix(text: str, only: str = "") -> dict:
+def matrix(text: str, only: str = "", *, exceptions=False) -> dict:
     entries = plugins(text)
     if only:
         entries = [e for e in entries if e["repo"].lower() == only.lower()]
         if not entries:
             raise HubError("the plugin input names no repository in plugins.yml")
-    return {"include": entries}
+    if exceptions:
+        return {"include": [e for e in entries if "marketplace_id" in e]}
+    return {"include": [{k: v for k, v in e.items() if k != "marketplace_id"} for e in entries]}
 
 
 def notify(repo: str, status: str, pr_url: str, *, retro_root: Path | None = None,
@@ -105,8 +115,11 @@ def notify(repo: str, status: str, pr_url: str, *, retro_root: Path | None = Non
 
 def main(argv: list[str]) -> int:
     try:
-        if argv[:1] == ["matrix"] and len(argv) in (2, 3):
-            result = matrix(Path(argv[1]).read_text(encoding="utf-8"), argv[2] if len(argv) == 3 else "")
+        if argv[:1] in (["matrix"], ["exceptions"]) and len(argv) in (2, 3):
+            result = matrix(Path(argv[1]).read_text(encoding="utf-8"), argv[2] if len(argv) == 3 else "",
+                            exceptions=argv[0] == "exceptions")
+            if not result["include"]:
+                return 0
             line = json.dumps(result, separators=(",", ":"))
             print(f"matrix={line}")
             if out := os.environ.get("GITHUB_OUTPUT"):

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import uuid
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
@@ -132,6 +133,42 @@ def _run_stats(intent: Path) -> dict:
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _BRANCH = re.compile(r"compat(-cleanup)?/[0-9]+(\.[0-9]+)+")
+EXCEPTION_BRANCH = re.compile(r"exception/[a-f0-9]{64}")
+EXCEPTION_MESSAGE = "Fix a reported plugin exception"
+REVIEW_REF = "refs/factory/exception-review"
+
+
+def exception_commit(repo, base, tree, *, write=False):
+    # The prepared base fixes the timestamp too. Recompute the exact object at the trust boundary,
+    # including every header, so neither extra parents nor arbitrary metadata can reach the PR.
+    stamp = sh_stdout(["git", "show", "-s", "--format=%ct", base], cwd=repo).strip()
+    identity = f"compat-factory <compat-factory@users.noreply.github.com> {stamp} +0000"
+    data = (f"tree {tree}\nparent {base}\nauthor {identity}\ncommitter {identity}\n\n{EXCEPTION_MESSAGE}\n")
+    cmd = ["git", "hash-object", "-t", "commit", "--stdin"]
+    if write:
+        cmd.append("-w")
+    return subprocess.check_output(cmd, cwd=repo, input=data.encode("ascii"), timeout=30).decode().strip()
+
+
+def check_exception_commit(repo, base, sha):
+    tree = sh_stdout(["git", "rev-parse", f"{sha}^{{tree}}"], cwd=repo).strip()
+    if exception_commit(repo, base, tree) != sha:
+        raise Refused("exception commit does not match the prepared base and fixed metadata")
+
+
+def exception_sources(repo, base, sha):
+    raw = sh_stdout(["git", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", base, sha, "--"], cwd=repo)
+    fields = raw.split("\0")
+    if fields.pop() or len(fields) % 2:
+        return False
+    production = False
+    for header, path in zip(fields[::2], fields[1::2]):
+        entry = re.fullmatch(r":(000000|100644|100755) (000000|100644|100755) ([0-9a-f]+) ([0-9a-f]+) ([AMD])", header)
+        source = re.fullmatch(r"(?:[^/]+/)*src/(main|test)/(?:java|kotlin)/.+\.(?:kt|java)", path)
+        if not entry or not source or {"buildSrc", "build-logic", "gradle"}.intersection(path.split("/")[:-1]):
+            return False
+        production |= source[1] == "main" and entry[3] != entry[4]
+    return production
 
 
 _TYPES = {"draft": bool, "cleanup": bool, "ready": bool, "held": bool, "number": int, "progress": dict,
@@ -153,7 +190,8 @@ def _invalid(i: Intent) -> str:
         return "only a finished draft is held for review"
     if i.kind != "hand_over" and not _SHA.fullmatch(i.sha):
         return f"a {i.kind} write needs the commit's full sha, not {i.sha!r}"
-    if i.kind in ("pr", "resumed") and not _BRANCH.fullmatch(i.branch):
+    if i.kind in ("pr", "resumed") and not (_BRANCH.fullmatch(i.branch) or
+            (i.kind == "pr" and EXCEPTION_BRANCH.fullmatch(i.branch) and not (i.cleanup or i.label or i.block))):
         return f"not a factory branch: {i.branch!r}"
     if i.kind in ("pr", "resumed") and i.branch == i.base:
         return f"{i.branch!r} is the PR's base"
@@ -241,6 +279,8 @@ def _run_number(name: str) -> str:
 
 
 def _pr_body(i: Intent, block: str | None) -> str:
+    if EXCEPTION_BRANCH.fullmatch(i.branch):
+        return i.body
     mode = "cleanup" if i.branch.startswith("compat-cleanup/") else "compat"
     marker = ""
     try:
@@ -286,6 +326,8 @@ def reconcile(i: Intent, lease: str | None) -> dict:
             for pr in head_prs(i.branch, i.worktree, "all"):
                 if pr.get("isCrossRepository") or pr["headRefName"] != i.branch:
                     continue
+                if EXCEPTION_BRANCH.fullmatch(i.branch):
+                    return {"status": "already_handled", "history": ["Exception PR already exists"]}
                 if pr["headRefOid"] != i.sha:
                     continue
                 if pr.get("state") in ("CLOSED", "MERGED"):
@@ -361,7 +403,9 @@ def _hand_over(i: Intent) -> bool:
 
 def _branch_prs(i: Intent) -> list[dict]:
     """This repo's open PRs from the branch: a fork's PR can have the same branch name."""
-    return [p for p in head_prs(i.branch, i.worktree) if p["headRefName"] == i.branch and not p.get("isCrossRepository")]
+    prs = (head_prs(i.branch, i.worktree, "all") if EXCEPTION_BRANCH.fullmatch(i.branch)
+           else head_prs(i.branch, i.worktree))
+    return [p for p in prs if p["headRefName"] == i.branch and not p.get("isCrossRepository")]
 
 
 def _retry_body(expected_body: str, actual: str, *, first_pause=False) -> str:
@@ -410,6 +454,8 @@ def _push_and_pr(i: Intent, lease: str | None = None, *, pushed: bool = False) -
     # at the gate), and the lease below accepts a tip fetched after that PR's push. A PR at our own
     # commit is this write's earlier attempt (a retry), not someone else's.
     prs = _branch_prs(i)
+    if EXCEPTION_BRANCH.fullmatch(i.branch) and prs:
+        return {"status": "already_handled", "history": ["Exception PR already exists"]}
     if i.label and prs:
         return _existing_pause(i, prs)
     if theirs := [p for p in prs if p.get("headRefOid") != i.sha]:
@@ -426,6 +472,8 @@ def _push_and_pr(i: Intent, lease: str | None = None, *, pushed: bool = False) -
         sh(["git", "push", "--no-follow-tags", f"--force-with-lease={expect}", current_remote(),
             f"{i.sha}:refs/heads/{i.branch}"], cwd=wt, check=True, timeout=300)
     prs = _branch_prs(i)
+    if EXCEPTION_BRANCH.fullmatch(i.branch) and prs:
+        return {"status": "already_handled", "history": ["Exception PR already exists"]}
     if i.label and prs:
         return _existing_pause(i, prs)
     if existing := [p for p in prs if p.get("baseRefName", i.base) == i.base]:
@@ -549,7 +597,21 @@ def checked(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[I
     if out.held and i.evidence:
         from .confirmation import apply_receipt
         out = apply_receipt(i, out, record, repo, os.environ.get("FACTORY_CONFIRMATION", ""))
+    if record["state"].get("exception"):
+        proven = os.environ.get("FACTORY_REGRESSION") == regression_receipt(record, out.sha)
+        draft = out.draft or not proven or record["state"]["exception"].get("inferred", False)
+        body = ("Proposed fix for a reported runtime failure. Please review the code before merging.\n\n"
+                + ("A matching regression failed on base and passed on this commit." if proven else
+                   "Matching regression not confirmed. Reproduce and validate the fix before marking ready."))
+        if out.held:
+            body += "\n\nReview the final revision and resolve any concerns before marking ready."
+        out = replace(out, title=EXCEPTION_MESSAGE, body=body, draft=draft, held=draft,
+                      done="Exception PR: {url}")
     return out, lease
+
+
+def regression_receipt(record, head):
+    return ":".join((_run_id(record), record["base_sha"], head, record["state"]["exception"]["fingerprint"]))
 
 
 def candidate(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple[Intent, str | None]:
@@ -561,6 +623,15 @@ def candidate(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple
     Not checkable here: that the run verified and reviewed what it claims. A tampered run can still
     publish code that passes the guards, or tag a build as checked; the merge stays the maintainer's."""
     state, resume = record["state"], record["state"].get("resume")
+    if evidence := state.get("exception"):
+        branch = "exception/" + evidence["fingerprint"]
+        if (not EXCEPTION_BRANCH.fullmatch(branch) or record["branch"] != branch or i.branch != branch
+                or i.kind != "pr" or i.label or i.block is not None or i.cleanup or i.tag or resume
+                or state.get("also_fix") or record["branch_sha"] or i.base != record["base"]
+                or i.pinned_base != record["base_sha"] or i.attempts < 1 or i.base == branch):
+            raise Refused("exception write does not match preparation")
+    elif EXCEPTION_BRANCH.fullmatch(i.branch) or EXCEPTION_BRANCH.fullmatch(record.get("branch", "")):
+        raise Refused("exception branch outside exception preparation")
     if record["verify_only"]:
         raise Refused("a verify-only run publishes nothing")
     # A write recorded by another run (an earlier one's file next to this record) could otherwise pass:
@@ -606,7 +677,14 @@ def candidate(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple
         raise Refused(f"{sha[:7]} doesn't build on the prepared {since[:7]}")
     names = sh_stdout(["git", "diff", "--no-renames", "--name-only", "-z", f"{base_sha}...{sha}"], cwd=repo)
     issues = protected_paths(n for n in names.split("\0") if n)
-    if is_ready(i):
+    if state.get("exception"):
+        check_exception_commit(repo, base_sha, sha)
+        if not exception_sources(repo, base_sha, sha):
+            raise Refused("exception fixes require production code and source-only edits")
+        if i.evidence:
+            sh(["git", "fetch", "-q", "--no-tags", str(bundle.resolve()), f"+{REVIEW_REF}:{REVIEW_REF}"],
+               cwd=repo, check=True)
+    if is_ready(i) or state.get("exception"):
         issues += ready_issues(repo, base_sha, sha)  # the prepared base is the merge base
     if issues:
         raise Refused("the commits break the guards: " + "; ".join(sorted(set(issues))))

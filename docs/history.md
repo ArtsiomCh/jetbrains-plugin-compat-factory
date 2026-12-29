@@ -3,6 +3,34 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-29 — Investigate named linkage failures and untagged releases
+
+A loader description hid the missing class and the trace had only one plugin frame.
+Discard loader metadata, check the names agree and require that frame's declaration in
+both revisions. Some projects publish without tags and keep making changes under the same
+version. Infer a unique release candidate from first-parent history and the build file,
+recheck it after fetch and keep proposals in draft because artifact provenance is uncertain.
+Review found that a sibling class could supply a matching method and a commented example
+could supply a version. Check enclosing scopes and ignore quoted and commented examples.
+Keep the reason for stopping in run history so local investigations work without a CI summary.
+
+## 2026-12-29 — Add opt-in private Marketplace exception triage
+
+An owner account could retrieve private report groups and resolved titles with a bearer token.
+The index and stack traces could redirect to signed S3 URLs. This made read-only CI polling feasible
+without copying the owner's browser session. Keep that credential on a dedicated runner
+and sanitize before passing data to any other job. A clean verifier cannot reproduce a
+runtime crash, so publication defaults to a draft without an independent matching test.
+Review found that a clean final diff could still publish private intermediate commits. Rebuild
+each attempt as a single commit on the prepared base and check its exact identity at publish.
+Keep the earlier reviewed commit private for confirmation. Tie report hashes to their samples
+so a new occurrence can drive investigation of the right release.
+Further review found that filenames could hide symlinks and mode-only changes. Check modes
+and blob IDs at both gates. Keep the coder's reasoning private so reviewers can still assess
+it after the commit message is replaced. Prefer declarations over incidental frame-name matches.
+Preserve tracker history on truncated indexes and distinguish prior attempts from today's selection.
+The caller needs a subsequent pin update and private hub setup before deployment.
+
 ## 2026-12-25 — Enable the maintainer's hub
 
 The owner approved activation after checks of the pins, schedule and recovery state.
