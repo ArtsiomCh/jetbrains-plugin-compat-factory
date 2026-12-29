@@ -795,7 +795,10 @@ a public repository's artifacts and the Codex login policy (below) rule it out. 
   Everything compute leaves is untrusted. Publish rebuilds the write from prepare's
   record and checks the receipt separately. Verify-only skips confirm and gives compute no AI login.
 - **Secrets** live in `factory-github`, `factory-ai` and, for exception polling only, `factory-marketplace`.
-  The Marketplace token lives only in that environment. Each is limited to the default branch by a custom branch policy, so
+  The Marketplace token lives only in that environment. The hub passes it by name only to
+  `exceptions.yml`. Retrieval fails before polling if the token is empty, and the nested
+  plugin workflow receives only the App and AI secrets.
+  Each environment is limited to the default branch by a custom branch policy, so
   a workflow run from any other branch can't read them; the jobs use `deployment: false`, which keeps the
   branch rule without listing runs under Deployments. Environment secrets are read when each job starts, not
   once per run, so a queued run doesn't start with a refresh token already spent. Both behaviours are

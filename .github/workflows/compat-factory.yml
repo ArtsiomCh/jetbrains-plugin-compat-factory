@@ -239,6 +239,7 @@ jobs:
       key: ${{ matrix.key }}
       marketplace_id: ${{ matrix.marketplace_id }}
     secrets:
+      MARKETPLACE_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
       APP_CLIENT_ID: ${{ secrets.APP_CLIENT_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
       CODEX_AUTH_JSON: ${{ fromJSON(needs.plugins.outputs.agents).codex && secrets.CODEX_AUTH_JSON || '' }}

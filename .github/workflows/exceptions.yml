@@ -19,6 +19,8 @@ on:
         type: string
         required: true
     secrets:
+      MARKETPLACE_TOKEN:
+        required: false
       APP_CLIENT_ID:
         required: false
       APP_PRIVATE_KEY:
@@ -125,7 +127,12 @@ jobs:
           PACKAGES: ${{ needs.inventory.outputs.packages }}
           MARKETPLACE_ID: ${{ inputs.marketplace_id }}
           MARKETPLACE_TOKEN: ${{ secrets.MARKETPLACE_TOKEN }}
-        run: PYTHONPATH="$PWD/.factory" python -P -m factory.exceptions collect
+        run: |
+          if [ -z "$MARKETPLACE_TOKEN" ]; then
+            echo "::error::MARKETPLACE_TOKEN is missing. Check the factory-marketplace environment and the hub's exceptions secret mapping."
+            exit 1
+          fi
+          PYTHONPATH="$PWD/.factory" python -P -m factory.exceptions collect
 
   track:
     needs: [inventory, retrieve]

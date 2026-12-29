@@ -3,6 +3,13 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-29 — Pass the Marketplace token by name
+
+Inventory succeeded but retrieval received an empty token despite the protected environment
+secret. The hub now maps the token explicitly and the reusable workflow declares it, as for
+the App and AI credentials. Only the collect step reads it and reports a configuration error
+before polling if it is missing.
+
 ## 2026-12-29 — Onboard existing plugin layouts from the hub
 
 Requiring a particular release subject, source tree or verifier property excluded existing

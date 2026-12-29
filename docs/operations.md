@@ -3,10 +3,11 @@
 ## Marketplace exceptions
 
 1. Use an enabled **private** hub with Issues enabled and the normal App and AI environments.
-   Deploy only after a factory commit containing all three reusable workflows is on main.
+   Deploy only after a factory commit containing all three reusable workflows and the
+   `MARKETPLACE_TOKEN` declaration in `exceptions.yml` is on main.
    Copy the caller and update all four pins together as described under [Bump pinned versions](#bump-pinned-versions).
-   Land those pins in the hub before or with the new inventory. The historical pin predates
-   the new workflow and cannot run it.
+   An older workflow that lacks the declaration rejects the caller's named secret.
+   Land those pins in the hub before or with the new inventory.
 2. Create the hub environment `factory-marketplace`, restrict deployments to the trusted default
    branch and repeat the step 5 branch-rule check with `factory-marketplace` before adding a
    secret. Set its environment secret `MARKETPLACE_TOKEN` to the owner's Marketplace bearer

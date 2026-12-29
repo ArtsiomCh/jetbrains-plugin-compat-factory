@@ -134,6 +134,26 @@ def test_secrets_are_passed_by_name_and_each_one_used_is_declared(called):
     check_secrets("run", declared)
 
 
+def test_marketplace_token_is_passed_by_name_only_to_collect():
+    wrapper = load("exceptions.yml")
+    declared = wrapper[True]["workflow_call"]["secrets"]
+    assert declared["MARKETPLACE_TOKEN"] == {"required": False}
+    check_secrets("exceptions", set(declared))
+    for name, job in HUB["jobs"].items():
+        if name != "exceptions":
+            assert "MARKETPLACE_TOKEN" not in str(job) and job.get("secrets") != "inherit"
+
+    jobs = wrapper["jobs"]
+    assert jobs["retrieve"]["environment"] == {"name": "factory-marketplace", "deployment": False}
+    assert all("factory-marketplace" not in str(job) for name, job in jobs.items() if name != "retrieve")
+    assert set(jobs["investigate"]["secrets"]) == set(declared) - {"MARKETPLACE_TOKEN"}
+    collect = next(step for step in jobs["retrieve"]["steps"] if step.get("id") == "collect")
+    assert collect["env"]["MARKETPLACE_TOKEN"] == "${{ secrets.MARKETPLACE_TOKEN }}"
+    assert yaml.safe_dump(jobs).count("secrets.MARKETPLACE_TOKEN") == 1
+    assert collect["run"].index('if [ -z "$MARKETPLACE_TOKEN" ]') < collect["run"].index("exit 1") \
+        < collect["run"].index("factory.exceptions collect")
+
+
 def test_compute_has_no_github_access_and_only_the_ai_logins():
     compute = PLUGIN["jobs"]["compute"]
     assert compute["permissions"] == {}

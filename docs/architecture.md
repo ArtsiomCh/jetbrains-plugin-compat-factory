@@ -8,8 +8,10 @@ The graph's fields and edges are defined once, in [state.py](../factory/state.py
 
 The hub's second matrix calls [exceptions.yml](../.github/workflows/exceptions.yml) after both
 compatibility jobs finish. Its inventory job reads the default branch's package declarations,
-tags, first-parent release history and all PR heads with a read-only App token. Only the retrieve job imports the owner token
-into a step. [marketplace.py](../factory/marketplace.py) follows the trace redirect, parses the
+tags, first-parent release history and all PR heads with a read-only App token. The hub maps
+`MARKETPLACE_TOKEN` to the declared exception workflow secret. Only the retrieve job names
+`factory-marketplace` and exposes the token to its collect step.
+[marketplace.py](../factory/marketplace.py) follows the trace redirect, parses the
 root cause and filters frames. [exceptions.py](../factory/exceptions.py) groups reports, updates
 the private hub issue and selects one group. Its reusable call to `compat-plugin.yml` uses the
 same commit and a distinct artifact key.
