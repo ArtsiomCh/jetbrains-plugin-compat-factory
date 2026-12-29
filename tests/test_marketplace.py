@@ -5,7 +5,7 @@ import re
 
 import pytest
 
-from factory import marketplace
+from factory import exceptions, marketplace
 
 
 REPORT = "9123456789012345678"
@@ -126,7 +126,7 @@ def test_reject_redirect(network, url, endpoint):
 
 
 @pytest.mark.parametrize("body", [
-    "private", "{}", "[true]", json.dumps([ROW]),
+    "private", "{}", "null", "false", "0", '""', "[true]", json.dumps([ROW]),
     json.dumps([group(ROW), dict(group(ROW), title=None)]),
     json.dumps([dict(group(ROW), reportCount=True)]),
     json.dumps([dict(group(ROW, ROW), reportCount=1)]),
@@ -157,8 +157,49 @@ def test_bad_trace(network, response):
     assert len(calls) == 4
 
 
+@pytest.mark.parametrize("status", [204, 401, 403, 404, 503])
+def test_empty_index_requires_success(network, status):
+    calls, responses = network
+    responses[0] = Response("[]", status=status)
+    with pytest.raises(RuntimeError, match="Marketplace exception collection failed"):
+        marketplace.collect(1, "secret", ())
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_empty_index_reconciles_only_existing_tracker(network, monkeypatch, existing, capsys):
+    calls, responses = network
+    responses[:] = [Response("[]")]
+    for key, value in dict(GITHUB_REPOSITORY="private/hub", PLUGIN_REPO="org/plugin", MARKETPLACE_ID="1",
+                           MARKETPLACE_TOKEN="secret", PACKAGES="[]", HANDLED="[]", VERSIONS="[]").items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    outputs = {}
+    monkeypatch.setattr(exceptions, "output", outputs.__setitem__)
+    monkeypatch.setattr(exceptions.sys, "argv", ["exceptions", "collect"])
+    exceptions.main()
+    assert [call[2] for call in calls] == ["/api/plugins/1/exceptions"]
+    assert outputs == {"skipped": 0, "groups": {}}
+    assert not capsys.readouterr().out
+
+    writes = []
+
+    def api(endpoint, *, method="GET", payload=None, **kwargs):
+        if method == "GET":
+            return [dict(title="Marketplace exception tracker for org/plugin (1)", number=42,
+                         body=json.dumps({"a" * 64: {"status": "attempted"}}))] if existing else []
+        writes.append((method, endpoint, payload))
+
+    monkeypatch.setattr(exceptions, "github", api)
+    monkeypatch.setenv("GROUPS_JSON", json.dumps(outputs["groups"]))
+    monkeypatch.setenv("SKIPPED", str(outputs["skipped"]))
+    exceptions.track()
+    assert "exception" not in outputs
+    assert writes == ([("PATCH", "repos/private/hub/issues/42", {"body": "{}"})] if existing else [])
+
+
 @pytest.mark.parametrize("groups,resolved", [
-    ([], []), ([group(ROW)], ["private title"]), ([dict(group(ROW), reportCount=4)], ["private title"]),
+    ([group(ROW)], ["private title"]), ([dict(group(ROW), reportCount=4)], ["private title"]),
 ])
 def test_no_unresolved_reports(network, groups, resolved, capsys):
     calls, responses = network

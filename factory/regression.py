@@ -3,18 +3,14 @@
 import argparse
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
 import xml.etree.ElementTree as ET
 
+from .exception_sources import FLAT_TEST, STANDARD_TEST, test_root
 from .marketplace import root_trace, valid_evidence
-
-
-_IDENT = r"[A-Za-z_$][\w$]*"
-_TEST = re.compile(rf"src/test/(?:java|kotlin)/((?:{_IDENT}/)*{_IDENT})\.(?:java|kt)")
 
 
 def _snapshot(repo, sha, root):
@@ -72,10 +68,16 @@ def check(repo: Path, base: str, head: str, evidence: dict) -> bool:
         cause, frames, missing = evidence["cause"], evidence["frames"], evidence["missing"]
         if not valid_evidence(cause, missing, frames):
             return False
+        root = test_root(repo, base)
+        if not root:
+            return False
+        pattern = FLAT_TEST if root == "tests" else STANDARD_TEST
         paths = subprocess.check_output(
             ["git", "diff", "--no-renames", "--diff-filter=A", "--name-only", "-z", base, head, "--",
-             "src/test"], cwd=repo, stderr=subprocess.DEVNULL, timeout=60).decode().split("\0")
-        match, = (m for path in paths if (m := _TEST.fullmatch(path)))
+             "src/test", "tests"], cwd=repo, stderr=subprocess.DEVNULL, timeout=60).decode().split("\0")
+        if any(path and not path.startswith(root + "/") for path in paths):
+            return False
+        match, = (m for path in paths if (m := pattern.fullmatch(path)))
         selector = match[1].replace("/", ".")
         with tempfile.TemporaryDirectory() as tmp:
             before, after = (Path(tmp).resolve() / name for name in ("base", "head"))
@@ -92,7 +94,7 @@ def check(repo: Path, base: str, head: str, evidence: dict) -> bool:
             code, passed = _run(after, selector)
             return (code == 0 and passed.get("name") == failed.get("name")
                     and passed.find("failure") is None and passed.find("error") is None)
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError, tarfile.TarError,
+    except (OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError, tarfile.TarError,
             ET.ParseError, LookupError):
         return False
 

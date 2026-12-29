@@ -3,12 +3,16 @@
 [![tests](https://github.com/ArtsiomCh/jetbrains-plugin-compat-factory/actions/workflows/tests.yml/badge.svg)](https://github.com/ArtsiomCh/jetbrains-plugin-compat-factory/actions/workflows/tests.yml)
 
 A Python runner that keeps a JetBrains plugin compatible with new IDE builds. For the newest
-build on a channel, it widens `pluginUntilBuild` if needed, builds, runs the tests and the Plugin Verifier, and
+build on a channel, it widens a supported finite upper build bound if needed, builds, runs the tests and the Plugin Verifier, and
 when something breaks, has a coding agent fix it. Reviewers run one full round and can check reported fixes once. The result is a PR that a
 human merges, or, when nothing needed changing, a tag that records the build as checked.
+If a proposed Kotlin `untilBuild` increase lacks successful verification, the factory
+opens or keeps a `[needs human]` draft. Verify that commit before marking it ready.
 
-The same private hub can also [check Marketplace exceptions](docs/operations.md#marketplace-exceptions)
-for selected plugins after the nightly compatibility runs. It keeps inconclusive diagnoses private.
+To run both checks, put `repo` and `exceptions.marketplace_id` in the same entry in the private hub's
+[plugin list](plugins.example.yml). A repo alone gets compatibility checks only. The hub
+[checks Marketplace exceptions](docs/operations.md#marketplace-exceptions)
+after the nightly compatibility runs. It keeps inconclusive diagnoses private.
 A reviewed fix needs independent reproduction before the factory can open it ready for human review.
 
 ## See it work

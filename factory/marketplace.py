@@ -208,6 +208,8 @@ def collect(plugin_id: int, token: str, prefixes: tuple[str, ...], *,
             raise ValueError
         base = f"/api/plugins/{plugin_id}/exceptions"
         groups = json.loads(_get(base, token, allow_redirect=True))
+        if groups == []:
+            return []
         resolved = json.loads(_get(base + "/resolved", token))
         rows, missing = _unresolved(groups, resolved)
         seen = set()

@@ -3,6 +3,25 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-29 — Onboard existing plugin layouts from the hub
+
+Requiring a particular release subject, source tree or verifier property excluded existing
+plugins. Discover untagged releases from unique version transitions, flag ambiguous mappings
+privately and recognize package paths directly under `src/`. Treat an empty report index as
+a complete poll without further requests. Keep ambiguous release evidence private and
+recognize explicitly separated Java `src/` and `tests/` trees. For compatibility, supplement
+literal and provider-based IDEA lists during verification and propose finite Kotlin build
+bound increases for human merge. Keep an unverified increase in a marked draft so the
+maintainer can investigate without losing the proposed change.
+Review exposed four gaps. A formatted Kotlin literal could hide a version conflict,
+an unknown flat layout could route tests into production, embedded sample projects
+could claim packages, and wrapped numeric setters could skip the bound check. Preserve
+the conflicting evidence and refuse those unsupported layouts and bound expressions.
+Follow-up checks found the same risks in continued version assignments, multiline
+conditional bounds and sample projects under explicitly mapped main resource roots.
+Use the pinned build's resource declarations so real modules named `resources` still work.
+These changes still need [deployment checks](open-items.md#open-items).
+
 ## 2026-12-29 — Investigate named linkage failures and untagged releases
 
 A loader description hid the missing class and the trace had only one plugin frame.

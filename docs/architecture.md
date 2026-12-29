@@ -15,7 +15,11 @@ the private hub issue and selects one group. Its reusable call to `compat-plugin
 same commit and a distinct artifact key.
 
 Inventory and preparation share release discovery in `exceptions.py`. Git batch reads peel tags
-and inspect candidate and parent build files without executing scripts. Preparation rechecks
+and inspect version metadata on both sides of first-parent changes without executing scripts.
+Inventory lists ambiguous versions in its private summary and excludes them from selection.
+[exception_sources.py](../factory/exception_sources.py) classifies paths for package discovery,
+source matching and the publish guard. An empty Marketplace index skips resolved titles and
+trace requests and returns a complete poll with no groups. Preparation rechecks
 PR history and inferred commits against the fetched base, resolves IDEA release builds through
 the release feed and includes bounded source excerpts from the release and current base. The extractor
 looks for method and constructor declarations, including common Kotlin synthetic frame names,
@@ -110,12 +114,19 @@ The scan checks for `.git` files and directories and for bare repositories by
 their `HEAD`, `objects` and `refs` layout regardless of the directory name.
 It makes a fresh git worktree next to the plugin repo
 (`.compat-worktrees/<repo>-[cleanup-]<build>`) from `refs/remotes/<remote>/<base>`, or, when resuming, from the paused PR's
-head, merging a moved base in. `bump_versions` widens `pluginUntilBuild` (and `platformVersion` when given)
-in `gradle.properties` and commits that. It preserves line endings and skips unchanged files.
+head, merging a moved base in. `bump_versions` can widen a finite `pluginUntilBuild` in
+`gradle.properties` or a supported literal `untilBuild` in the root `build.gradle.kts`.
+An explicit platform override updates `platformVersion`. The runner commits changes in the worktree.
+[gradle_bound.py](../factory/gradle_bound.py) recognizes a direct Kotlin assignment or literal
+setter and checks the committed upper bound against the base and target branch. Before
+recording or executing a write, `publish_intent` makes an unverified increase a
+`[needs human]` draft. A retry checks that a matching PR still carries the warning and is a draft.
 
 **The fix loop.** `verify` runs `./gradlew buildPlugin test verifyPlugin` (or `verify_cmd`) with the target
 in `compatFactoryTargetIde`, parses the verifier reports into `problems`, and for a cleanup run counts the
-goal usages (`goal_baseline`, `goal_prev`, `goal_count`). The runner checks checkout identity
+goal usages (`goal_baseline`, `goal_prev`, `goal_count`).
+[gradle_target.py](../factory/gradle_target.py) supplies a temporary Gradle init script outside
+the worktree for explicit IDEA verifier lists with literal or provider versions. The runner checks checkout identity
 across verification and matches the verdict to the saved HEAD. After a completed build
 leaves edits, `Runner.after_verification` restores and rechecks the disposable prepared
 worktree before routing. The runner saves a successful scan for existing nested

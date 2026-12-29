@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from factory import graph, nodes, pause, providers, publish
+from factory import gradle_bound, graph, nodes, pause, providers, publish
 from factory.graph import Runner
 from factory.orchestration import runtime
 from test_runtime import Script
@@ -19,6 +19,7 @@ def start(request, tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "branch_guards", lambda *args: [])
     monkeypatch.setattr(runtime, "sh_stdout", lambda cmd, **kwargs: cmd[-1] + " diff")
     monkeypatch.setattr(nodes, "sh", lambda *args, **kwargs: (0, ""))
+    monkeypatch.setattr(gradle_bound, "_script_at", lambda repo, ref: "")
     monkeypatch.setattr(publish, "execute", lambda *args, **kwargs: pytest.fail("live publication"))
 
     def begin(*turns, head=BASE, problems=(), concern=None, limited=False, **state):

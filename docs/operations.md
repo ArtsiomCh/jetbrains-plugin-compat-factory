@@ -5,14 +5,16 @@
 1. Use an enabled **private** hub with Issues enabled and the normal App and AI environments.
    Deploy only after a factory commit containing all three reusable workflows is on main.
    Copy the caller and update all four pins together as described under [Bump pinned versions](#bump-pinned-versions).
-   The historical pin predates the new workflow and cannot run it.
+   Land those pins in the hub before or with the new inventory. The historical pin predates
+   the new workflow and cannot run it.
 2. Create the hub environment `factory-marketplace`, restrict deployments to the trusted default
    branch and repeat the step 5 branch-rule check with `factory-marketplace` before adding a
    secret. Set its environment secret `MARKETPLACE_TOKEN` to the owner's Marketplace bearer
    token. Keep it out of repository secrets, other environments, plugin repositories and logs.
    Use the minimum access available and revoke it if exposed. The internal API and token
    permissions may change. This flow never marks reports resolved.
-3. Opt in by adding the numeric Marketplace listing ID to the entry in the hub's `plugins.yml`.
+3. For both checks, put the numeric Marketplace listing ID under `exceptions` on the same
+   entry as `repo` in the hub's `plugins.yml`. Omit that block for compatibility only.
 
    ```yaml
    plugins:
@@ -33,10 +35,16 @@
    Closing or merging its PR suppresses further proposals. An existing branch without a PR
    requires manual inspection. To disable polling, remove the entry's `exceptions` section.
 
-Use full IDEA Ultimate builds (`IU-`) and conventional Java/Kotlin sources under `src/main`.
-Prefer exact `VERSION` or `vVERSION` release tags. Conflicting tags block investigation.
-Without either tag, a unique first-parent `Release VERSION:` commit changing the literal
-root `build.gradle.kts` version can support a draft. Verify the distributed source revision
+An empty index is a complete poll with zero groups. It skips the resolved-title and trace
+requests. Check the inventory summary for excluded ambiguous versions (up to 100 shown).
+Inspect conflicting or unusable tags and repeated or inconsistent version changes there.
+
+Use full IDEA Ultimate builds (`IU-`). The factory discovers Java and Kotlin packages under
+root or module `src/main/java` and `src/main/kotlin`, and under root `src/` when the path
+matches the package (for example, `src/com/example/MyAction.java`). No package list is needed.
+Prefer exact `VERSION` or `vVERSION` release tags. Without either tag, a unique first-parent
+version change in the root Kotlin build, Gradle properties or plugin descriptor can support
+a draft. See the [release rules](design.md#marketplace-exception-policy). Verify the distributed source revision
 before marking it ready. A named class-loading failure with only one owned frame requires
 one matching declaration in the reported owner in both revisions. Local preparation logs
 explain missing releases, source mismatches and changes after fetch. During detection,
@@ -46,7 +54,12 @@ versions. Unlisted builds use their build number. Other products and missing evi
 The collector accepts at most
 1,000 listing entries. Oversize job outputs (100,000 characters) or tracker bodies (65,000)
 fail closed. For independent reproduction, add one new root `src/test/java` or `src/test/kotlin`
-file whose path matches the test class and which contains one test. The job runs Gradle
+file whose path matches the test class and which contains one test. For a root Kotlin build
+with `sourceSets` mapping Java `main` to `src` and `test` to `tests` via
+`java.setSrcDirs(listOf(...))`, add one Java file under `tests/` instead.
+`src/test` would be shipped as production in that layout. With flat production packages
+and no recognized source-set pair on the base, omit test files from the proposal and
+investigate the layout manually. The job runs Gradle
 `test --tests` in separate snapshots with fresh homes and a 20-minute limit each. It requires
 the same named test to fail on base with the matching class, plugin method and missing class
 if present, then pass on head. Unsupported layouts, symlinks or missing reports leave a draft.
@@ -143,7 +156,7 @@ dropped with a notice. CI uses the chosen reviewer's default fallback and local 
 For a single-provider run, leave `FACTORY_SELF_EVAL` at `auto`, set it to `off` or use that same vendor.
 
 **Hub version.** Use a caller with the `orchestrator` input and
-[three matching pins](#bump-pinned-versions). Check the pinned revision before
+[four matching pins](#bump-pinned-versions). Check the pinned revision before
 dispatching. A newer checkout alone cannot update a hub.
 
 ## Budget and interpret a run
@@ -398,7 +411,11 @@ For Codex only, configure both primary roles as Codex, set the second to `none` 
 ## Add a plugin repo
 
 1. Check the plugin repo's own CI first, before any run of the factory pushes to it. The factory's branch pushes, `compat-checked/` tags, PRs, labels and comments start the repo's workflows, and those on the factory's branches run the agent-edited build. Such workflows (on `push`, `pull_request` or `create`) must use no secret outside an environment only the default branch may use, and get a read-only `GITHUB_TOKEN`: check the repository's default (Settings > Actions > General > Workflow permissions) and each workflow's and job's own `permissions:`, which override it. Workflows on `pull_request_target`, `workflow_run`, `issue_comment` or `issues` run on the default branch, so they pass that environment's rule: none may check out or run the factory's branch. The same goes for a CI service or GitHub App installed on the repo that builds pushed branches with credentials of its own.
-2. Install the hub's App on it (the App's page > Install App > the account > add the repository), and add a `repo: owner/name` line to `plugins.yml` on the hub's default branch. Once the hub is on, the next scheduled run includes it.
+2. Install the hub's App on it (the App's page > Install App > the account > add the repository).
+   For both checks, configure [Marketplace exceptions](#marketplace-exceptions) and add one
+   entry with `repo` and nested `exceptions.marketplace_id` to `plugins.yml` on the hub's default
+   branch. For compatibility only, use just `repo`. Neither requires a plugin source change.
+   Once the hub is on, the next scheduled run includes it.
 3. Check the plugin's Gradle setup against [Verify against your setup](#verify-against-your-setup), then a verify-only run, and a full one only after verification passes, isolation is validated and deployment is approved. Until the hub is on (Set up the hub, step 8), each dispatch needs `FACTORY_HUB_ENABLED` set first, and deleted once its `plugins` job has started (`gh variable delete FACTORY_HUB_ENABLED -R <owner>/<hub>`); without it, the run skips everything.
    ```bash
    gh workflow run compat-factory.yml -R <owner>/<hub> -f plugin=<owner>/<repo> -f verify_only=true
@@ -470,8 +487,29 @@ echo setuptools | uv pip compile pyproject.toml - --generate-hashes --no-header 
 These parts are deliberately thin:
 
 1. **Verifier report layout:** `build/reports/pluginVerifier/<ide>/plugins/<id>/<version>/<category>.txt`, checked against verifier-cli 1.411. A new category goes into `REPORT_KINDS`.
-2. **Which IDEs `verifyPlugin` checks:** the target build (or a newer one of its version) must be in `pluginVerification { ides { ... } }`, or the run escalates as unverified; when it resolves no IDE at all, the run stops with `status=setup_error`. Include the since-build's branch too, so problems on the oldest supported IDE show up. IntelliJ Platform Gradle Plugin 2.4.0, which has no unified IDEA type, verifies 2026.3 as `IntellijIdeaUltimate`.
-   The factory sets the Gradle property `compatFactoryTargetIde` (environment variable `ORG_GRADLE_PROJECT_compatFactoryTargetIde`, so the agent's own Gradle runs and `--verify-cmd` get it too) to the target: a release's version (`2026.3.0.1`, looked up in the releases feed when a run gets only `--target-build`), an EAP's build number. Verify `providers.gradleProperty("compatFactoryTargetIde")`, with a fallback for builds outside the factory. Plugin 2.4.0 has no `ide` overload taking a plain type with a Provider version, so wrap the type too: `ide(provider { IntelliJPlatformType.IntellijIdeaUltimate }, providers.gradleProperty("compatFactoryTargetIde").orElse(fallback))`. A fixed pin falls behind new builds, and a newest-release lookup in Gradle (`ProductReleasesValueSource`) drops a version's fourth part: 2026.3.0.1 becomes 2026.3, which resolves 263.7307.200.
+2. **Which IDEs `verifyPlugin` checks.** A report for the target build or a newer build on
+   the same branch is required. Missing coverage escalates as unverified. Resolving no IDE
+   stops the run with `status=setup_error`. Check the oldest supported branch too.
+   The factory sets `ORG_GRADLE_PROJECT_compatFactoryTargetIde` to the release version
+   (including a fourth component when present) or EAP build number. The agent's Gradle runs
+   and `--verify-cmd` inherit it too. Builds already using `compatFactoryTargetIde` keep their setup.
+
+   For the default IDEA command, the factory recognizes explicit lists such as
+   `pluginVerification { ides { create(IntelliJPlatformType.IntellijIdeaUltimate, "2025.2") } }`
+   under `intellijPlatform` in the root `build.gradle.kts`. Fully qualified IDEA types and
+   provider-based versions also work. A temporary Gradle init script adds the target for that run
+   without editing the list. Check the reports for the target and the existing IDEs. Custom
+   commands, other products and unrecognized layouts get no script. For those, check that
+   the configured verifier already covers the target.
 3. **Product code:** default `IIU`; e.g. `CL` for CLion, locally with `--product CL`. The hub always uses `IIU`: it has no setting for another product.
-4. **gradle.properties keys:** IntelliJ Platform Plugin Template names (`pluginSinceBuild`, `pluginUntilBuild`, `platformVersion`). An empty `pluginUntilBuild` is open-ended and left alone.
+4. **Compatibility bounds.** The factory recognizes template properties (`pluginSinceBuild`,
+   `pluginUntilBuild`, `platformVersion`). In the root `build.gradle.kts`, it supports a single
+   direct `untilBuild = "263.*"` or `untilBuild.set("263.*")` on its own line inside
+   `intellijPlatform { pluginConfiguration { ideaVersion { ... } } }`. Unsupported finite
+   literals, ambiguous setters and chained expressions fail closed. The factory leaves
+   dynamic properties and open-ended ranges alone. A numeric bound nested in a provider
+   requires manual investigation. When the target exceeds the finite
+   range, check the proposed `NNN.*` upper bound and verification results before merging.
+   An unverified increase goes to a `[needs human]` draft. Verify the exact commit before
+   marking it ready.
 5. **Agent CLI flags:** CI pins Codex CLI `0.166.0` and Claude Code `2.1.337`. Check `reviewer_command` and `claude_reviewer_command` for full review and the session adapters for coordination and focused checks.

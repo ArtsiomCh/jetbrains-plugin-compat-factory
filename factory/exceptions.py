@@ -7,8 +7,10 @@ import os
 import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 
 from . import marketplace
+from .exception_sources import production_source, resource_roots, source_packages
 from .jetbrains import release_version
 
 
@@ -64,58 +66,140 @@ def _code(text):
     return "".join(result) + text[end:]
 
 
-def _root_version(text):
-    lines = text.split("\n")
+def _root_version(text, *, literals=None):
     stack = []
-    version = None
+    assignments = []
     code = _code(text)
-    # A newline can continue a qualified assignment or an else body without braces.
-    if re.search(r"(?:\.|\belse)\s*\n\s*version\s*=", code):
-        return None
+    unsafe = bool(re.search(r"(?:\.|\belse|\bdo)\s*\n\s*version\s*=", code))
     condition_parens = {match.end() - 1 for match in re.finditer(r"\b(?:if|while|for)\s*\(", code)}
     following_assignment = re.compile(r"\s*version\s*=(?!=)")
-    outer_paren = None
-    line_start = 0
-    for number, line in enumerate(code.split("\n")):
-        for token in re.finditer(r"[{}()\[\]]|\bversion\s*=(?!=)", line):
-            if token[0] in "{([":
-                if not stack and token[0] == "(":
-                    outer_paren = line_start + token.start()
-                stack.append(token[0])
-            elif token[0] in "})]":
-                if not stack or stack.pop() != {"}": "{", ")": "(", "]": "["}[token[0]]:
-                    return None
-                if not stack and token[0] == ")" and outer_paren in condition_parens:
-                    if following_assignment.match(code, line_start + token.end()):
-                        return None
-            elif not stack:
-                match = re.fullmatch(rf'version[ \t]*=[ \t]*"({_VERSION})"\s*', lines[number])
-                if version or not match:
-                    return None
-                version = match[1]
-        line_start += len(line) + 1
-    return version if not stack else None
+    for token in re.finditer(r"[{}()\[\]]|\bversion\s*=(?!=)", code):
+        if token[0] in "{([":
+            stack.append((token[0], token.start()))
+        elif token[0] in "})]":
+            if not stack:
+                return None
+            opening, pos = stack.pop()
+            if opening != {"}": "{", ")": "(", "]": "["}[token[0]]:
+                return None
+            if not stack and pos in condition_parens and following_assignment.match(code, token.end()):
+                unsafe = True
+        elif not stack:
+            # Masked comments preserve offsets even when they span the assignment.
+            rhs = re.compile(r"\s*(?:\(\s*)*").match(code, token.end())
+            match = re.compile(rf'"({_VERSION})"').match(text, rhs.end())
+            if match and literals is not None:
+                literals.add(match[1])
+            line_start = code.rfind("\n", 0, token.start()) + 1
+            direct = (match and "(" not in rhs[0] and not code[line_start:token.start()].strip()
+                      and re.match(r"[^\S\n]*;?[^\S\n]*(?:\n|$)", code[match.end():])
+                      and not re.match(r"\s*(?:\.|\+|\?)", code[match.end():]))
+            assignments.append(match[1] if direct else None)
+    return assignments[0] if not unsafe and not stack and len(assignments) == 1 else None
 
 
-def _build_versions(repo, commits):
-    requests = "".join(f"{sha}:build.gradle.kts\n" for sha in commits)
-    blobs = io.BytesIO(subprocess.check_output(["git", "cat-file", "--batch"], cwd=repo,
-                                               input=requests.encode(), timeout=120))
-    versions = {}
-    for sha in commits:
-        header = blobs.readline().split()
-        if header[-1] == b"missing":
+_METADATA = ("build.gradle.kts", "gradle.properties", "src/main/resources/META-INF/plugin.xml",
+             "resources/META-INF/plugin.xml", "META-INF/plugin.xml", "plugin.xml")
+
+
+def _metadata_versions(path, data):
+    if path == "build.gradle.kts":
+        literals = set()
+        version = _root_version(data, literals=literals)
+        # Preserve contradictory evidence even when no single assignment is usable.
+        if not version and len(literals) == 1:
+            # A non-version sentinel prevents inference on either side of an unsafe assignment.
+            literals.add("")
+        return literals
+    if path == "gradle.properties":
+        values = set()
+        continued = False
+        for line in data.splitlines():
+            if not continued and line.lstrip().startswith(("#", "!")):
+                continue
+            if not continued and (match := re.fullmatch(r"\s*(?:pluginVersion|version)(?:\s*[=:]\s*|\s+)(.*?)\s*", line)):
+                if match[1]:
+                    values.add(match[1])
+            continued = (len(line) - len(line.rstrip("\\"))) % 2 == 1
+        return values
+    # Only the descriptor's direct child counts. DTDs and entities have no role in version discovery.
+    if "<!DOCTYPE" in data:
+        return set()
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return set()
+    if root.tag != "idea-plugin":
+        return set()
+    return {value for node in root.findall("version") if not len(node) and (value := (node.text or "").strip())}
+
+
+def _history_versions(repo, commits):
+    # Resolve paths first so an unchanged descriptor is read and parsed only once.
+    paths = [(sha, path) for sha in commits for path in _METADATA]
+    requests = "".join(f"{sha}:{path}\n" for sha, path in paths).encode()
+    rows = subprocess.check_output(["git", "cat-file", "--batch-check"], cwd=repo, input=requests,
+                                   timeout=120).splitlines()
+    blobs = {}
+    total = 0
+    for (sha, path), row in zip(paths, rows, strict=True):
+        if row.endswith(b" missing"):
             continue
-        data = blobs.read(int(header[2]))
-        if blobs.read(1) != b"\n":
-            raise ValueError
-        if header[1] == b"blob" and (version := _root_version(data.decode(errors="replace"))):
-            versions[sha] = version
+        oid, kind, size = row.split()
+        if kind == b"blob":
+            if oid not in blobs:
+                total += int(size)
+            if int(size) > 1024 * 1024 or total > 64 * 1024 * 1024:
+                raise ValueError("Release history exceeds metadata limit")
+            blobs.setdefault(oid, []).append((sha, path))
+    versions = {sha: set() for sha in commits}
+    if blobs:
+        requests = b"".join(oid + b"\n" for oid in blobs)
+        stream = io.BytesIO(subprocess.check_output(["git", "cat-file", "--batch"], cwd=repo,
+                                                   input=requests, timeout=120))
+        for oid, locations in blobs.items():
+            actual, kind, size = stream.readline().split()
+            data = stream.read(int(size)).decode(errors="replace")
+            if actual != oid or kind != b"blob" or stream.read(1) != b"\n":
+                raise ValueError
+            parsed = {path: _metadata_versions(path, data) for path in {p for _, p in locations}}
+            for sha, path in locations:
+                versions[sha].update(parsed[path])
     return versions
 
 
-def releases(repo, base="HEAD"):
+def _infer(repo, base, tagged, ambiguous):
+    log = subprocess.check_output(["git", "log", "--first-parent", "-z", "--format=%H%x00%P%x00%s",
+                                   base, "--", *_METADATA], cwd=repo, timeout=120)
+    fields = iter(log.decode(errors="replace").split("\0")[:-1])
+    changes = [(sha, parents.split()[0], subject) for sha, parents, subject in zip(fields, fields, fields, strict=True)
+               if parents]
+    versions = _history_versions(repo, {rev for sha, parent, _ in changes for rev in (sha, parent)})
+    inferred = {}
+    # The oldest parent can already declare a version, without an introducing transition.
+    initial = versions[changes[-1][1]] if changes else set()
+    for sha, parent, subject in changes:
+        current, previous = versions[sha], versions[parent]
+        if current == previous:
+            continue
+        # A subject can contradict a transition but cannot establish one on its own.
+        claim = re.match(rf"(?i)^(?:release\s+)?v?({_VERSION})(?=[:\s]|$)", subject)
+        for version in current - tagged:
+            if not re.fullmatch(_VERSION, version):
+                continue
+            if (len(current) != 1 or len(previous) != 1 or not re.fullmatch(_VERSION, next(iter(previous)))
+                    or version in inferred or version in initial
+                    or (claim and claim[1] != version)):
+                ambiguous.add(version)
+            else:
+                inferred[version] = (sha, True)
+    return {v: value for v, value in inferred.items() if v not in ambiguous}
+
+
+def releases(repo, base="HEAD", *, ambiguous=None):
     """Map versions to (commit, inferred). Even an unusable exact tag blocks inference."""
+    if ambiguous is None:
+        ambiguous = set()
     refs = subprocess.check_output(["git", "for-each-ref", "--format=%(refname)", "refs/tags"],
                                    cwd=repo, timeout=30).decode(errors="replace").splitlines()
     tags = {ref: m[1] for ref in refs if (m := re.fullmatch(rf"refs/tags/v?({_VERSION})", ref))}
@@ -128,45 +212,27 @@ def releases(repo, base="HEAD"):
             sha, kind, *_ = row.split()
             resolved.setdefault(version, set()).add(sha if kind == "commit" else None)
     result = {v: (next(iter(ids)), False) for v, ids in resolved.items() if len(ids) == 1 and None not in ids}
+    ambiguous.update(resolved.keys() - result.keys())
     # A shallow boundary can hide a competing release.
-    if subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=repo, timeout=30).strip() != b"false":
-        return result
-    log = subprocess.check_output(["git", "log", "--first-parent", "--grep=^Release ", "-z",
-                                   "--format=%H%x00%P%x00%s", base, "--"], cwd=repo, timeout=120)
-    fields = iter(log.decode(errors="replace").split("\0")[:-1])
-    candidates = []
-    for sha, parents, subject in zip(fields, fields, fields, strict=True):
-        match = re.match(rf"Release ({_VERSION}):", subject)
-        if parents and match and match[1] not in resolved:
-            candidates.append((match[1], sha, parents.split()[0]))
-    if candidates:
-        versions = _build_versions(repo, sorted({c for _, sha, parent in candidates for c in (sha, parent)}))
-        inferred = {}
-        for version, sha, parent in candidates:
-            if versions.get(sha) == version and parent in versions and versions[parent] != version:
-                inferred.setdefault(version, []).append(sha)
-        result.update({v: (ids[0], True) for v, ids in inferred.items() if len(ids) == 1})
+    if subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=repo, timeout=30).strip() == b"false":
+        result.update(_infer(repo, base, set(resolved), ambiguous))
     return result
 
 
 def inventory():
     repo = os.environ["PLUGIN_REPO"]
-    # Read committed blobs, not a checkout's symlinks or build configuration.
-    grep = subprocess.run(["git", "grep", "-h", "-E", "^package[[:space:]]+", "HEAD", "--",
-                           ":(glob)**/src/main/**/*.kt", ":(glob)**/src/main/**/*.java"],
-                          cwd="plugin", capture_output=True, timeout=120)
-    if grep.returncode not in (0, 1):
-        raise ValueError
-    packages = set()
-    for line in grep.stdout.decode(errors="replace").splitlines():
-        match = re.fullmatch(r"package\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+);?\s*", line, re.ASCII)
-        if match:
-            packages.add(match[1])
+    packages = {package for _, package in source_packages("plugin")}
+    ambiguous = set()
+    versions = releases("plugin", ambiguous=ambiguous)
+    if ambiguous:
+        summary("Ambiguous release mappings excluded. Investigate " +
+                ", ".join(f"`{v}`" for v in sorted(ambiguous)[:100]) + ".")
     prs = github(f"repos/{repo}/pulls?state=all&per_page=100", pages=True)
     handled = [p["head"]["ref"].split("/")[1] for p in prs
                if re.fullmatch(r"exception/[a-f0-9]{64}", p["head"]["ref"])
                and (p["head"].get("repo") or {}).get("full_name", "").lower() == repo.lower()]
-    output("versions", sorted(releases("plugin")))
+    output("versions", sorted(versions))
+    output("ambiguous", sorted(ambiguous))
     output("packages", sorted(packages))
     output("handled", sorted(set(handled)))
 
@@ -335,11 +401,12 @@ def excerpts(repo, commit, frames, *, require_declaration=False):
     sources = {}
     paths = subprocess.check_output(["git", "ls-tree", "-rz", "--name-only", commit], cwd=repo,
                                     timeout=60).decode(errors="replace").split("\0")
+    resources = resource_roots(repo, commit) if "build.gradle.kts" in paths else ()
     for frame in frames:
         owner, method = frame.rsplit(".", 1)
         package, name = owner.split("$", 1)[0].rsplit(".", 1)
         filenames = {name + ".java", name + ".kt", name.removesuffix("Kt") + ".kt"}
-        candidates = [p for p in paths if "/src/main/" in "/" + p and p.split("/")[-1] in filenames]
+        candidates = [p for p in paths if p.split("/")[-1] in filenames and production_source(p, package, resources)]
         if require_declaration and len(candidates) > 4:
             continue
         for path in candidates[:4]:

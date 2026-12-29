@@ -5,6 +5,15 @@ Dates are when an item was found; the decisions they refer to are in
 
 ## Open items
 
+- **Hub rollout (2026-12-29, pending).** After the implementation reaches main, land all four
+  caller pins before or with the new inventory. Verify target and existing IDE reports on
+  literal and provider-based lists, including a newer EAP alongside a scheduled release.
+  Check the proposed finite upper bound and verification results before merging any bump.
+  Confirm an unverified increase stays a marked `[needs human]` draft.
+  Confirm exception inventory, ambiguous versions and empty polls in private summaries.
+  The branch restriction test for the Marketplace environment is deferred and remains
+  outstanding. See [operations](operations.md#marketplace-exceptions).
+
 - **Tested on a real PR (2026-11-22, TerminaLinker PR 1, an `also_fix=deprecated` run):** fixer, reviewer and `open_pr`. The merged PR carries a human fix on top (c2aa83e), so the factory's own result wasn't what shipped; see the 2026-11-22 intent entry and item W.
 - **X (2026-11-25):** verify runs the plugin's tests only against the build it compiles with. A test valid on 253 broke on 263 (`TestOnlyThreading`'s helper, item W's CI replay), and only the reviewer noticed. Possible step: a second test run with `platformVersion` set to the target.
 - **Y (2026-11-25, moved to the hub 2026-12-02):** a login refresh hasn't run on CI yet (terminalinker's never came due before the cutover). The hub's login (uploaded 2026-12-02) comes due on the first run after about 2026-12-10. Check that run's first `codex-login` log: "GH_TOKEN can write the factory-github secrets" and the same for factory-ai (the probes), "Codex login refreshed", "Saved the Codex login ... (factory-github)" and "Copied ... (factory-ai)". If it failed, [log Codex in again](operations.md#log-codex-in-for-ci) with `--env factory-github`.

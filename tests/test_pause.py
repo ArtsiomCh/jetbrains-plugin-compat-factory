@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from factory import nodes, pause, publish, quota, repo_ops, routes
+from factory import gradle_bound, nodes, pause, publish, quota, repo_ops, routes
 from factory.repo_ops import sh
 
 SHA_A, SHA_B, SHA_C = "a" * 40, "b" * 40, "c" * 40
@@ -342,6 +342,7 @@ def test_a_first_pause_opens_a_labelled_draft(gh, monkeypatch):
 
 
 def test_older_retry_cannot_undo_a_later_pause_at_the_same_head(gh, monkeypatch):
+    monkeypatch.setattr(gradle_bound, "_script_at", lambda repo, ref: "")
     view = pr(9, block(head=SHA_C), head=SHA_C)
     monkeypatch.setattr(publish, "pr_view", lambda *args: view)
     monkeypatch.setattr(publish, "factory_sha", lambda: SHA_B)

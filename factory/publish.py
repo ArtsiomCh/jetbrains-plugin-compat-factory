@@ -17,7 +17,9 @@ from typing import Literal, get_args
 
 from . import limits, routes
 from . import pause as pause_mod
-from .repo_ops import (add_label, added_paths, comment_pr, comments_text, current_remote, gh_env, guard_checks, has_label, head_prs,
+from .exception_sources import FLAT_TEST, resource_roots, source_kind, source_packages, test_root
+from .gradle_bound import check_bound
+from .repo_ops import (SetupError, add_label, added_paths, comment_pr, comments_text, current_remote, gh_env, guard_checks, has_label, head_prs,
                        parse_pr_url, pr_view, protected_paths, remove_label, rev, run, sh, sh_stdout, tail, update_pr)
 
 VERSION = 1
@@ -162,13 +164,37 @@ def exception_sources(repo, base, sha):
     if fields.pop() or len(fields) % 2:
         return False
     production = False
+    flat_packages = None
+    test_roots = set()
+    try:
+        resources = resource_roots(repo, base)
+    except (OSError, RuntimeError):
+        return False
     for header, path in zip(fields[::2], fields[1::2]):
         entry = re.fullmatch(r":(000000|100644|100755) (000000|100644|100755) ([0-9a-f]+) ([0-9a-f]+) ([AMD])", header)
-        source = re.fullmatch(r"(?:[^/]+/)*src/(main|test)/(?:java|kotlin)/.+\.(?:kt|java)", path)
-        if not entry or not source or {"buildSrc", "build-logic", "gradle"}.intersection(path.split("/")[:-1]):
+        if not entry or path.startswith(resources):
             return False
-        production |= source[1] == "main" and entry[3] != entry[4]
-    return production
+        if FLAT_TEST.fullmatch(path):
+            test_roots.add("tests")
+            continue
+        source = source_kind(path)
+        if not source:
+            return False
+        if source == "test" and path.startswith("src/test/"):
+            test_roots.add("src/test")
+        if source == "flat":
+            # Only a production package present on the pinned base can authorize this wider root.
+            if flat_packages is None:
+                flat_packages = {p.rsplit("/", 1)[0] for p, _ in source_packages(repo, base) if source_kind(p) == "flat"}
+            if path.rsplit("/", 1)[0] not in flat_packages:
+                return False
+        production |= source != "test" and entry[3] != entry[4]
+    if not production or not test_roots:
+        return production
+    try:
+        return test_roots == {test_root(repo, base)}
+    except (OSError, RuntimeError):
+        return False
 
 
 _TYPES = {"draft": bool, "cleanup": bool, "ready": bool, "held": bool, "number": int, "progress": dict,
@@ -335,8 +361,8 @@ def reconcile(i: Intent, lease: str | None) -> dict:
                 if pr.get("baseRefName", i.base) != i.base or tip != i.sha:
                     raise Refused(f"PR {pr['url']} no longer matches the saved write")
                 matching.append(pr)
-            if i.label and matching:
-                return _existing_pause(_initial_pr(i), matching)
+            if i.draft and matching:
+                return _existing_draft(_initial_pr(i), matching)
             return execute(i, lease, pushed=tip == i.sha)
     return execute(i, lease)
 
@@ -428,22 +454,23 @@ def _retry_body(expected_body: str, actual: str, *, first_pause=False) -> str:
     return expected_body
 
 
-def _existing_pause(i: Intent, prs: list[dict]) -> dict:
-    # A crash before labelling and a maintainer removing the label look identical.
+def _existing_draft(i: Intent, prs: list[dict]) -> dict:
     if len(prs) != 1:
-        raise Refused(f"Ambiguous paused PRs from {i.branch}")
+        raise Refused(f"Ambiguous drafts from {i.branch}")
     pr = pr_view(prs[0]["number"], i.worktree)
-    try:
-        actual = (pr.get("body") or "").replace("\r\n", "\n")
-        marker = parse_provenance(actual)
-    except ValueError as error:
-        raise Refused("Cannot identify the paused PR's operation") from error
-    body = _retry_body(i.body.replace("\r\n", "\n"), actual, first_pause=True)
-    if (pr.get("state") != "OPEN" or pr.get("isDraft") is not True or not has_label(pr, i.label)
+    actual = (pr.get("body") or "").replace("\r\n", "\n")
+    if i.label:
+        # A crash before labelling and a maintainer removing the label look identical.
+        try:
+            if parse_provenance(actual).run_id != i.op or not has_label(pr, i.label):
+                raise Refused(f"Paused PR from {i.branch} no longer matches the saved write")
+        except ValueError as error:
+            raise Refused("Cannot identify the paused PR's operation") from error
+    if (pr.get("state") != "OPEN" or pr.get("isDraft") is not True
             or pr.get("headRefName") != i.branch or pr.get("headRefOid") != i.sha
-            or pr.get("baseRefName") != i.base or marker.run_id != i.op
-            or pr.get("title") != i.title or actual != body):
-        raise Refused(f"Paused PR from {i.branch} no longer matches the saved write")
+            or pr.get("baseRefName") != i.base or pr.get("title") != i.title
+            or actual != _retry_body(i.body.replace("\r\n", "\n"), actual, first_pause=bool(i.label))):
+        raise Refused(f"Draft PR from {i.branch} no longer matches the saved write")
     url = pr["url"]
     return {"pr_url": url, "status": status(i), "history": [i.done.replace("{url}", url)]}
 
@@ -456,8 +483,8 @@ def _push_and_pr(i: Intent, lease: str | None = None, *, pushed: bool = False) -
     prs = _branch_prs(i)
     if EXCEPTION_BRANCH.fullmatch(i.branch) and prs:
         return {"status": "already_handled", "history": ["Exception PR already exists"]}
-    if i.label and prs:
-        return _existing_pause(i, prs)
+    if i.draft and prs:
+        return _existing_draft(i, prs)
     if theirs := [p for p in prs if p.get("headRefOid") != i.sha]:
         raise RuntimeError(f"PR {theirs[0]['url']} from {i.branch} was opened while this run worked; "
                            "not overwriting it")
@@ -474,8 +501,8 @@ def _push_and_pr(i: Intent, lease: str | None = None, *, pushed: bool = False) -
     prs = _branch_prs(i)
     if EXCEPTION_BRANCH.fullmatch(i.branch) and prs:
         return {"status": "already_handled", "history": ["Exception PR already exists"]}
-    if i.label and prs:
-        return _existing_pause(i, prs)
+    if i.draft and prs:
+        return _existing_draft(i, prs)
     if existing := [p for p in prs if p.get("baseRefName", i.base) == i.base]:
         return existing[0]["url"]
     # The body on stdin: a failed call's error shows its command line, which the log would then show
@@ -521,7 +548,7 @@ def _publish_resumed(i: Intent) -> str:
     result = remote == local and actual == _retry_body(body, actual) and pr.get("title") == i.title
     if (i.block is None and pr["state"] == "OPEN" and not has_label(pr, pause_mod.LABEL)
             and result and pr.get("baseRefName") == i.base
-            and not (i.ready and pr.get("isDraft"))):
+            and pr.get("isDraft") is (not i.ready)):
         # This write finished; its response was lost. Not told apart: a takeover in the seconds
         # between the final body update and the label removal.
         return pr["url"]
@@ -560,6 +587,13 @@ def _publish_resumed(i: Intent) -> str:
 class Refused(Exception):
     """Nothing is published: the write isn't one the factory makes (execute), or a prepared run's
     recorded write doesn't fit what prepare recorded (checked). Not retried."""
+
+
+def require_bound(repo, base, sha, build):
+    try:
+        return check_bound(repo, base, sha, build)
+    except SetupError as e:
+        raise Refused(str(e)) from e
 
 
 MAX_TITLE, MAX_TEXT = 256, 65_536  # GitHub's limits
@@ -661,6 +695,7 @@ def candidate(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple
         tag = checked_tag(build)
         if i.tag != tag:
             raise Refused(f"{i.tag} isn't the prepared target's tag {tag}")
+        require_bound(repo, base_sha, base_sha, build)
         return Intent(kind="tag", worktree=str(repo), sha=base_sha, tag=tag, done=f"Pushed tag {tag}"), None
     if i.kind == "hand_over":
         return Intent(kind="hand_over", worktree=str(repo), number=resume["number"], url=resume["url"],
@@ -684,6 +719,8 @@ def candidate(i: Intent, record: dict, repo: Path, bundle: Path | None) -> tuple
         if i.evidence:
             sh(["git", "fetch", "-q", "--no-tags", str(bundle.resolve()), f"+{REVIEW_REF}:{REVIEW_REF}"],
                cwd=repo, check=True)
+    else:
+        require_bound(repo, base_sha, sha, build)
     if is_ready(i) or state.get("exception"):
         issues += ready_issues(repo, base_sha, sha)  # the prepared base is the merge base
     if issues:

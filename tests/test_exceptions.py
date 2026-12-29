@@ -174,6 +174,7 @@ def test_never_writes_on_other_terminal_routes(terminal, monkeypatch):
 
 @pytest.fixture
 def candidate(monkeypatch):
+    monkeypatch.setattr(publish, "resource_roots", lambda *args: ())
     record = dict(state=dict(exception=REPORT, run_id="a" * 32, target_build="263.1"), base="main",
                   branch="exception/" + FP, base_sha=BASE, branch_sha="", verify_only=False)
     intent = publish.Intent("pr", "wt", "done", sha=HEAD, branch=record["branch"], base="main", attempts=1,

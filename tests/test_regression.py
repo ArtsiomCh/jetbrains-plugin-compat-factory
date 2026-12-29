@@ -5,7 +5,7 @@ from xml.etree import ElementTree
 
 import pytest
 
-from factory import marketplace, regression
+from factory import exception_sources, marketplace, regression
 
 
 TEST = "src/test/kotlin/demo/CrashTest.kt"
@@ -73,6 +73,7 @@ Caused by: java.lang.NoClassDefFoundError: lib/Gone
 
 @pytest.fixture
 def runner(monkeypatch, tmp_path):
+    monkeypatch.setattr(regression, "test_root", lambda repo, base: "src/test")
     runs = []
     reports = {"base": (1, FAIL), "head": (0, PASS)}
     monkeypatch.setenv("GH_TOKEN", "private")
@@ -107,6 +108,44 @@ def runner(monkeypatch, tmp_path):
 def test_red_green(tmp_path, runner):
     assert regression.check(tmp_path, "base", "head", EVIDENCE)
     assert runner[0] == ["base", "head"]
+
+
+@pytest.mark.parametrize("main", ["", 'java.srcDir("src")', 'java.setSrcDirs(listOf("src", "more"))',
+                                  'java.setSrcDirs(listOf("src",))'])
+def test_flat_base_without_proven_roots_never_runs_gradle(tmp_path, runner, monkeypatch, main):
+    monkeypatch.setattr(regression, "test_root", exception_sources.test_root)
+    monkeypatch.setattr(exception_sources, "source_packages", lambda *a: [("src/org/demo/A.java", "org.demo")])
+    script = 'sourceSets { main { ' + main + ' } test { java.setSrcDirs(listOf("tests")) } }' if main else ""
+    monkeypatch.setattr(exception_sources, "_script_at", lambda *a: script)
+    for path in [TEST, "tests/demo/CrashTest.java"]:
+        monkeypatch.setitem(globals(), "TEST", path)
+        assert not regression.check(tmp_path, "base", "head", EVIDENCE)
+    assert not runner[0]
+
+
+def test_flat_java_red_green(tmp_path, runner, monkeypatch):
+    monkeypatch.setattr(regression, "test_root", exception_sources.test_root)
+    script = 'sourceSets { main { java.setSrcDirs(listOf("src")) } test { java.setSrcDirs(listOf("tests")) } }'
+    monkeypatch.setattr(exception_sources, "_script_at", lambda *a: script)
+    assert not regression.check(tmp_path, "base", "head", EVIDENCE)
+    assert not runner[0]
+    monkeypatch.setitem(globals(), "TEST", "tests/demo/CrashTest.java")
+
+    def added(cmd, **kwargs):
+        assert cmd[-3:] == ["--", "src/test", "tests"]
+        return (TEST + "\0").encode()
+
+    monkeypatch.setattr(subprocess, "check_output", added)
+    assert regression.check(tmp_path, "base", "head", EVIDENCE)
+    assert runner[0] == ["base", "head"]
+
+
+def test_mixed_roots_cannot_prove_flat_regression(tmp_path, runner, monkeypatch):
+    monkeypatch.setattr(regression, "test_root", lambda *a: "tests")
+    paths = b"tests/demo/CrashTest.java\0src/test/java/Other.java\0"
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: paths)
+    assert not regression.check(tmp_path, "base", "head", EVIDENCE)
+    assert not runner[0]
 
 
 def test_loader_message_is_private_and_conflicting_linkage_fails(tmp_path, runner):

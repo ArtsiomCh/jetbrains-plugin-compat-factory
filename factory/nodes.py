@@ -19,6 +19,8 @@ from .agents import (AGENT_TIMEOUT, LEFTOVERS_FILE, MAX_NOTES_BYTES, MESSAGE_TIM
                      new_notes_file, parse_spec, read_answers, read_leftovers, read_message_file, recover_commit_message,
                      review_history, reviewer_spec, run_coding_agent, run_reviewer, same_vendor_review,
                      second_reviewer_spec, summarize_agent_output, wrap_up_writes)
+from .gradle_bound import SCRIPT, bump_script
+from .gradle_target import verification_args
 from .jetbrains import latest_release, release_version
 from .platform_sources import branch_of_coord, ensure_sources, is_complete, sources_root, version_of_branch
 from .publish import LABEL_TEXT, checked_tag
@@ -302,19 +304,36 @@ def _drop_round(update: dict, why: str) -> None:
 # ---------------------------------------------------------------- 3. deterministic bump
 
 def bump_versions(state):
+    if state.get("exception"):
+        return {"history": ["Exception investigation keeps the plugin's version range"]}
     wt = Path(state["worktree"])
-    props = wt / "gradle.properties"
-    if not props.exists():
-        return {"history": ["No gradle.properties; leaving version ranges to the agent"]}
-    original = props.read_bytes().decode("utf-8", "surrogateescape")
-    text, notes = bump_gradle_properties(original, branch_of(state["target_build"]), state.get("platform_version"))
+    notes, edits = [], {}
+    for name in (SCRIPT, "gradle.properties"):
+        path = wt / name
+        if path.is_symlink():
+            raise SetupError(f"Refusing to edit symlink {name}")
+        if path.is_file():
+            original = path.read_bytes().decode("utf-8", "surrogateescape")
+            text, changes = _bump_file(state, name, original)
+            if changes:
+                edits[path] = text
+                notes.extend(changes)
     if notes:
-        props.write_bytes(text.encode("utf-8", "surrogateescape"))
+        for path, text in edits.items():
+            path.write_bytes(text.encode("utf-8", "surrogateescape"))
         target = f"{state['target_version']} ({state['target_build']})"
-        commit_all(wt, f"Widen compatibility to {target}\n\n" + "\n".join(notes) + "\n\n"
-                   f"So the plugin installs on {target}; the build, tests and Plugin Verifier on it "
-                   "run next on this branch.")
+        if not commit_all(wt, f"Widen compatibility to {target}\n\n" + "\n".join(notes) + "\n\n"
+                          f"So the plugin installs on {target}; the build, tests and Plugin Verifier on it "
+                          "run next on this branch."):
+            raise SetupError("Version bump did not produce a commit")
     return {"history": notes or ["Version range already covers the target"]}
+
+
+def _bump_file(state, name, original):
+    target = branch_of(state["target_build"])
+    if name == SCRIPT:
+        return bump_script(original, target)
+    return bump_gradle_properties(original, target, state.get("platform_version"))
 
 
 # ---------------------------------------------------------------- 4. build + Plugin Verifier
@@ -359,7 +378,8 @@ def verify(state):
         return _out_of_time(state, "before the verify")
     # Gradle runs build code the agent may have edited: no GitHub or AI credentials.
     started = time.monotonic()
-    rc, out = sh(cmd, cwd=wt, timeout=timeout, env=untrusted_env(target_ide=target_ide(state)))
+    with verification_args(wt, state) as extra:
+        rc, out = sh([*cmd, *extra], cwd=wt, timeout=timeout, env=untrusted_env(target_ide=target_ide(state)))
     minutes = (time.monotonic() - started) / 60
     # Cut short by the job's deadline, not the plugin's fault. The marker, not the code alone: a
     # verify command may exit 124 itself (repo_ops.run).
@@ -780,29 +800,34 @@ def _save_edits(wt: str, attempt: int) -> str:
 
 
 def _work_to_ship(state) -> bool:
-    """Worth a draft PR after the coder stopped: not an empty branch, nor only the factory's bump, whose
-    open draft would stop scheduled runs from trying the build again (detect_target)."""
+    """Keep finite Kotlin increases for human review even when the bump is the only work."""
     base = _tracking(state)
     changed = sh_stdout(["git", "diff", "--name-only", f"{base}...HEAD"], cwd=state["worktree"]).strip()
-    return bool(changed) and not _is_factory_bump(state, base)
+    return bool(changed) and (SCRIPT in changed.splitlines() or not _is_factory_bump(state, base))
 
 
 # ---------------------------------------------------------------- 6. independent review
 
 def _is_factory_bump(state, base: str) -> bool:
-    """The branch's whole change is exactly what bump_versions makes of the base's gradle.properties:
+    """The branch's whole change is exactly what bump_versions makes of the base's version files:
     deterministic and checked by the guards, nothing for a model to judge. Saves a review and the
     sources download per bump-only build. The file's content, not just its name: a maintainer commit
     or an added file must still get a review."""
     wt = state["worktree"]
-    if sh_stdout(["git", "diff", "--name-only", f"{base}...HEAD"], cwd=wt).split() != ["gradle.properties"]:
+    names = sh_stdout(["git", "diff", "--name-only", f"{base}...HEAD"], cwd=wt).splitlines()
+    if state.get("exception") or not names or set(names) - {SCRIPT, "gradle.properties"}:
         return False
+    if sh_stdout(["git", "diff", "--summary", f"{base}...HEAD"], cwd=wt):
+        return False  # added, deleted, renamed or changed mode
     merge_base = sh_stdout(["git", "merge-base", base, "HEAD"], cwd=wt).strip()
-    rc, before = sh(["git", "show", f"{merge_base}:gradle.properties"], cwd=wt)
-    if rc != 0:
-        return False
-    expected, _ = bump_gradle_properties(before, branch_of(state["target_build"]), state.get("platform_version"))
-    return expected != before and sh_stdout(["git", "show", "HEAD:gradle.properties"], cwd=wt) == expected
+    for name in names:
+        rc, before = sh(["git", "show", f"{merge_base}:{name}"], cwd=wt)
+        if rc != 0:
+            return False
+        expected, _ = _bump_file(state, name, before)
+        if expected == before or sh_stdout(["git", "show", f"HEAD:{name}"], cwd=wt) != expected:
+            return False
+    return True
 
 
 def _branch_files(wt: str, base: str) -> str:
@@ -1184,7 +1209,31 @@ def _publish(state, intent: publish.Intent, **update) -> dict:
     return publish_intent(state, intent, update, state.get("_lease"))
 
 
+def _bound_intent(state, intent):
+    if (intent.kind == "hand_over" or state.get("exception")
+            or not (state.get("pinned_base") or (Path(intent.worktree) / SCRIPT).is_file())):
+        return intent
+    original = publish.require_bound(intent.worktree, _tracking(state), intent.sha, state["target_build"])
+    if original is None or (state.get("verified_sha") == intent.sha and state.get("build_ok")
+                            and not has_blocking(state.get("problems", []))):
+        return intent
+    target = branch_of(state["target_build"])
+    if intent.kind == "tag" or (original >= target and publish.is_ready(intent)):
+        raise publish.Refused("A finite untilBuild requires successful verification of the published commit")
+    if original >= target:
+        return intent
+    # A human must take over. Drop pause instructions and any review receipt that could release a hold.
+    title = f"[needs human] Unverified untilBuild increase to {target}.*"
+    warning = (f"**Unverified increase from `{original}.*` to `{target}.*`.** "
+               f"Build, test and verify this commit against `{state['target_build']}` before marking ready.")
+    details = intent.body.partition("\n\n")[2] if intent.label or intent.block else intent.body
+    return dataclasses.replace(intent, title=title, body=pause_mod.with_block(warning + "\n\n" + details, None),
+                               draft=intent.kind == "pr", ready=False, held=False, evidence={},
+                               label="", label_text="", block=None, done="Escalated as draft PR: {url}")
+
+
 def publish_intent(state, intent, update, lease=None, *, retry=False):
+    intent = _bound_intent(state, intent)
     if state.get("auto_gate") and publish.is_ready(intent) and held_reason(state):
         raise publish.Refused("a held review cannot be published ready")
     if path := state.get("intent_file"):

@@ -16,6 +16,7 @@ group shapes or transport errors without printing response content. No title, ra
 report message, comment, signed URL or report ID leaves retrieval. The private hub receives
 hashed IDs and a bounded projection of version, build, class names and methods. Treat that
 projection and both sets of source excerpts as untrusted data in model prompts.
+An empty index (`[]`) completes the poll immediately. No resolved titles or traces are needed.
 
 The fingerprint hashes the deepest cause, missing class where relevant and up to five plugin
 frames with anonymous numeric suffixes normalized. Both collection and regression matching
@@ -28,10 +29,33 @@ facade. Reject ambiguous overloads and declarations whose scope cannot be establ
 Normalize slash-separated class names and discard the entire `PluginClassLoader(...)` suffix
 after a valid dotted class name in a `ClassNotFoundException`. Reject conflicting names.
 
-Prefer exact `VERSION` or `vVERSION` tags that peel to a single commit. Only when both are absent,
-accept one first-parent `Release VERSION:` commit changing the root `build.gradle.kts` literal
-version from a different literal. Check both files for one top-level assignment, ignoring
-comments, quoted examples and nested blocks. Recheck inference against the fetched base. That commit
+Discover production packages from Java and Kotlin declarations in root or module
+`src/main/{java,kotlin}` trees. Also accept a root `src/com/example/Thing.kt` or `.java`
+when its directory matches the declared package. Exclude test and build trees and sample
+projects embedded under a source set's resources from ownership, excerpts and publication.
+Read literal `resources.setSrcDirs(listOf(...))` paths in the pinned root Kotlin build's
+`sourceSets { main { ... } }`. A module named `resources` alone remains eligible.
+For a root Java source set explicitly mapped to `src`, accept a new Java regression under
+`tests/` only with the matching explicit test source set. Reject `src/test` there because it
+would compile into production. If the pinned base has flat production packages but the
+source sets are unclear, refuse test changes and independent reproduction. Standard
+builds keep their `src/test/{java,kotlin}` roots.
+
+Exact `VERSION` and `vVERSION` tags take precedence. All present spellings must peel to the
+same commit. An unusable or conflicting tag blocks inference. For untagged versions in a
+full clone, look for a unique first-parent transition between two distinct literal versions.
+Combine the root Kotlin build's top-level `version`, root `gradle.properties` keys
+`pluginVersion` and `version`, and the direct `<idea-plugin>` child `<version>` from
+`src/main/resources/META-INF/plugin.xml`, `resources/META-INF/plugin.xml`, `META-INF/plugin.xml`
+or root `plugin.xml`. Ignore empty property and descriptor values. The recognized values
+must agree on each side, including conflicting Kotlin literals even when a property also
+supplies a version. Indentation, trailing comments and a terminating semicolon preserve
+a direct assignment. Keep conflicting literals across line breaks, block comments and
+parentheses. Wrapped or conditional assignments cannot prove a release. A version seen at
+the root commit and reintroduced later is ambiguous.
+A version claim at
+the start of the subject can contradict a transition but cannot prove one. Exclude ambiguous
+mappings and recheck inference against the fetched base. That commit
 may differ from the distributed artifact, so inferred proposals stay in draft even with
 a matching regression receipt. The hub records selection before compute so retries cannot
 consume the same budget every night. Select an unseen eligible sample first and record only
@@ -164,12 +188,26 @@ History: [check every build][h-1120-builds].
 
 ## Verification must cover the target
 
+Compatibility runs may propose raising a supported finite upper bound to the target branch's
+`NNN.*` in a PR. Keep open-ended ranges open and leave the lower bound alone. A bound-only
+change still goes through verification and the maintainer decides whether to merge.
+For the [root Kotlin literal](operations.md#verify-against-your-setup), keep the greater
+of the original and target branch numbers. Refuse unsupported numeric expressions,
+including literals nested in providers or multiline `if` branches, at bump and publication.
+Ready PRs and checked tags require successful
+verification of the exact commit. If an increase fails verification or lacks current results,
+publish only a `[needs human]` draft with an explicit warning. End any pause and keep it
+ineligible for automatic confirmation. Unchanged bounds retain normal escalation and pause handling.
+Exception runs never widen the range.
+
 A clean verify counts only if Plugin Verifier wrote a report directory for the target build or a newer build
 of the same branch (`target_verified`, which checks the directory's name, not its contents); otherwise the problem kind is `unverified` and the run escalates instead of shipping or tagging
 an unchecked build. That is the plugin's setup, not the coder's to fix, so no attempt is spent on it. The
 factory names the target to Gradle as the property `compatFactoryTargetIde`, so the plugin's
 `pluginVerification` block can check exactly that build
-([operations](operations.md#verify-against-your-setup)).
+([operations](operations.md#verify-against-your-setup)). For a recognized explicit IDEA list
+in the root Kotlin build, the default verification command can append the target at runtime.
+Keep the plugin's existing IDEs so its oldest supported build is still checked if configured.
 
 Blocking kinds are `build`, `compatibility`, `invalid-plugin` and `unverified`. Verify runs the plugin's
 tests only against the build it compiles with; test code is checked against the target by the reviewer.
@@ -514,8 +552,9 @@ History: [normal PRs][h-1120-prs], [one round][h-1217-round].
   nothing would check the result. An earlier round's record (before a `retry_review`) stays for the PR. The
   login available at CI setup determines the default reviewer vendor for the run.
 - **Second reviewer:** never stops the run: skipped as above.
-- **Coder:** a usage limit ends the attempts; the routes ship what the branch has. A branch holding only the
-  factory's bump ends `agent_unavailable` with no PR or tag, since a bump-only draft would stop scheduled runs
+- **Coder:** a usage limit ends the attempts; the routes ship what the branch has. Keep a finite Kotlin
+  increase for human review. A branch holding only the factory's properties bump ends
+  `agent_unavailable` with no PR or tag, since a bump-only draft would stop scheduled runs
   from retrying the build. On CI an attempt the limit stopped without a new commit pauses at once, without a
   verify that would only check the last commit again.
 - **Quota back pressure:** before each coder attempt and review the factory reads that CLI's quota
