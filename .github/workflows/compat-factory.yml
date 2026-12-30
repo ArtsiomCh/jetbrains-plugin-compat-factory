@@ -231,7 +231,7 @@ jobs:
     permissions:
       contents: read
       issues: write
-    uses: ArtsiomCh/jetbrains-plugin-compat-factory/.github/workflows/exceptions.yml@07c0dafe50eb2819d13c78f9e3221db55549c9c8
+    uses: ArtsiomCh/jetbrains-plugin-compat-factory/.github/workflows/exceptions.yml@965673edee4c34911e1cefc357520d24695cc79a
     with:
       repo: ${{ matrix.repo }}
       owner: ${{ matrix.owner }}
