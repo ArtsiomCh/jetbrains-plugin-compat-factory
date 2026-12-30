@@ -3,6 +3,13 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-30 — Recognize the empty Marketplace index response
+
+Marketplace returned HTTP 404 with “No plugin exceptions found” for plugins 26998 and 10828.
+The collector now treats that exact index response as an empty poll. A generic 404 could
+otherwise clear tracker history on a failed request. The CLI now identifies the failing
+operation and HTTP status without copying private reports or signed URLs into logs.
+
 ## 2026-12-29 — Pass the Marketplace token by name
 
 Inventory succeeded but retrieval received an empty token despite the protected environment

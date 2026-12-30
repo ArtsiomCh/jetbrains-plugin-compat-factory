@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from http.client import HTTPSConnection
 from urllib.parse import parse_qs, urlsplit
 
@@ -23,24 +24,63 @@ class _InvalidBody(ValueError):
     pass
 
 
-def _get(path: str, token: str, *, allow_redirect: bool = False) -> str:
+class CollectionError(RuntimeError):
+    """Safe to display in the private workflow log."""
+
+
+@dataclass
+class _Request:
+    operation: str
+    reason: str = "transport error"
+    status: int | None = None
+
+
+def _empty_index(body: str) -> bool:
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError
+        return obj
+
+    obj = json.loads(body, object_pairs_hook=unique)
+    return (obj == {"statusCode": 404, "message": "No plugin exceptions found"}
+            and type(obj["statusCode"]) is int)
+
+
+def _get(path: str, token: str, request: _Request) -> str:
     host = _HOST
     headers = {"Authorization": f"Bearer {token}"}
     for hop in range(2):
+        request.status = None
+        request.reason = "transport error"
         connection = HTTPSConnection(host, timeout=20)
         try:
             connection.request("GET", path, headers=headers)
             with connection.getresponse() as response:
-                if response.status == 200:
+                if type(response.status) is not int or not 100 <= response.status <= 599:
+                    raise ValueError
+                request.status = response.status
+                empty_candidate = request.operation == "index" and not hop and response.status == 404
+                if response.status == 200 or empty_candidate:
                     data = response.read(_LIMIT + 1)
+                    request.reason = "invalid response"
                     if len(data) > _LIMIT:
                         raise _InvalidBody
+                    if getattr(response, "length", None):
+                        raise ValueError
                     try:
-                        return data.decode("utf-8")
+                        body = data.decode("utf-8")
                     except UnicodeDecodeError:
                         raise _InvalidBody from None
-                if not allow_redirect or hop or response.status not in (301, 302, 303, 307, 308):
+                    if empty_candidate:
+                        if not _empty_index(body):
+                            raise ValueError
+                        return "[]"
+                    return body
+                request.reason = "unexpected status"
+                if request.operation == "resolved" or hop or response.status not in (301, 302, 303, 307, 308):
                     raise ValueError
+                request.reason = "invalid redirect"
                 location = response.getheader("Location")
         finally:
             connection.close()
@@ -58,14 +98,9 @@ def _get(path: str, token: str, *, allow_redirect: bool = False) -> str:
     raise ValueError
 
 
-def _unresolved(groups, resolved) -> tuple[list, int]:
-    if (not isinstance(groups, list) or len(groups) > _MAX_ROWS
-            or not isinstance(resolved, list) or len(resolved) > _MAX_ROWS
-            or not all(isinstance(title, str) and title.strip() for title in resolved)):
+def _validate_index(groups) -> None:
+    if not isinstance(groups, list) or len(groups) > _MAX_ROWS:
         raise ValueError
-    titles = set(resolved)
-    rows = []
-    missing = 0
     total = 0
     for group in groups:
         if not isinstance(group, dict):
@@ -77,9 +112,19 @@ def _unresolved(groups, resolved) -> tuple[list, int]:
         total += len(reports)
         if total > _MAX_ROWS:
             raise ValueError
-        if title not in titles:
-            missing += count - len(reports)
-            rows.extend(reports)
+
+
+def _unresolved(groups, resolved) -> tuple[list, int]:
+    if (not isinstance(resolved, list) or len(resolved) > _MAX_ROWS
+            or not all(isinstance(title, str) and title.strip() for title in resolved)):
+        raise ValueError
+    titles = set(resolved)
+    rows = []
+    missing = 0
+    for group in groups:
+        if group["title"] not in titles:
+            missing += group["reportCount"] - len(group["reports"])
+            rows.extend(group["reports"])
     return rows, missing
 
 
@@ -200,18 +245,27 @@ def _diagnosis(trace: str, prefixes: tuple[str, ...]) -> dict:
 def collect(plugin_id: int, token: str, prefixes: tuple[str, ...], *,
             on_skipped: Callable[[int], None] | None = None) -> list[dict]:
     """Keep valid reports on partial polls, without leaking private error details."""
+    plugin = ""
+    request = _Request("configuration", "invalid input")
     try:
-        if type(plugin_id) is not int or plugin_id <= 0 or not re.fullmatch(r"[!-~]+", token):
+        if type(plugin_id) is not int or not 0 < plugin_id < 2**31:
+            raise ValueError
+        plugin = f" for plugin {plugin_id}"
+        if not re.fullmatch(r"[!-~]+", token):
             raise ValueError
         packages = tuple(p.removesuffix(".") + "." for p in prefixes)
         if any(not re.fullmatch(rf"(?:{_IDENT}\.)+", p) for p in packages):
             raise ValueError
         base = f"/api/plugins/{plugin_id}/exceptions"
-        groups = json.loads(_get(base, token, allow_redirect=True))
+        request = _Request("index")
+        groups = json.loads(_get(base, token, request))
+        _validate_index(groups)
         if groups == []:
             return []
-        resolved = json.loads(_get(base + "/resolved", token))
+        request = _Request("resolved")
+        resolved = json.loads(_get(base + "/resolved", token, request))
         rows, missing = _unresolved(groups, resolved)
+        request = _Request("index", "invalid reports", 200)
         seen = set()
         skipped = 0
         result = []
@@ -224,7 +278,8 @@ def collect(plugin_id: int, token: str, prefixes: tuple[str, ...], *,
                 continue
             seen.add(report)
             try:
-                trace = _get(f"{base}/{report}/stacktrace", token, allow_redirect=True)
+                request = _Request("trace")
+                trace = _get(f"{base}/{report}/stacktrace", token, request)
             except _InvalidBody:
                 skipped += 1
                 continue
@@ -245,6 +300,8 @@ def collect(plugin_id: int, token: str, prefixes: tuple[str, ...], *,
             on_skipped(skipped + missing)
         return result
     except Exception:
-        # Even transport errors can include the signed URL or a private response body.
+        # Raise outside the handler so even the exception context excludes signed URLs and bodies.
         pass
-    raise RuntimeError("Marketplace exception collection failed")
+    status = f" (HTTP {request.status})" if request.status is not None else ""
+    raise CollectionError(f"Marketplace exception collection failed{plugin}: "
+                          f"{request.operation}: {request.reason}{status}")

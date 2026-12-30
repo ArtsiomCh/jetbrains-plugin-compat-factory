@@ -17,6 +17,11 @@ report message, comment, signed URL or report ID leaves retrieval. The private h
 hashed IDs and a bounded projection of version, build, class names and methods. Treat that
 projection and both sets of source excerpts as untrusted data in model prompts.
 An empty index (`[]`) completes the poll immediately. No resolved titles or traces are needed.
+Only a direct Marketplace index HTTP 404 with the exact UTF-8 JSON object
+`{"statusCode":404,"message":"No plugin exceptions found"}` has the same meaning.
+Require an integer code and unique keys. All other 404s fail collection, including S3 responses.
+Failure diagnostics are limited to a validated plugin ID, fixed operation and reason, and
+HTTP status when available.
 
 The fingerprint hashes the deepest cause, missing class where relevant and up to five plugin
 frames with anonymous numeric suffixes normalized. Both collection and regression matching

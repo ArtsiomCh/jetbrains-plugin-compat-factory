@@ -486,8 +486,15 @@ def main():
         raise ValueError
 
 
-if __name__ == "__main__":
+def _cli():
     try:
-        main()
+        return main()
+    except marketplace.CollectionError as error:
+        message = str(error)
     except Exception:
-        sys.exit("Private exception triage failed. Check inventory, access and response format.")
+        message = "Private exception triage failed. Check inventory, access and response format."
+    sys.exit(message)
+
+
+if __name__ == "__main__":
+    _cli()

@@ -19,6 +19,7 @@ Caused by: java.lang.NoClassDefFoundError: org/example/Absent
     at org.plugin.Controller.start(Controller.kt:6)
 """
 URL = "https://bucket.s3.eu-west-1.amazonaws.com/key?X-Amz-Signature=private"
+EMPTY = '{"statusCode":404,"message":"No plugin exceptions found"}'
 
 
 def group(*rows, title="private title"):
@@ -166,10 +167,57 @@ def test_empty_index_requires_success(network, status):
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("existing", [False, True])
-def test_empty_index_reconciles_only_existing_tracker(network, monkeypatch, existing, capsys):
+@pytest.mark.parametrize("body", [
+    "", "private", "null", "[" + EMPTY + "]", EMPTY + " private", EMPTY.encode("utf-16"),
+    EMPTY.encode() + b"\xff", EMPTY + " " * marketplace._LIMIT,
+    EMPTY.replace("404", "404.0"), EMPTY.replace("404", '"404"'), EMPTY.replace("404", "403"),
+    EMPTY.replace("found", "found."), EMPTY.replace("found", "Found"),
+    '{"statusCode":404}', EMPTY.replace("{", '{"extra":1,'),
+    EMPTY.replace("{", '{"statusCode":403,'), EMPTY.replace("{", '{"message":"private",'),
+], ids=lambda body: "oversized" if len(body) > marketplace._LIMIT else None)
+def test_reject_other_index_404(network, body):
     calls, responses = network
-    responses[:] = [Response("[]")]
+    responses[:] = [Response(body, status=404)]
+    with pytest.raises(marketplace.CollectionError) as error:
+        marketplace.collect(26998, "secret", ())
+    assert str(error.value) == "Marketplace exception collection failed for plugin 26998: index: invalid response (HTTP 404)"
+    assert error.value.__context__ is None
+    assert len(calls) == 1
+
+
+def test_incomplete_index_404(network):
+    _, responses = network
+    responses[0] = Response(EMPTY, status=404)
+    responses[0].length = 1  # Unread byte from the declared Content-Length.
+    with pytest.raises(marketplace.CollectionError, match="index: invalid response"):
+        marketplace.collect(26998, "secret", ())
+
+
+@pytest.mark.parametrize("endpoint,status", [
+    ("index", 200), ("index", 403), ("index", 503), ("index S3", 404),
+    ("resolved", 404), ("trace", 404), ("trace S3", 404),
+])
+def test_empty_marker_only_on_direct_index_404(network, endpoint, status):
+    calls, responses = network
+    operation = endpoint.split()[0]
+    del responses[["index", "resolved", "trace"].index(operation):]
+    if endpoint.endswith("S3"):
+        responses.append(Response(location=URL, status=302))
+    responses.append(Response(EMPTY, status=status))
+    with pytest.raises(marketplace.CollectionError) as error:
+        marketplace.collect(10828, "secret", ())
+    assert f"plugin 10828: {operation}:" in str(error.value)
+    assert str(error.value).endswith(f"(HTTP {status})")
+    assert error.value.__context__ is None
+    assert calls and not responses
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("body,status", [("[]", 200), (EMPTY, 404),
+                                         (' { "message":"No plugin exceptions found", "statusCode":404 } ', 404)])
+def test_empty_index_reconciles_only_existing_tracker(network, monkeypatch, existing, capsys, body, status):
+    calls, responses = network
+    responses[:] = [Response(body, status=status)]
     for key, value in dict(GITHUB_REPOSITORY="private/hub", PLUGIN_REPO="org/plugin", MARKETPLACE_ID="1",
                            MARKETPLACE_TOKEN="secret", PACKAGES="[]", HANDLED="[]", VERSIONS="[]").items():
         monkeypatch.setenv(key, value)
@@ -267,5 +315,36 @@ def test_transport_failure_after_success_is_fatal(network, capsys, failure):
     with pytest.raises(RuntimeError) as error:
         marketplace.collect(1, "secret", (), on_skipped=pytest.fail)
     assert error.value.__context__ is None
-    assert str(error.value) == "Marketplace exception collection failed"
+    reason = "invalid redirect" if failure.status == 301 else "unexpected status"
+    assert str(error.value) == f"Marketplace exception collection failed for plugin 1: trace: {reason} (HTTP {failure.status})"
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("mode", ["status", "transport", "configuration", "invalid_id"])
+def test_cli_exposes_only_safe_collection_diagnostics(network, monkeypatch, capsys, mode):
+    _, responses = network
+    monkeypatch.setattr(exceptions.sys, "argv", ["exceptions", "collect"])
+    monkeypatch.setenv("MARKETPLACE_ID", "26998")
+    monkeypatch.setenv("MARKETPLACE_TOKEN", "secret")
+    monkeypatch.setenv("PACKAGES", "[]")
+    prefix = "Marketplace exception collection failed for plugin 26998: index: "
+    if mode == "status":
+        responses[:] = [Response("private", status=401)]
+        expected = prefix + "unexpected status (HTTP 401)"
+    elif mode == "transport":
+        def fail(*args, **kwargs):
+            raise OSError(f"secret {URL} {REPORT}\n::warning::private")
+
+        monkeypatch.setattr(marketplace, "HTTPSConnection", fail)
+        expected = prefix + "transport error"
+    elif mode == "invalid_id":
+        monkeypatch.setenv("MARKETPLACE_ID", str(2**31))
+        expected = "Marketplace exception collection failed: configuration: invalid input"
+    else:
+        monkeypatch.setenv("PACKAGES", "private")
+        expected = "Private exception triage failed. Check inventory, access and response format."
+    with pytest.raises(SystemExit) as error:
+        exceptions._cli()
+    assert error.value.code == expected
+    assert error.value.__context__ is None
     assert capsys.readouterr() == ("", "")

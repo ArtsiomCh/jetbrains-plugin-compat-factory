@@ -20,7 +20,8 @@ Inventory and preparation share release discovery in `exceptions.py`. Git batch 
 and inspect version metadata on both sides of first-parent changes without executing scripts.
 Inventory lists ambiguous versions in its private summary and excludes them from selection.
 [exception_sources.py](../factory/exception_sources.py) classifies paths for package discovery,
-source matching and the publish guard. An empty Marketplace index skips resolved titles and
+source matching and the publish guard. Retrieval normalizes the [direct empty-index 404](design.md#marketplace-exception-policy)
+to an empty array. An empty Marketplace index skips resolved titles and
 trace requests and returns a complete poll with no groups. Preparation rechecks
 PR history and inferred commits against the fetched base, resolves IDEA release builds through
 the release feed and includes bounded source excerpts from the release and current base. The extractor

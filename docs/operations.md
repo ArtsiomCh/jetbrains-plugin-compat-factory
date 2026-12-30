@@ -37,7 +37,10 @@
    requires manual inspection. To disable polling, remove the entry's `exceptions` section.
 
 An empty index is a complete poll with zero groups. It skips the resolved-title and trace
-requests. Check the inventory summary for excluded ambiguous versions (up to 100 shown).
+requests. This includes the [specific empty-index 404](design.md#marketplace-exception-policy).
+For a failed poll, check the plugin ID, operation, reason and HTTP status in the retrieval log.
+Even private logs can retain signed download URLs and user reports, so the CLI omits raw
+error details. Check the inventory summary for excluded ambiguous versions (up to 100 shown).
 Inspect conflicting or unusable tags and repeated or inconsistent version changes there.
 
 Use full IDEA Ultimate builds (`IU-`). The factory discovers Java and Kotlin packages under
