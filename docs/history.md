@@ -3,6 +3,14 @@
 The dated decision log, newest first, with the incidents behind each decision. How the factory works now is in [design.md](design.md); open items are in
 [open-items.md](open-items.md). A new decision gets an entry here and updates design.md in the same commit.
 
+## 2026-12-30 — Narrow verify-only permissions and lock CI installs
+
+Verify-only never hands over a paused PR, so prepare can use the same read permissions as
+exception runs. Publish now excludes verify-only even if compute requests a write.
+Separate npm locks cover the selected CLIs and their platform packages. The public tests
+now install hash-checked wheels, including pytest, and have a 15-minute limit.
+Dependabot skips all three reusable workflow references so they stay together with `FACTORY_SHA`.
+
 ## 2026-12-30 — Recognize the empty Marketplace index response
 
 Marketplace returned HTTP 404 with “No plugin exceptions found” for plugins 26998 and 10828.

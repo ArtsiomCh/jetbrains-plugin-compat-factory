@@ -474,12 +474,17 @@ Run them in the factory checkout, with its venv active. `upload` checks the logi
 CI runs only pinned code ([design](design.md#ci-setup)).
 - **The factory, in a hub:** copy `compat-factory.yml` from this repository's main into the hub again, keeping your own `cron` if you changed it. Check `FACTORY_SHA` and all three `uses:` references (`compat-plugin.yml`, `compat-evaluate.yml` and `exceptions.yml`) against the same full commit. Review inputs, secrets and action pins too. The plugins job refuses a `FACTORY_SHA` that isn't on this repository's default branch or a `uses:` pin that differs from it.
 - **Actions:** merge Dependabot's PRs; each keeps the SHA and its version comment together.
-- **Agent CLIs:** change the version in `compat-plugin.yml` and `compat-evaluate.yml` together, then check the coder, reviewer and evaluator flags and test fresh and resumed structured turns in [sessions.py](../factory/orchestration/sessions.py).
-- **Python packages:** after changing `pyproject.toml`'s dependencies, or to take updates, regenerate the lock and run the tests against it:
+- **Agent CLIs:** edit the exact version in `.github/cli/claude/package.json` or `.github/cli/codex/package.json`. In that directory with no existing `node_modules`, run `npm install --package-lock-only --ignore-scripts` and review the lock, including the Linux x64 binary. Run `npm ci` with lifecycle scripts enabled, then `node_modules/.bin/claude --version` or `node_modules/.bin/codex --version`. Check the coder, reviewer and evaluator flags and test fresh and resumed structured turns in [sessions.py](../factory/orchestration/sessions.py).
+- **Python packages:** after changing `pyproject.toml`'s dependencies, or to take updates, regenerate the locks and run the tests against them on Linux with Python 3.12 in a fresh venv.
 
 ```bash
 echo setuptools | uv pip compile pyproject.toml - --generate-hashes --no-header --python-version 3.12 \
   --python-platform x86_64-unknown-linux-gnu --only-binary :all: --upgrade -o requirements.lock
+echo pytest | uv pip compile - --generate-hashes --no-header --python-version 3.12 \
+  --python-platform x86_64-unknown-linux-gnu --only-binary :all: --upgrade -o requirements-dev.lock
+pip install --require-hashes --only-binary :all: -r requirements.lock -r requirements-dev.lock
+pip install --no-deps --no-build-isolation .
+pytest -q
 ```
 
 ## Deploy options

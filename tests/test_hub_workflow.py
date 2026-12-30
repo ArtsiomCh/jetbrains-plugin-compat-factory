@@ -1,5 +1,6 @@
 """The hub workflows' trust rules (docs/design.md, "Agent code runs without publish rights"), checked on the
 YAML: a later edit that breaks one fails here, not on a nightly run."""
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -19,6 +20,8 @@ def load(name):
 HUB, PLUGIN, EVAL = load("compat-factory.yml"), load("compat-plugin.yml"), load("compat-evaluate.yml")
 JOBS = {**HUB["jobs"], **PLUGIN["jobs"]}
 TRUSTED = ("codex-login", "prepare", "publish")
+CLI_DIR = ".factory/.github/cli"
+HUB_WORKFLOWS = ("compat-factory.yml", "compat-plugin.yml", "compat-evaluate.yml", "exceptions.yml")
 
 
 def pinned_plugin():
@@ -48,15 +51,42 @@ def test_every_action_is_pinned_by_commit(workflow):
 
 
 def test_every_cli_install_is_pinned():
-    texts = [p.read_text(encoding="utf-8") for p in WORKFLOWS.glob("*.yml")]
-    installs = [pkg for text in texts for line in re.findall(r"npm install -g ([^\n\"]+)", text)
-                for pkg in line.split()]
-    assert installs and all(re.fullmatch(r"@[\w-]+/[\w-]+@\d+\.\d+\.\d+", p) for p in installs), installs
+    installs = []
+    for path in WORKFLOWS.glob("*.yml"):
+        for job, config in load(path.name)["jobs"].items():
+            for step in config.get("steps", []):
+                run = step.get("run", "")
+                if not re.search(r"\bnpm\b", run):
+                    continue
+                assert run.splitlines()[:2] == [
+                    "npm ci --no-audit --no-fund", 'echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"']
+                assert run.count("npm ") == 1 and step["if"]
+                installs.append((path.name, job, step["working-directory"]))
+    expected = [("compat-plugin.yml", "codex-login", f"{CLI_DIR}/codex")]
+    for job in ("compute", "confirm", "evaluate"):
+        workflow = "compat-evaluate.yml" if job == "evaluate" else "compat-plugin.yml"
+        expected.extend((workflow, job, f"{CLI_DIR}/{provider}") for provider in ("claude", "codex"))
+    assert sorted(installs) == sorted(expected)
+
+
+@pytest.mark.parametrize("provider,package", [("claude", "@anthropic-ai/claude-code"), ("codex", "@openai/codex")])
+def test_provider_lock_covers_the_cli_and_linux_binary(provider, package):
+    directory = WORKFLOWS.parent / "cli" / provider
+    deps = json.loads((directory / "package.json").read_text(encoding="utf-8"))["dependencies"]
+    packages = json.loads((directory / "package-lock.json").read_text(encoding="utf-8"))["packages"]
+    assert set(deps) == {package} and re.fullmatch(r"\d+\.\d+\.\d+", deps[package])
+    assert packages.pop("")["dependencies"] == deps
+    cli = f"node_modules/{package}"
+    assert packages[cli]["version"] == deps[package]
+    assert f"{cli}-linux-x64" in packages
+    for entry in packages.values():
+        assert entry["resolved"].startswith("https://registry.npmjs.org/")
+        assert re.fullmatch(r"sha512-[A-Za-z0-9+/]{86}==", entry["integrity"])
 
 
 def test_python_packages_come_only_from_the_hashed_lock():
     root = WORKFLOWS.parents[1]
-    installs = [line.strip() for name in ("compat-factory.yml", "compat-plugin.yml", "compat-evaluate.yml")
+    installs = [line.strip() for name in HUB_WORKFLOWS
                 for line in (WORKFLOWS / name).read_text(encoding="utf-8").splitlines() if "pip install" in line]
     assert len(installs) == 22, installs  # two installs per Python job
     for line in installs:
@@ -67,6 +97,18 @@ def test_python_packages_come_only_from_the_hashed_lock():
     deps = re.search(r"dependencies = \[(.*?)\]", (root / "pyproject.toml").read_text(encoding="utf-8"), re.S)[1]
     wanted = {re.match(r"[A-Za-z0-9_.-]+", d)[0].lower() for d in re.findall(r'"([^"]+)"', deps)}
     assert wanted | {"setuptools"} <= pinned, (wanted | {"setuptools"}) - pinned
+
+
+def test_public_tests_use_locked_wheels_and_a_time_limit():
+    job = load("tests.yml")["jobs"]["pytest"]
+    assert job["timeout-minutes"] == 15
+    assert [line for step in job["steps"] for line in step.get("run", "").splitlines() if "pip install" in line] == [
+        "pip install --require-hashes --only-binary :all: -r requirements.lock -r requirements-dev.lock",
+        "pip install --no-deps --no-build-isolation .",
+    ]
+    lock = (WORKFLOWS.parents[1] / "requirements-dev.lock").read_text(encoding="utf-8")
+    hashed = set(re.findall(r"^([\w-]+)==\S+\s+\\\s+--hash=sha256:[a-f0-9]{64}", lock, re.M))
+    assert {"pytest", "iniconfig", "packaging", "pluggy", "pygments"} <= hashed
 
 
 FETCH = "Fetch the factory"
@@ -91,7 +133,7 @@ def test_each_called_job_runs_the_factory_from_the_workflows_own_commit(job):
 
 
 def test_the_factory_comes_only_from_the_called_workflows_commit():
-    for name in ("compat-factory.yml", "compat-plugin.yml", "compat-evaluate.yml"):
+    for name in HUB_WORKFLOWS:
         text = (WORKFLOWS / name).read_text(encoding="utf-8")
         assert not re.search(r"factory\.tar|factory_sha|factory_artifact|factory-dl", text), name
     assert not [s for s in steps("plugins") if s.get("uses", "").startswith("actions/upload-artifact")]
@@ -100,14 +142,15 @@ def test_the_factory_comes_only_from_the_called_workflows_commit():
 def test_the_hub_matrix_and_the_called_workflow_come_from_one_pinned_commit():
     env = HUB["jobs"]["plugins"]["env"]
     assert re.fullmatch(r"[0-9a-f]{40}", env["FACTORY_SHA"])
-    assert HUB["jobs"]["run"]["uses"] == \
-        f"{env['FACTORY_REPO']}/.github/workflows/compat-plugin.yml@{env['FACTORY_SHA']}"
-    assert HUB["jobs"]["evaluate"]["uses"] == \
-        f"{env['FACTORY_REPO']}/.github/workflows/compat-evaluate.yml@{env['FACTORY_SHA']}"
     fetch = next(s for s in steps("plugins") if s.get("name") == FETCH)
     assert "merge-base --is-ancestor" in fetch["run"] and "exit 1" in fetch["run"]
-    assert '"uses: $FACTORY_REPO/.github/workflows/compat-plugin.yml@$FACTORY_SHA"' in fetch["run"]
-    assert '"uses: $FACTORY_REPO/.github/workflows/compat-evaluate.yml@$FACTORY_SHA"' in fetch["run"]
+    updates = load("../dependabot.yml")["updates"]
+    actions = next(u for u in updates if u["package-ecosystem"] == "github-actions" and u["directory"] == "/")
+    for job, name in (("run", "compat-plugin.yml"), ("evaluate", "compat-evaluate.yml"), ("exceptions", "exceptions.yml")):
+        dependency = f"{env['FACTORY_REPO']}/.github/workflows/{name}"
+        assert HUB["jobs"][job]["uses"] == f"{dependency}@{env['FACTORY_SHA']}"
+        assert f'"uses: $FACTORY_REPO/.github/workflows/{name}@$FACTORY_SHA"' in fetch["run"]
+        assert {"dependency-name": dependency} in actions["ignore"]
     names = [s.get("name") for s in steps("plugins")]
     assert all(".factory" not in yaml.safe_dump(s) for s in steps("plugins")[:names.index(FETCH)])
     # Not a factory/ directory in the hub's checkout.
@@ -166,7 +209,7 @@ def test_compute_has_no_github_access_and_only_the_ai_logins():
 def test_the_app_key_is_only_in_jobs_without_plugin_code(job):
     assert JOBS[job]["environment"]["name"] == "factory-github"
     text = yaml.safe_dump(JOBS[job])
-    for build in ("setup-java", "gradlew", "claude-code", "start --from-prep"):
+    for build in ("setup-java", "gradlew", f"{CLI_DIR}/claude", "start --from-prep"):
         assert build not in text
 
 
@@ -211,11 +254,19 @@ def test_artifact_names_are_unique_per_plugin_and_attempt_and_unguessable_where_
                 assert "inputs.key" in name and "nonce" in name
 
 
+def test_prepare_requests_writes_only_for_runs_that_can_hand_over_a_paused_pr():
+    app = next(s["with"] for s in steps("prepare") if s.get("id") == "app")
+    assert {k: v for k, v in app.items() if k.startswith("permission-")} == {
+        f"permission-{name}": "${{ (inputs.verify_only || inputs.exception != '') && 'read' || 'write' }}"
+        for name in ("contents", "pull-requests", "issues")
+    }
+
+
 def test_compute_needs_a_successful_prepare_and_publish_a_nonempty_id():
     assert "needs.prepare.result == 'success'" in PLUGIN["jobs"]["compute"]["if"]
     assert "needs.prepare.outputs.prep_artifact != ''" in PLUGIN["jobs"]["compute"]["if"]
     assert PLUGIN["jobs"]["publish"]["if"] == (
-        "${{ !cancelled() && needs.prepare.result == 'success' && needs.compute.result == 'success' "
+        "${{ !cancelled() && !inputs.verify_only && needs.prepare.result == 'success' && needs.compute.result == 'success' "
         "&& needs.compute.outputs.status == 'publish_pending' "
         "&& needs.prepare.outputs.prep_artifact != '' && needs.compute.outputs.out_artifact != '' }}"
     )
@@ -355,7 +406,7 @@ def test_hub_and_plugin_require_provider_selection():
 def test_claude_setup_and_evaluation_respect_provider_selection():
     compute = steps("compute")
     for step in compute:
-        if "claude-code@" in step.get("run", "") or step.get("name") == "Check Claude login":
+        if step.get("working-directory") == f"{CLI_DIR}/claude" or step.get("name") == "Check Claude login":
             assert step["if"] == "${{ !inputs.verify_only && fromJSON(needs.roles.outputs.agents).claude }}"
         if step.get("id") == "factory" or step.get("name") == "Evaluate the run":
             assert "fromJSON(needs.roles.outputs.agents).claude" in step["env"]["CLAUDE_CODE_OAUTH_TOKEN"]
@@ -363,7 +414,7 @@ def test_claude_setup_and_evaluation_respect_provider_selection():
     evaluation = EVAL["jobs"]["evaluate"]["steps"]
     selector = "fromJSON(needs.gather.outputs.agents).evaluation"
     probe = next(step for step in evaluation if step.get("id") == "codex")
-    install = next(step for step in evaluation if "claude-code@" in step.get("run", ""))
+    install = next(step for step in evaluation if step.get("working-directory") == f"{CLI_DIR}/claude")
     assert probe["if"] == f"{selector} == 'auto' || startsWith({selector}, 'codex:')"
     assert install["if"] == f"{selector} == 'auto' || startsWith({selector}, 'claude:')"
     env = next(step for step in evaluation if step.get("name") == "Evaluate closed PRs")["env"]
@@ -524,7 +575,7 @@ def test_evaluate_workflow_secret_split_and_job_wiring():
     comment_text = yaml.safe_dump(comment)
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in comment_text and "CODEX_AUTH_JSON" not in comment_text
     assert "GATHERED_SHA" in comment_text
-    for build in ("setup-java", "gradlew", "claude-code", "actions/checkout", "setup-git"):
+    for build in ("setup-java", "gradlew", f"{CLI_DIR}/claude", "actions/checkout", "setup-git"):
         assert build not in comment_text
     comment_app = next(s for s in comment["steps"] if s.get("id") == "app")["with"]
     assert comment_app["permission-issues"] == "write" and "permission-contents" not in comment_app

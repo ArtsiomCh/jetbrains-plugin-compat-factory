@@ -221,7 +221,10 @@ jobs:
       # Pinned: codex_login.refresh relies on 0.166's refresh trigger.
       - name: Install Codex
         if: steps.codex_login.outputs.due == 'true'
-        run: npm install -g @openai/codex@0.166.0
+        working-directory: .factory/.github/cli/codex
+        run: |
+          npm ci --no-audit --no-fund
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
 
       # Before the refresh spends the stored login, prove both environments can be written.
       - name: Check the Codex login can be saved
@@ -272,9 +275,9 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ inputs.owner }}
           repositories: ${{ inputs.name }}
-          permission-contents: ${{ inputs.exception != '' && 'read' || 'write' }}
-          permission-pull-requests: ${{ inputs.exception != '' && 'read' || 'write' }}
-          permission-issues: ${{ inputs.exception != '' && 'read' || 'write' }}
+          permission-contents: ${{ (inputs.verify_only || inputs.exception != '') && 'read' || 'write' }}
+          permission-pull-requests: ${{ (inputs.verify_only || inputs.exception != '') && 'read' || 'write' }}
+          permission-issues: ${{ (inputs.verify_only || inputs.exception != '') && 'read' || 'write' }}
 
       # As in codex-login.
       - name: Fetch the factory
@@ -481,7 +484,10 @@ jobs:
       # Pinned: a new release reaches the job holding the AI logins only by a reviewed bump, and
       # agent_command and transcripts.session_files depend on its flags and file layout.
       - if: ${{ !inputs.verify_only && fromJSON(needs.roles.outputs.agents).claude }}
-        run: npm install -g @anthropic-ai/claude-code@2.1.337
+        working-directory: .factory/.github/cli/claude
+        run: |
+          npm ci --no-audit --no-fund
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
 
       # Fails in seconds, not after the Gradle build. `auth status` exits 1 when claude sees no token
       # but doesn't validate one: a rejected token fails in the run.
@@ -517,8 +523,10 @@ jobs:
       # as openai/codex-action (its issue #75).
       - name: Install Codex
         if: ${{ !inputs.verify_only && needs.codex-login.outputs.codex == 'true' }}
+        working-directory: .factory/.github/cli/codex
         run: |
-          npm install -g @openai/codex@0.166.0
+          npm ci --no-audit --no-fund
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
           if [ "$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || echo 1)" != 1 ]; then
             sudo sysctl -w kernel.unprivileged_userns_clone=1
           fi
@@ -681,7 +689,10 @@ jobs:
           PY
 
       - if: steps.primary.outputs.vendor == 'claude'
-        run: npm install -g @anthropic-ai/claude-code@2.1.337
+        working-directory: .factory/.github/cli/claude
+        run: |
+          npm ci --no-audit --no-fund
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
 
       - name: Restore Codex login
         if: ${{ steps.primary.outputs.vendor == 'codex' }}
@@ -697,8 +708,10 @@ jobs:
       # as openai/codex-action (its issue #75).
       - name: Install Codex
         if: ${{ steps.primary.outputs.vendor == 'codex' }}
+        working-directory: .factory/.github/cli/codex
         run: |
-          npm install -g @openai/codex@0.166.0
+          npm ci --no-audit --no-fund
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
           if [ "$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || echo 1)" != 1 ]; then
             sudo sysctl -w kernel.unprivileged_userns_clone=1
           fi
@@ -808,7 +821,7 @@ jobs:
     # compute's outputs are untrusted: they only decide whether to try; run.py publish checks the write.
     # An empty id would download every artifact of the run.
     if: >-
-      ${{ !cancelled() && needs.prepare.result == 'success' && needs.compute.result == 'success'
+      ${{ !cancelled() && !inputs.verify_only && needs.prepare.result == 'success' && needs.compute.result == 'success'
       && needs.compute.outputs.status == 'publish_pending'
       && needs.prepare.outputs.prep_artifact != '' && needs.compute.outputs.out_artifact != '' }}
     runs-on: ubuntu-latest

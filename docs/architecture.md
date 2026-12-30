@@ -47,7 +47,8 @@ routes. Only eligible verify and review results pass through coordination.
 
 `Runner.run` applies one node update at a time. History and timeline append in order.
 Other fields replace their prior values. Preparation stops before the bump and compute
-seeds a fresh runner with the prepared state. Verify-only ends after verification.
+seeds a fresh runner with the prepared state. Verify-only ends after verification. In CI it
+uses a read-only App token in prepare and skips the publish job.
 A local gate returns control to the CLI. A saved decision continues through the same
 routes as an interactive one. See [recovery boundaries](design.md#recovery-boundaries).
 
@@ -342,7 +343,8 @@ bundle or extra permission is needed. Both evaluators check citations against th
 | [.github/workflows/compat-factory.yml](../.github/workflows/compat-factory.yml) | The hub (off until `FACTORY_HUB_ENABLED`): reads `plugins.yml`, runs each plugin through the public repository's `compat-plugin.yml` pinned by commit, whose jobs fetch the factory at that file's commit | |
 | [.github/workflows/compat-plugin.yml](../.github/workflows/compat-plugin.yml) | One plugin in the hub: `prepare` (App token), optional `codex-login`, then `compute`, `confirm` (AI only) and `publish` (App token) | |
 | [.github/workflows/compat-evaluate.yml](../.github/workflows/compat-evaluate.yml) | Closed PR evaluation for one plugin: `gather` (read-only App token + hub `actions: read`), `evaluate` (AI logins, no GitHub access), `comment` (`issues: write`, `pull-requests: write`, no AI login) | |
-| [requirements.lock](../requirements.lock) | CI's Python packages: exact versions with hashes ([operations](operations.md#bump-pinned-versions)) | |
+| [requirements.lock](../requirements.lock), [requirements-dev.lock](../requirements-dev.lock) | CI's Python packages and the public test job's extra dependencies, pinned with hashes ([operations](operations.md#bump-pinned-versions)) | |
+| [.github/cli](../.github/cli) | Separate npm manifests and locks for Claude Code and Codex | |
 
 ## Files the coder writes
 

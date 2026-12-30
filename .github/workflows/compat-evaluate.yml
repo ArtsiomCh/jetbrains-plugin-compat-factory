@@ -215,7 +215,10 @@ jobs:
 
       # Pinned as in compat-plugin.yml.
       - if: fromJSON(needs.gather.outputs.agents).evaluation == 'auto' || startsWith(fromJSON(needs.gather.outputs.agents).evaluation, 'claude:')
-        run: npm install -g @anthropic-ai/claude-code@2.1.337
+        working-directory: .factory/.github/cli/claude
+        run: |
+          npm ci --no-audit --no-fund
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
 
       - name: Restore Codex login
         id: restore
@@ -232,8 +235,10 @@ jobs:
       # "auto" then evaluates with Claude.
       - name: Install Codex
         if: steps.codex.outputs.available == 'true' && steps.restore.outputs.due == 'false'
+        working-directory: .factory/.github/cli/codex
         run: |
-          npm install -g @openai/codex@0.166.0
+          npm ci --no-audit --no-fund
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
           if [ "$(sysctl -n kernel.unprivileged_userns_clone 2>/dev/null || echo 1)" != 1 ]; then
             sudo sysctl -w kernel.unprivileged_userns_clone=1
           fi

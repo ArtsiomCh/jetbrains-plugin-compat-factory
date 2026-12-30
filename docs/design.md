@@ -711,7 +711,10 @@ hand-over itself. With work, it leaves a record and a git bundle:
 continues on a new thread as if `prepare_worktree` had just run. It needs `--intent`: nothing in it reaches
 GitHub. Origin is the plugin's URL, stripped of any credentials, so `run.py publish` can push from that
 repository with its own token. No checkpoint travels, since it holds the first runner's paths. Prepare refuses
-a shallow checkout, and it decides verify-only, so a verify-only run never picks up a paused PR. Only the
+a shallow checkout, and it decides verify-only, so a verify-only run never picks up a paused PR.
+For verify-only and exception runs, prepare requests read access to contents, pull requests and issues.
+Other runs keep write access for paused PR hand-over. Verify-only also skips the publish job regardless
+of compute's outputs. Only the
 [hub workflow](#ci-setup) runs this way.
 
 **Checked publishing** (`run.py publish --prep DIR --bundle FILE --repo NEWDIR`, `publish.checked`): what a
@@ -816,9 +819,12 @@ a public repository's artifacts and the Codex login policy (below) rule it out. 
   with the attempt in it wouldn't). Artifacts are kept 7 days: a run of several plugins outlasts one.
 - **No caches** in any job: one written where plugin code ran would be restored in the trusted jobs.
 - **Pinned code:** the jobs run only code a reviewed commit chose. Actions are pinned by commit SHA (a tag
-  can be moved; Dependabot proposes the bumps), the agent CLIs by exact version (`@anthropic-ai/claude-code`,
-  `@openai/codex`), bumped by hand after checking their flags still hold.
-  Python packages come from `requirements.lock`: exact versions with hashes, wheels only, setuptools
+  can be moved; Dependabot proposes the bumps). Dependabot ignores the three reusable workflows that
+  move together with `FACTORY_SHA`. Each selected agent CLI installs with `npm ci` from its own lock
+  under [`.github/cli`](../.github/cli) in the pinned factory checkout. The lock covers the native
+  binaries too. Later steps find the local executable through `GITHUB_PATH`.
+  Python packages come from `requirements.lock` (public tests also use `requirements-dev.lock` for
+  pytest and its dependencies). Both pin exact versions with hashes, wheels only, setuptools
   included so the factory itself installs with `--no-deps --no-build-isolation` and nothing is resolved
   at run time. Linux and Python 3.12 only, as the jobs; local installs still resolve from `pyproject.toml`.
   Each job of compat-plugin.yml fetches the factory, without credentials, from the repository and commit
